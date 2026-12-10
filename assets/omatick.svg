@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <rect x="16" y="16" width="224" height="224" rx="48" fill="#1C1C1E"/>
+  <rect x="16" y="16" width="224" height="224" rx="48" fill="none" stroke="#3A3A3C" stroke-width="4"/>
+  <!-- Grid lines -->
+  <line x1="48" y1="84" x2="208" y2="84" stroke="#2C2C2E" stroke-width="2"/>
+  <line x1="48" y1="128" x2="208" y2="128" stroke="#2C2C2E" stroke-width="2"/>
+  <line x1="48" y1="172" x2="208" y2="172" stroke="#2C2C2E" stroke-width="2"/>
+  <!-- Green (down) candle -->
+  <line x1="78" y1="96" x2="78" y2="188" stroke="#32D74B" stroke-width="6" stroke-linecap="round"/>
+  <rect x="64" y="118" width="28" height="48" rx="6" fill="#32D74B"/>
+  <!-- Red (up) candle 1 -->
+  <line x1="128" y1="74" x2="128" y2="168" stroke="#FF453A" stroke-width="6" stroke-linecap="round"/>
+  <rect x="114" y="96" width="28" height="50" rx="6" fill="#FF453A"/>
+  <!-- Red (up) candle 2 -->
+  <line x1="178" y1="54" x2="178" y2="146" stroke="#FF453A" stroke-width="6" stroke-linecap="round"/>
+  <rect x="164" y="70" width="28" height="56" rx="6" fill="#FF453A"/>
+  <!-- Trend line -->
+  <path d="M58 176 L112 132 L150 116 L198 66" fill="none" stroke="#FFD60A" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+</svg>

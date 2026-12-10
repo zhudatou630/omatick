@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Omatick — 轻量本地看盘</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" title="Omatick 本地行情终端">
+          <span class="brand-dot"></span>
+          <span class="brand-name">Omatick</span>
+        </div>
+
+        <div class="search-wrap" id="searchWrap">
+          <svg class="search-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="9" cy="9" r="6"></circle>
+            <path d="M13.5 13.5L17 17" stroke-linecap="round"></path>
+          </svg>
+          <input
+            id="searchInput"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="搜索代码 / 名称 / 拼音 ( / )"
+          />
+          <kbd class="search-kbd">/</kbd>
+          <div id="searchDropdown" class="search-dropdown hidden"></div>
+        </div>
+      </div>
+
+      <div class="topbar-center" id="activeHeader">
+        <div class="active-title">
+          <span id="hdrName" class="hdr-name">--</span>
+          <span id="hdrCode" class="hdr-code">--</span>
+          <span id="hdrKind" class="hdr-kind"></span>
+          <button id="starBtn" class="icon-btn star-btn" title="加入/移出自选股">☆</button>
+        </div>
+        <div class="active-price-wrap">
+          <span id="hdrPrice" class="hdr-price num">--</span>
+          <span id="hdrChange" class="hdr-change num">--</span>
+          <span id="hdrChangePct" class="hdr-changepct num">--</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="marketStatus" class="status-pill" title="A股交易时段状态">
+          <span class="status-dot"></span>
+          <span id="marketStatusText">连接中</span>
+          <span id="serverTime" class="status-time num"></span>
+        </div>
+        <button id="refreshBtn" class="icon-btn" title="立即刷新 (R)">↻</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Workspace -->
+    <main class="workspace">
+      <!-- Left: Watchlist -->
+      <aside class="sidebar">
+        <div class="panel-header">
+          <span class="panel-title">自选股</span>
+          <span id="watchlistCount" class="panel-badge num">0</span>
+        </div>
+        <div id="watchlistBody" class="watchlist-body"></div>
+      </aside>
+
+      <!-- Center: Chart -->
+      <section class="chart-pane">
+        <div class="chart-toolbar">
+          <div class="toolbar-group" id="periodGroup" role="tablist" aria-label="周期切换">
+            <button class="seg-btn" data-period="minute">分时</button>
+            <button class="seg-btn" data-period="1m">1m</button>
+            <button class="seg-btn" data-period="5m">5m</button>
+            <button class="seg-btn" data-period="15m">15m</button>
+            <button class="seg-btn" data-period="30m">30m</button>
+            <button class="seg-btn" data-period="60m">60m</button>
+            <button class="seg-btn active" data-period="day">日K</button>
+            <button class="seg-btn" data-period="week">周K</button>
+            <button class="seg-btn" data-period="month">月K</button>
+          </div>
+
+          <div class="toolbar-right">
+            <div class="toolbar-group" id="adjustGroup" aria-label="复权方式">
+              <button class="seg-btn active" data-adjust="qfq" title="前复权 (基于通达信除权除息)">前复权</button>
+              <button class="seg-btn" data-adjust="none" title="不复权">不复权</button>
+              <button class="seg-btn" data-adjust="hfq" title="后复权">后复权</button>
+            </div>
+
+            <button id="maToggleBtn" class="pill-btn active" title="显示/隐藏均线 MA5/10/20/60">MA</button>
+
+            <div class="toolbar-group scale-group" id="scaleGroup" aria-label="纵坐标模式">
+              <button class="seg-btn active" data-scale="normal" title="线性坐标">线性</button>
+              <button class="seg-btn" data-scale="log" title="对数坐标 Logarithmic (快捷键 L)">对数</button>
+              <button class="seg-btn" data-scale="percent" title="百分比坐标">百分比</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="chart-stage">
+          <!-- Crosshair HUD Legend -->
+          <div id="chartHud" class="chart-hud">
+            <div class="hud-row" id="hudOhlcv"></div>
+            <div class="hud-row hud-ma" id="hudMa"></div>
+          </div>
+          <div id="chartNotice" class="chart-notice hidden"></div>
+          <div id="chartLoading" class="chart-loading hidden">加载行情中…</div>
+          <div id="chartContainer" class="chart-container"></div>
+        </div>
+      </section>
+
+      <!-- Right: Quote / 5-level Orderbook / Trades -->
+      <aside class="quote-pane">
+        <div class="quote-card">
+          <div class="panel-header">
+            <span class="panel-title">实时盘口</span>
+            <span id="quoteKindTag" class="panel-badge">--</span>
+          </div>
+          <div class="stats-grid" id="statsGrid">
+            <div class="stat-item"><span class="stat-k">今开</span><span id="stOpen" class="stat-v num">--</span></div>
+            <div class="stat-item"><span class="stat-k">昨收</span><span id="stPrev" class="stat-v num">--</span></div>
+            <div class="stat-item"><span class="stat-k">最高</span><span id="stHigh" class="stat-v num">--</span></div>
+            <div class="stat-item"><span class="stat-k">最低</span><span id="stLow" class="stat-v num">--</span></div>
+            <div class="stat-item"><span class="stat-k">成交量</span><span id="stVol" class="stat-v num">--</span></div>
+            <div class="stat-item"><span class="stat-k">成交额</span><span id="stAmt" class="stat-v num">--</span></div>
+            <div class="stat-item"><span class="stat-k">换手率</span><span id="stTurnover" class="stat-v num">--</span></div>
+            <div class="stat-item"><span class="stat-k">振幅</span><span id="stAmp" class="stat-v num">--</span></div>
+            <div class="stat-item"><span class="stat-k">外盘</span><span id="stOuter" class="stat-v num up">--</span></div>
+            <div class="stat-item"><span class="stat-k">内盘</span><span id="stInner" class="stat-v num down">--</span></div>
+          </div>
+        </div>
+
+        <div class="orderbook-card" id="orderbookCard">
+          <div class="panel-header">
+            <span class="panel-title">五档盘口</span>
+            <span id="intuitionTag" class="panel-badge num">现手 --</span>
+          </div>
+          <div id="orderbookAsks" class="ob-section"></div>
+          <div class="ob-mid">
+            <span id="obMidPrice" class="num">--</span>
+            <span id="obMidPct" class="num">--</span>
+          </div>
+          <div id="orderbookBids" class="ob-section"></div>
+        </div>
+
+        <div class="trades-card">
+          <div class="panel-header">
+            <span class="panel-title">分时逐笔</span>
+            <span class="panel-badge">最新成交</span>
+          </div>
+          <div class="trades-head">
+            <span>时间</span>
+            <span>价格</span>
+            <span>手数</span>
+            <span>方向</span>
+          </div>
+          <div id="tradesBody" class="trades-body"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="/static/lightweight-charts.standalone.production.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
