@@ -13,7 +13,7 @@
   --fg-muted: #9598a1;
 
   --accent: #2962ff;
-  --hover: rgba(19, 23, 34, 0.048);
+  --hover: rgba(19, 23, 34, 0.05);
   --active-row: #f0f3fa;
   --hairline: rgba(19, 23, 34, 0.08);
   --hairline-strong: rgba(19, 23, 34, 0.14);
@@ -24,6 +24,7 @@
   --star: #c98a12;
   --warn: #b8730e;
 
+  --shadow-popover: 0 8px 28px rgba(19, 23, 34, 0.12), 0 0 0 1px rgba(19, 23, 34, 0.07);
   --shadow-modal: 0 18px 48px rgba(19, 23, 34, 0.14), 0 0 0 1px rgba(19, 23, 34, 0.08);
   --font-sans: "Adwaita Sans", "Inter", "Sarasa UI SC", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
 }
@@ -47,7 +48,6 @@ html, body {
   user-select: none;
 }
 
-/* Crisp proportional tabular numerals (no programmer dotted-zero monospace) */
 .num {
   font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
@@ -69,7 +69,7 @@ html, body {
   background: var(--gutter);
 }
 
-/* ---------- Flush 38px Topbar ---------- */
+/* ---------- Minimalist 38px TradingView Topbar ---------- */
 .topbar {
   height: 38px;
   min-height: 38px;
@@ -77,9 +77,9 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 8px;
+  padding: 0 6px;
   background: var(--surface);
-  z-index: 30;
+  z-index: 40;
 }
 
 .tb-left,
@@ -90,13 +90,6 @@ html, body {
   min-width: 0;
 }
 
-.tb-left {
-  flex: 1 1 auto;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.tb-left::-webkit-scrollbar { display: none; }
-
 .tb-right {
   flex: 0 0 auto;
 }
@@ -105,7 +98,7 @@ html, body {
   display: inline-block;
   width: 1px;
   height: 18px;
-  margin: 0 6px;
+  margin: 0 5px;
   background: var(--hairline);
   flex-shrink: 0;
 }
@@ -117,12 +110,8 @@ html, body {
   flex-shrink: 0;
 }
 
-.tb-group.disabled {
-  display: none;
-}
-
 .tb-icon-btn {
-  width: 30px;
+  width: 32px;
   height: 30px;
   display: inline-flex;
   align-items: center;
@@ -137,8 +126,8 @@ html, body {
 }
 
 .tb-icon-btn svg {
-  width: 16px;
-  height: 16px;
+  width: 17px;
+  height: 17px;
 }
 
 .tb-icon-btn:hover {
@@ -150,6 +139,10 @@ html, body {
   color: var(--fg-strong);
 }
 
+.tb-icon-btn.color-on {
+  color: var(--accent);
+}
+
 .star-btn.starred {
   color: var(--star);
 }
@@ -158,17 +151,17 @@ html, body {
   fill: var(--star);
 }
 
-/* TradingView Pill Symbol Trigger */
-.symbol-pill {
-  height: 26px;
+/* TradingView Clean Symbol Trigger */
+.symbol-trigger {
+  height: 28px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 0 11px 0 9px;
+  padding: 0 10px 0 8px;
   margin-left: 2px;
   border: none;
-  border-radius: 13px;
-  background: var(--pill-bg);
+  border-radius: 14px;
+  background: transparent;
   color: var(--fg-strong);
   font-family: var(--font-sans);
   cursor: pointer;
@@ -176,45 +169,46 @@ html, body {
   transition: background 0.1s ease;
 }
 
-.symbol-pill:hover {
-  background: var(--pill-hover);
+.symbol-trigger:hover {
+  background: var(--pill-bg);
 }
 
 .symbol-search-ico {
-  width: 13.5px;
-  height: 13.5px;
+  width: 14px;
+  height: 14px;
   color: var(--fg-dim);
   flex-shrink: 0;
 }
 
 .hdr-name {
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--fg-strong);
   white-space: nowrap;
 }
 
 .hdr-code {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--fg-dim);
   white-space: nowrap;
 }
 
-/* Unified Flat Toolbar Buttons (zero clunky boxes, one consistent language) */
+/* Unified Flat Toolbar Controls */
 .tb-btn {
   height: 30px;
-  padding: 0 8px;
+  padding: 0 7px;
   border: none;
   border-radius: 4px;
   background: transparent;
   color: var(--fg-secondary);
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 400;
   cursor: pointer;
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   transition: background 0.1s ease, color 0.1s ease;
 }
 
@@ -228,40 +222,143 @@ html, body {
   font-weight: 600;
 }
 
-.tb-flat-toggle {
+.tb-with-icon {
+  padding: 0 8px;
+  font-size: 13px;
+}
+
+.tb-with-icon svg {
+  width: 16px;
+  height: 16px;
+  color: var(--fg-secondary);
+}
+
+.tb-with-icon.open,
+.tb-caret-btn.open {
+  background: var(--hover);
+  color: var(--fg-strong);
+}
+
+.tb-caret-btn {
+  width: 22px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-dim);
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.tb-caret-btn svg {
+  width: 11px;
+  height: 11px;
+}
+
+.tb-caret-btn:hover {
+  background: var(--hover);
+  color: var(--fg-strong);
+}
+
+/* ---------- TradingView Popover Menus ---------- */
+.menu-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.tv-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  min-width: 148px;
+  padding: 5px 0;
+  border-radius: 6px;
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+}
+
+.tv-popover-wide {
+  min-width: 196px;
+}
+
+.pop-section-label {
+  padding: 5px 12px 3px;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--fg-muted);
 }
 
-.tb-flat-toggle.active {
-  color: var(--fg-strong);
+.pop-sep {
+  height: 1px;
+  margin: 5px 0;
+  background: var(--hairline);
+}
+
+.pop-item {
+  width: 100%;
+  height: 30px;
+  padding: 0 12px;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.08s ease;
+}
+
+.pop-item:hover {
+  background: var(--hover);
+}
+
+.pop-item.active {
+  color: var(--accent);
   font-weight: 500;
 }
 
-/* ---------- Edge-to-Edge 3-Pane Workspace ---------- */
+.pop-item kbd {
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  color: var(--fg-muted);
+}
+
+.pop-check {
+  width: 14px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--accent);
+}
+
+.pop-item.active .pop-check::after {
+  content: "✓";
+}
+
+/* ---------- Pure 2-Pane Workspace: Watchlist + Hero Chart ---------- */
 .workspace {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr) 268px;
+  grid-template-columns: 224px minmax(0, 1fr);
   gap: 4px;
 }
 
 .workspace.hide-left {
-  grid-template-columns: minmax(0, 1fr) 268px;
+  grid-template-columns: minmax(0, 1fr);
 }
 .workspace.hide-left .sidebar {
   display: none;
-}
-
-.workspace.hide-right {
-  grid-template-columns: 220px minmax(0, 1fr);
-}
-.workspace.hide-right .quote-pane {
-  display: none;
-}
-
-.workspace.hide-left.hide-right {
-  grid-template-columns: minmax(0, 1fr);
 }
 
 .pane {
@@ -273,28 +370,19 @@ html, body {
   overflow: hidden;
 }
 
-/* Subtle inner-top corner radii only, flush at outer window edges (exact TV geometry) */
 .sidebar {
   border-radius: 0 4px 0 0;
 }
 
 .chart-pane {
-  border-radius: 4px 4px 0 0;
+  border-radius: 4px 0 0 0;
 }
 
 .workspace.hide-left .chart-pane {
   border-top-left-radius: 0;
 }
 
-.workspace.hide-right .chart-pane {
-  border-top-right-radius: 0;
-}
-
-.quote-pane {
-  border-radius: 4px 0 0 0;
-}
-
-/* ---------- Left Pane: Clean Financial Watchlist ---------- */
+/* ---------- Left Pane: Watchlist ---------- */
 .pane-head {
   height: 36px;
   min-height: 36px;
@@ -336,7 +424,7 @@ html, body {
 
 .wl-cols {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 62px 56px;
+  grid-template-columns: minmax(0, 1fr) 64px 58px;
   padding: 2px 14px 6px;
   font-size: 11px;
   color: var(--fg-muted);
@@ -357,9 +445,9 @@ html, body {
 .wl-row {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 62px 56px;
+  grid-template-columns: minmax(0, 1fr) 64px 58px;
   align-items: center;
-  padding: 6.5px 14px;
+  padding: 7px 14px;
   cursor: pointer;
   transition: background 0.08s ease;
 }
@@ -445,7 +533,7 @@ html, body {
   color: var(--up);
 }
 
-/* ---------- Center Pane: Pure Chart Canvas & Borderless Legend ---------- */
+/* ---------- Center Pane: Hero Chart & Borderless Legend ---------- */
 .chart-stage {
   position: relative;
   flex: 1;
@@ -460,7 +548,7 @@ html, body {
 
 .chart-hud {
   position: absolute;
-  top: 9px;
+  top: 10px;
   left: 14px;
   right: 84px;
   z-index: 10;
@@ -478,19 +566,39 @@ html, body {
 }
 
 .hud-title {
-  font-size: 15px;
+  font-size: 15.5px;
   font-weight: 600;
   color: var(--fg-strong);
 }
 
 .hud-meta {
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--fg-dim);
 }
 
 .hud-dot {
   color: var(--fg-muted);
   font-size: 10px;
+}
+
+.hud-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  margin-left: 2px;
+}
+
+.hud-status.live {
+  color: var(--live);
+}
+
+.hud-status-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .hud-ohlc-group {
@@ -517,7 +625,6 @@ html, body {
   color: var(--fg-secondary);
 }
 
-/* Borderless TradingView Indicator Row (zero HTML button box) */
 .hud-line-ind {
   display: flex;
   align-items: baseline;
@@ -643,303 +750,6 @@ html, body {
   font-size: 12px;
   color: var(--fg-dim);
 }
-
-/* ---------- Right Pane: Institutional Quote & Flat Tabs ---------- */
-.detail-hero {
-  padding: 14px 16px 12px;
-  display: flex;
-  flex-direction: column;
-}
-
-.detail-title-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.detail-name {
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--fg-strong);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.detail-sub-row {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin-top: 2px;
-  font-size: 11.5px;
-  color: var(--fg-dim);
-}
-
-.dot-sep {
-  color: var(--fg-muted);
-}
-
-.detail-price-row {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  margin-top: 10px;
-}
-
-.detail-price {
-  font-size: 28px;
-  font-weight: 600;
-  line-height: 1.08;
-  letter-spacing: -0.025em;
-  color: var(--fg-strong);
-}
-
-.detail-unit {
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--fg-muted);
-}
-
-.detail-change-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-top: 5px;
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.detail-status {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--fg-muted);
-}
-
-.status-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--fg-muted);
-}
-
-.detail-status.live {
-  color: var(--live);
-}
-
-.detail-status.live .status-dot {
-  background: var(--live);
-}
-
-/* Crisp Flat Underline Tabs (TradingView / Bloomberg standard) */
-.detail-tabs {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--hairline);
-}
-
-.detail-tab {
-  position: relative;
-  height: 32px;
-  border: none;
-  background: transparent;
-  color: var(--fg-dim);
-  font-family: var(--font-sans);
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: color 0.1s ease;
-}
-
-.detail-tab:hover {
-  color: var(--fg-strong);
-}
-
-.detail-tab.active {
-  color: var(--fg-strong);
-  font-weight: 600;
-}
-
-.detail-tab.active::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 2px;
-  background: var(--fg-strong);
-}
-
-.detail-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-}
-
-/* Key Stats */
-.stats-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 9px 18px;
-  padding: 12px 16px 14px;
-}
-
-.stat-item {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  font-size: 12px;
-}
-
-.stat-k {
-  color: var(--fg-muted);
-  font-size: 11.5px;
-}
-
-.stat-v {
-  color: var(--fg);
-  font-weight: 500;
-}
-
-/* Orderbook (Flush crisp depth bars, flat mid divider) */
-.orderbook-block {
-  border-top: 1px solid var(--hairline);
-  padding-top: 10px;
-  display: flex;
-  flex-direction: column;
-}
-
-.sub-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 16px 6px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--fg-secondary);
-}
-
-.sub-meta {
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--fg-muted);
-}
-
-.ob-section {
-  display: flex;
-  flex-direction: column;
-  padding: 2px 0;
-}
-
-.ob-row {
-  position: relative;
-  display: grid;
-  grid-template-columns: 34px 1fr 1fr;
-  align-items: center;
-  padding: 3.5px 16px;
-  font-size: 12px;
-}
-
-/* Flush subtle depth wash anchored cleanly to right edge */
-.ob-bar {
-  position: absolute;
-  top: 1px;
-  bottom: 1px;
-  right: 0;
-  pointer-events: none;
-  opacity: 0.07;
-}
-
-.ob-bar.ask { background: var(--down); }
-.ob-bar.bid { background: var(--up); }
-
-.ob-label {
-  color: var(--fg-muted);
-  font-size: 11.5px;
-  z-index: 1;
-}
-
-.ob-price {
-  text-align: right;
-  font-weight: 500;
-  color: var(--fg);
-  z-index: 1;
-}
-
-.ob-vol {
-  text-align: right;
-  color: var(--fg-secondary);
-  z-index: 1;
-}
-
-.ob-mid {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin: 4px 0;
-  padding: 6px 16px;
-  border-top: 1px solid var(--hairline);
-  border-bottom: 1px solid var(--hairline);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.ob-empty {
-  padding: 28px 16px;
-  text-align: center;
-  color: var(--fg-muted);
-  font-size: 12px;
-}
-
-/* Trades Tape */
-.trades-pane {
-  overflow: hidden;
-}
-
-.trades-head {
-  display: grid;
-  grid-template-columns: 46px 1fr 1fr 22px;
-  padding: 8px 16px 6px;
-  font-size: 11px;
-  color: var(--fg-muted);
-  border-bottom: 1px solid var(--hairline);
-}
-
-.trades-head span:nth-child(2),
-.trades-head span:nth-child(3),
-.trades-head span:nth-child(4) {
-  text-align: right;
-}
-
-.trades-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 4px 0 8px;
-}
-
-.trade-row {
-  display: grid;
-  grid-template-columns: 46px 1fr 1fr 22px;
-  padding: 4px 16px;
-  font-size: 12px;
-}
-
-.trade-row:hover {
-  background: var(--hover);
-}
-
-.trade-time { color: var(--fg-muted); }
-.trade-price { text-align: right; font-weight: 500; color: var(--fg); }
-.trade-vol { text-align: right; color: var(--fg-secondary); }
-.trade-side { text-align: right; font-weight: 600; }
 
 /* ---------- Symbol Search Modal ---------- */
 .search-overlay {
@@ -1123,14 +933,8 @@ html, body {
   background: var(--fg-muted);
 }
 
-@media (max-width: 1120px) {
+@media (max-width: 960px) {
   .workspace {
-    grid-template-columns: 200px minmax(0, 1fr) 244px;
-  }
-  .workspace.hide-left {
-    grid-template-columns: minmax(0, 1fr) 244px;
-  }
-  .workspace.hide-right {
-    grid-template-columns: 200px minmax(0, 1fr);
+    grid-template-columns: 196px minmax(0, 1fr);
   }
 }

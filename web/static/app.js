@@ -1,6 +1,43 @@
 (() => {
   const LWC = window.LightweightCharts;
 
+  const PRIMARY_PERIODS = new Set(["minute", "5m", "15m", "60m", "day", "week"]);
+  const PERIOD_SHORT = {
+    minute: "分时",
+    "1m": "1m",
+    "5m": "5m",
+    "15m": "15m",
+    "30m": "30m",
+    "60m": "1h",
+    day: "日",
+    week: "周",
+    month: "月",
+  };
+  const PERIOD_LABELS = {
+    minute: "分时",
+    "1m": "1m",
+    "5m": "5m",
+    "15m": "15m",
+    "30m": "30m",
+    "60m": "1h",
+    day: "日K",
+    week: "周K",
+    month: "月K",
+  };
+  const PERIOD_KEYS = {
+    "1": "minute",
+    "2": "1m",
+    "3": "5m",
+    "4": "15m",
+    "5": "30m",
+    "6": "60m",
+    "7": "day",
+    "8": "week",
+    "9": "month",
+  };
+
+  const CHART_FONT = '"Adwaita Sans", "Inter", "Sarasa UI SC", "Noto Sans CJK SC", sans-serif';
+
   const initialPeriod = localStorage.getItem("omatick.period") || "day";
   const state = {
     code: localStorage.getItem("omatick.code") || "sh600519",
@@ -15,9 +52,7 @@
     showVolume: localStorage.getItem("omatick.showVolume") !== "0",
     indExpanded: localStorage.getItem("omatick.indExpanded") === "1",
     themeMode: localStorage.getItem("omatick.themeMode") || "auto", // auto | light | dark
-    detailTab: localStorage.getItem("omatick.detailTab") || "book", // book | trades
     hideLeft: localStorage.getItem("omatick.hideLeft") === "1",
-    hideRight: localStorage.getItem("omatick.hideRight") === "1",
     watchlist: [],
     quote: null,
     klineData: null,
@@ -30,9 +65,10 @@
     searchOpen: false,
     searchResults: [],
     searchIdx: -1,
+    openPopover: null, // "period" | "indicator" | null
     refreshTimer: null,
     chartRequestId: 0,
-    paneStretch: [4.0, 1.0],
+    paneStretch: [4.2, 1.0],
     lastHoverTime: null,
   };
 
@@ -42,38 +78,15 @@
   let avgSeries = null;
   let prevCloseLine = null;
   let lastPriceLine = null;
-  let watermark = null;
   let maSeries = {};
 
   const $ = (id) => document.getElementById(id);
 
-  const CHART_FONT = '"Adwaita Sans", "Inter", "Sarasa UI SC", "Noto Sans CJK SC", sans-serif';
-
-  const PERIOD_LABELS = {
-    minute: "分时",
-    "1m": "1m",
-    "5m": "5m",
-    "15m": "15m",
-    "30m": "30m",
-    "60m": "60m",
-    day: "日K",
-    week: "周K",
-    month: "月K",
-  };
-
-  const PERIOD_KEYS = {
-    "1": "minute",
-    "2": "1m",
-    "3": "5m",
-    "4": "15m",
-    "5": "30m",
-    "6": "60m",
-    "7": "day",
-    "8": "week",
-    "9": "month",
-  };
-
   // ---------- Formatters ----------
+  function stripExchange(code) {
+    return String(code || "").replace(/^[a-z]+/i, "");
+  }
+
   function fmtPrice(v, dec = 2) {
     if (v === null || v === undefined || Number.isNaN(Number(v))) return "--";
     return Number(v).toFixed(dec);
@@ -115,36 +128,11 @@
   function useAmountForVolumePane(kind, period) {
     return kind === "index" && !["day", "week", "month"].includes(period);
   }
+
   function dirClass(val) {
     if (val > 0) return "up";
     if (val < 0) return "down";
     return "flat";
-  }
-
-  function priceDirClass(price, prevClose) {
-    if (!price || !prevClose) return "flat";
-    if (price > prevClose) return "up";
-    if (price < prevClose) return "down";
-    return "flat";
-  }
-
-  function exchangeLabel(ex) {
-    switch ((ex || "").toLowerCase()) {
-      case "sh": return "上交所";
-      case "sz": return "深交所";
-      case "bj": return "北交所";
-      default: return (ex || "").toUpperCase();
-    }
-  }
-
-  function kindLabel(kind) {
-    switch (kind) {
-      case "stock": return "股票";
-      case "index": return "指数";
-      case "etf": return "ETF";
-      case "bond": return "转债";
-      default: return "";
-    }
   }
 
   function hexToRgba(hex, alpha) {
@@ -162,6 +150,57 @@
       .replaceAll("<", "&lt;")
       .replaceAll(">", "&gt;")
       .replaceAll('"', "&quot;");
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function formatCrosshairTime(time) {
+    if (typeof time === "object" && time !== null && "year" in time) {
+      return `${time.year}-${pad2(time.month)}-${pad2(time.day)}`;
+    }
+    if (typeof time === "string") return time;
+    if (typeof time === "number") {
+      const d = new Date(time * 1000);
+      if (state.period === "minute") {
+        return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+      }
+      return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+    }
+    return "";
+  }
+
+  function parseDateParts(time) {
+    if (typeof time === "object" && time !== null && "year" in time) {
+      return { year: time.year, month: time.month, day: time.day, hour: 0, minute: 0, isIntraday: false };
+    }
+    if (typeof time === "string") {
+      const m = time.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (m) return { year: +m[1], month: +m[2], day: +m[3], hour: 0, minute: 0, isIntraday: false };
+    }
+    if (typeof time === "number") {
+      const d = new Date(time * 1000);
+      return {
+        year: d.getUTCFullYear(),
+        month: d.getUTCMonth() + 1,
+        day: d.getUTCDate(),
+        hour: d.getUTCHours(),
+        minute: d.getUTCMinutes(),
+        isIntraday: true,
+      };
+    }
+    return null;
+  }
+
+  function formatTimeTick(time, tickMarkType) {
+    const p = parseDateParts(time);
+    if (!p) return "";
+    const T = LWC.TickMarkType;
+    if (tickMarkType === T.Year) return `${p.year}`;
+    if (tickMarkType === T.Month) return `${p.month}月`;
+    if (tickMarkType === T.DayOfMonth) return p.isIntraday ? `${p.month}/${p.day}` : `${p.day}`;
+    return `${pad2(p.hour)}:${pad2(p.minute)}`;
   }
 
   // ---------- API ----------
@@ -207,9 +246,9 @@
         fgSecondary: "#434651",
         fgDim: "#787b86",
         fgMuted: "#9598a1",
-        axisText: "#a3a6b0",
+        axisText: "#8a8e99",
         accent,
-        hover: "rgba(19, 23, 34, 0.048)",
+        hover: "rgba(19, 23, 34, 0.05)",
         activeRow: "#f0f3fa",
         hairline: "rgba(19, 23, 34, 0.08)",
         hairlineStrong: "rgba(19, 23, 34, 0.14)",
@@ -218,9 +257,8 @@
         live: "#089981",
         star: "#c98a12",
         warn: "#b8730e",
-        watermark: "rgba(19, 23, 34, 0.046)",
-        crosshair: "rgba(19, 23, 34, 0.24)",
-        crosshairLabelBg: "#4a4d57",
+        crosshair: "rgba(19, 23, 34, 0.26)",
+        crosshairLabelBg: "#131722",
         priceLineMono: "rgba(19, 23, 34, 0.30)",
         pricePillBg: "#636363",
         pricePillText: "#ffffff",
@@ -228,9 +266,10 @@
         monoUpBorder: "#131722",
         monoDownFill: "#131722",
         monoDownBorder: "#131722",
-        monoVolUp: "rgba(19, 23, 34, 0.18)",
-        monoVolDown: "rgba(19, 23, 34, 0.38)",
+        monoVolUp: "rgba(19, 23, 34, 0.17)",
+        monoVolDown: "rgba(19, 23, 34, 0.36)",
         monoMa: "rgba(120, 123, 134, 0.45)",
+        shadowPopover: "0 8px 28px rgba(19, 23, 34, 0.12), 0 0 0 1px rgba(19, 23, 34, 0.07)",
         shadowModal: "0 18px 48px rgba(19, 23, 34, 0.14), 0 0 0 1px rgba(19, 23, 34, 0.08)",
       };
     }
@@ -260,9 +299,9 @@
       fgSecondary: "#a2a7b4",
       fgDim: "#787d8b",
       fgMuted: "#5e6370",
-      axisText: "#6f7482",
+      axisText: "#727785",
       accent,
-      hover: "rgba(255, 255, 255, 0.048)",
+      hover: "rgba(255, 255, 255, 0.055)",
       activeRow: "rgba(255, 255, 255, 0.068)",
       hairline: "rgba(255, 255, 255, 0.075)",
       hairlineStrong: "rgba(255, 255, 255, 0.14)",
@@ -271,8 +310,7 @@
       live: "#089981",
       star: "#d99b16",
       warn: "#d4951a",
-      watermark: "rgba(255, 255, 255, 0.038)",
-      crosshair: "rgba(255, 255, 255, 0.22)",
+      crosshair: "rgba(255, 255, 255, 0.24)",
       crosshairLabelBg: "#363a45",
       priceLineMono: "rgba(255, 255, 255, 0.24)",
       pricePillBg: "#3a3f4b",
@@ -281,9 +319,10 @@
       monoUpBorder: "#cfd4df",
       monoDownFill: "#7c8292",
       monoDownBorder: "#7c8292",
-      monoVolUp: "rgba(207, 212, 223, 0.18)",
-      monoVolDown: "rgba(124, 130, 146, 0.38)",
+      monoVolUp: "rgba(207, 212, 223, 0.17)",
+      monoVolDown: "rgba(124, 130, 146, 0.36)",
       monoMa: "rgba(155, 160, 174, 0.42)",
+      shadowPopover: "0 12px 32px rgba(0, 0, 0, 0.44), 0 0 0 1px rgba(255, 255, 255, 0.09)",
       shadowModal: "0 22px 58px rgba(0, 0, 0, 0.50), 0 0 0 1px rgba(255, 255, 255, 0.10)",
     };
   }
@@ -317,12 +356,12 @@
     root.setProperty("--live", p.live);
     root.setProperty("--star", p.star);
     root.setProperty("--warn", p.warn);
+    root.setProperty("--shadow-popover", p.shadowPopover);
     root.setProperty("--shadow-modal", p.shadowModal);
 
     document.documentElement.dataset.theme = p.isLight ? "light" : "dark";
     updateThemeIcon();
     applyChartTheme();
-    updateWatermark();
     if (state.period !== "minute" && state.klineData) {
       recolorKlineSeries();
     } else if (state.period === "minute" && state.minuteData) {
@@ -423,9 +462,15 @@
       },
       rightPriceScale: {
         borderVisible: false,
+        ticksVisible: false,
+        entireTextOnly: true,
+        alignLabels: true,
+        minimumWidth: 68,
       },
       timeScale: {
         borderVisible: false,
+        ticksVisible: false,
+        minimumHeight: 28,
       },
       crosshair: {
         vertLine: {
@@ -445,50 +490,45 @@
 
     if (chart.panes().length > 1) {
       try {
-        chart.priceScale("right", 1).applyOptions({ borderVisible: false });
+        chart.priceScale("right", 1).applyOptions({
+          mode: LWC.PriceScaleMode.Normal,
+          borderVisible: false,
+          ticksVisible: false,
+          entireTextOnly: true,
+          minimumWidth: 68,
+        });
       } catch {}
     }
   }
 
-  function updateWatermark() {
-    if (!chart || !state.palette) return;
-    const pane0 = chart.panes()[0];
-    if (!pane0) return;
-
-    const codeText = (state.code || "").toUpperCase();
-    const pLabel = PERIOD_LABELS[state.period] || state.period;
-    const label = codeText ? `${codeText}  ${pLabel}` : "";
-    const opts = {
-      visible: Boolean(label),
-      horzAlign: "center",
-      vertAlign: "center",
-      lines: [
-        {
-          text: label,
-          color: state.palette.watermark,
-          fontSize: 52,
-          fontFamily: CHART_FONT,
-          fontStyle: "400",
-        },
-      ],
-    };
-
-    try {
-      if (!watermark && typeof LWC.createTextWatermark === "function") {
-        watermark = LWC.createTextWatermark(pane0, opts);
-      } else if (watermark) {
-        watermark.applyOptions(opts);
-      }
-    } catch {}
+  // ---------- Popover Menus ----------
+  function closePopovers() {
+    state.openPopover = null;
+    $("periodMenu").classList.add("hidden");
+    $("indicatorMenu").classList.add("hidden");
+    $("periodMenuBtn").classList.remove("open");
+    $("indicatorMenuBtn").classList.remove("open");
   }
 
-  // ---------- Docks & Tabs ----------
+  function togglePopover(name) {
+    const willOpen = state.openPopover !== name;
+    closePopovers();
+    if (!willOpen) return;
+    state.openPopover = name;
+    if (name === "period") {
+      $("periodMenu").classList.remove("hidden");
+      $("periodMenuBtn").classList.add("open");
+    } else if (name === "indicator") {
+      $("indicatorMenu").classList.remove("hidden");
+      $("indicatorMenuBtn").classList.add("open");
+    }
+  }
+
+  // ---------- Docks ----------
   function applyDockVisibility() {
     const ws = $("workspace");
     ws.classList.toggle("hide-left", state.hideLeft);
-    ws.classList.toggle("hide-right", state.hideRight);
     $("toggleLeftBtn").classList.toggle("active", !state.hideLeft);
-    $("toggleRightBtn").classList.toggle("active", !state.hideRight);
   }
 
   function toggleLeftDock() {
@@ -497,21 +537,15 @@
     applyDockVisibility();
   }
 
-  function toggleRightDock() {
-    state.hideRight = !state.hideRight;
-    localStorage.setItem("omatick.hideRight", state.hideRight ? "1" : "0");
-    applyDockVisibility();
+  // ---------- Chart Setup & TradingView Axis Fidelity ----------
+  function syncAutoScaleButton() {
+    if (!chart) return;
+    try {
+      const isAuto = chart.priceScale("right", 0).options().autoScale !== false;
+      $("autoScaleBtn").classList.toggle("active", isAuto);
+    } catch {}
   }
 
-  function applyDetailTab() {
-    document.querySelectorAll(".detail-tab").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.tab === state.detailTab);
-    });
-    $("tabBook").classList.toggle("hidden", state.detailTab !== "book");
-    $("tabTrades").classList.toggle("hidden", state.detailTab !== "trades");
-  }
-
-  // ---------- Chart Setup ----------
   function initChart() {
     const container = $("chartContainer");
     chart = LWC.createChart(container, {
@@ -532,18 +566,42 @@
       rightPriceScale: {
         autoScale: true,
         borderVisible: false,
+        ticksVisible: false,
+        entireTextOnly: true,
+        alignLabels: true,
+        minimumWidth: 68,
         scaleMargins: { top: 0.10, bottom: 0.08 },
       },
       timeScale: {
         borderVisible: false,
-        rightOffset: 6,
-        barSpacing: 8,
+        ticksVisible: false,
+        minimumHeight: 28,
+        rightOffset: 8,
+        barSpacing: 7.5,
         minBarSpacing: 2,
         timeVisible: true,
         secondsVisible: false,
+        tickMarkFormatter: formatTimeTick,
+      },
+      handleScroll: {
+        mouseWheel: true,
+        pressedMouseMove: true,
+        horzTouchDrag: true,
+        vertTouchDrag: true,
+      },
+      handleScale: {
+        axisPressedMouseMove: { time: true, price: true },
+        axisDoubleClickReset: { time: true, price: true },
+        mouseWheel: true,
+        pinch: true,
+      },
+      kineticScroll: {
+        mouse: false,
+        touch: true,
       },
       localization: {
         locale: "zh-CN",
+        timeFormatter: formatCrosshairTime,
       },
     });
 
@@ -558,6 +616,25 @@
       }
     });
     ro.observe(container);
+
+    // TradingView-style dynamic axis cursors (ns-resize on price axis, ew-resize on time axis)
+    container.addEventListener("mousemove", (e) => {
+      const rect = container.getBoundingClientRect();
+      const fromRight = rect.right - e.clientX;
+      const fromBottom = rect.bottom - e.clientY;
+      if (fromRight <= 70 && fromBottom > 28) {
+        container.style.cursor = "ns-resize";
+      } else if (fromBottom <= 28 && fromRight > 70) {
+        container.style.cursor = "ew-resize";
+      } else {
+        container.style.cursor = "crosshair";
+      }
+    });
+
+    // Keep bottom-right `auto` button synced when user drags or double-clicks the price axis
+    container.addEventListener("pointerup", () => setTimeout(syncAutoScaleButton, 0));
+    container.addEventListener("dblclick", () => setTimeout(syncAutoScaleButton, 0));
+    container.addEventListener("wheel", () => setTimeout(syncAutoScaleButton, 0), { passive: true });
 
     chart.subscribeCrosshairMove((param) => {
       if (!param || !param.time) {
@@ -635,6 +712,21 @@
     for (const p of [5, 10, 20, 60]) state.maByTime[p].clear();
   }
 
+  function enforceVolumeScaleLinear() {
+    if (!chart || chart.panes().length < 2) return;
+    try {
+      chart.priceScale("right", 1).applyOptions({
+        mode: LWC.PriceScaleMode.Normal,
+        autoScale: true,
+        ticksVisible: false,
+        borderVisible: false,
+        entireTextOnly: true,
+        minimumWidth: 68,
+        scaleMargins: { top: 0.22, bottom: 0.02 },
+      });
+    } catch {}
+  }
+
   function createVolumePane() {
     if (!state.showVolume) return;
     volumeSeries = chart.addSeries(
@@ -651,17 +743,10 @@
       },
       1
     );
-    try {
-      chart.priceScale("right", 1).applyOptions({
-        mode: LWC.PriceScaleMode.Normal,
-        autoScale: true,
-        scaleMargins: { top: 0.16, bottom: 0 },
-        borderVisible: false,
-      });
-    } catch {}
+    enforceVolumeScaleLinear();
     const panes = chart.panes();
     if (panes.length >= 2) {
-      panes[0].setStretchFactor(state.paneStretch[0] || 4.0);
+      panes[0].setStretchFactor(state.paneStretch[0] || 4.2);
       panes[1].setStretchFactor(state.paneStretch[1] || 1.0);
     }
   }
@@ -723,6 +808,7 @@
         });
       }
       volumeSeries.setData(volData);
+      enforceVolumeScaleLinear();
     }
 
     const maColors = getMAColors();
@@ -767,6 +853,7 @@
         return { time: pt.time, value: useAmt ? pt.amount : pt.volume, color: volumeBarColor(isUp) };
       });
       volumeSeries.setData(volData);
+      enforceVolumeScaleLinear();
     }
   }
 
@@ -782,14 +869,8 @@
       mode: lwcPriceScaleMode(state.scale),
       autoScale: true,
     });
-    if (chart.panes().length > 1) {
-      try {
-        chart.priceScale("right", 1).applyOptions({
-          mode: LWC.PriceScaleMode.Normal,
-          autoScale: true,
-        });
-      } catch {}
-    }
+    enforceVolumeScaleLinear();
+    syncAutoScaleButton();
     updateToolbarUI();
   }
 
@@ -900,31 +981,25 @@
       mode: lwcPriceScaleMode(state.scale),
       autoScale: true,
       borderVisible: false,
+      ticksVisible: false,
+      entireTextOnly: true,
+      minimumWidth: 68,
       scaleMargins: { top: 0.10, bottom: 0.08 },
     });
-    if (chart.panes().length > 1) {
-      try {
-        chart.priceScale("right", 1).applyOptions({
-          mode: LWC.PriceScaleMode.Normal,
-          autoScale: true,
-          scaleMargins: { top: 0.16, bottom: 0 },
-          borderVisible: false,
-        });
-      } catch {}
-    }
+    enforceVolumeScaleLinear();
 
     if (prevLogicalRange) {
       chart.timeScale().setVisibleLogicalRange(prevLogicalRange);
     } else if (bars.length > 130) {
       chart.timeScale().setVisibleLogicalRange({
         from: bars.length - 130,
-        to: bars.length + 6,
+        to: bars.length + 8,
       });
     } else {
       chart.timeScale().fitContent();
     }
 
-    updateWatermark();
+    syncAutoScaleButton();
     updateToolbarUI();
     renderDefaultHud();
   }
@@ -1012,18 +1087,12 @@
       mode: lwcPriceScaleMode(state.scale),
       autoScale: true,
       borderVisible: false,
+      ticksVisible: false,
+      entireTextOnly: true,
+      minimumWidth: 68,
       scaleMargins: { top: 0.10, bottom: 0.08 },
     });
-    if (chart.panes().length > 1) {
-      try {
-        chart.priceScale("right", 1).applyOptions({
-          mode: LWC.PriceScaleMode.Normal,
-          autoScale: true,
-          scaleMargins: { top: 0.16, bottom: 0 },
-          borderVisible: false,
-        });
-      } catch {}
-    }
+    enforceVolumeScaleLinear();
 
     if (prevLogicalRange) {
       chart.timeScale().setVisibleLogicalRange(prevLogicalRange);
@@ -1032,12 +1101,12 @@
     }
 
     $("minuteDateLabel").textContent = resp.date ? `分时 · ${resp.date}` : "分时";
-    updateWatermark();
+    syncAutoScaleButton();
     updateToolbarUI();
     renderDefaultHud();
   }
 
-  // ---------- Borderless Chart Legend ----------
+  // ---------- Borderless Chart Legend (complete quote + OHLCV) ----------
   function renderCurrentHud() {
     if (state.lastHoverTime) {
       renderHudAtTime(state.lastHoverTime);
@@ -1066,30 +1135,34 @@
     }
   }
 
+  function statusBadgeHtml() {
+    const cls = state.trading ? "hud-status live" : "hud-status";
+    const text = state.trading ? "交易中" : "已休市";
+    return `<span class="${cls}"><span class="hud-status-dot"></span>${text}</span>`;
+  }
+
   function renderHudAtTime(timeKey) {
     const key = typeof timeKey === "object" && timeKey !== null
-      ? `${timeKey.year}-${String(timeKey.month).padStart(2, "0")}-${String(timeKey.day).padStart(2, "0")}`
+      ? `${timeKey.year}-${pad2(timeKey.month)}-${pad2(timeKey.day)}`
       : String(timeKey);
     const item = state.barsByTime.get(key);
     if (!item) return;
 
     const pLabel = PERIOD_LABELS[state.period] || state.period;
-    const codeUpper = (state.code || "").toUpperCase();
+    const shortCode = stripExchange(state.code);
 
     if (state.period === "minute") {
       const dec = state.minuteData?.decimal || 2;
       const cls = dirClass(item.changePct);
-      const name = state.minuteData?.name || state.quote?.name || codeUpper;
+      const name = state.minuteData?.name || state.quote?.name || shortCode;
       const useAmt = useAmountForVolumePane(state.minuteData?.kind, "minute");
       const volHtml = useAmt
         ? `<span class="hud-kv"><span class="hud-k">额</span><span class="hud-v num">${fmtAmount(item.amount)}</span></span>`
         : `<span class="hud-kv"><span class="hud-k">量</span><span class="hud-v num">${fmtVol(item.volume)}</span></span>`;
       $("hudOhlcv").innerHTML = `
         <span class="hud-title">${escapeHtml(name)}</span>
-        <span class="hud-dot">·</span>
         <span class="hud-meta">${pLabel}</span>
-        <span class="hud-dot">·</span>
-        <span class="hud-meta num">${item.label}</span>
+        ${statusBadgeHtml()}
         <span class="hud-ohlc-group">
           <span class="hud-kv"><span class="hud-k">价</span><span class="hud-v num">${fmtPrice(item.price, dec)}</span></span>
           <span class="hud-kv"><span class="hud-k">均</span><span class="hud-v num">${fmtPrice(item.avgPrice, dec)}</span></span>
@@ -1104,7 +1177,7 @@
 
     const dec = state.klineData?.decimal || 2;
     const cls = dirClass(item.changePct);
-    const name = state.klineData?.name || state.quote?.name || codeUpper;
+    const name = state.klineData?.name || state.quote?.name || shortCode;
     const useAmt = useAmountForVolumePane(state.klineData?.kind, state.period);
     const volHtml = useAmt
       ? `<span class="hud-kv"><span class="hud-k">额</span><span class="hud-v num">${fmtAmount(item.amount)}</span></span>`
@@ -1112,16 +1185,14 @@
 
     $("hudOhlcv").innerHTML = `
       <span class="hud-title">${escapeHtml(name)}</span>
-      <span class="hud-dot">·</span>
       <span class="hud-meta">${pLabel}</span>
-      <span class="hud-dot">·</span>
-      <span class="hud-meta num">${item.label}</span>
+      ${statusBadgeHtml()}
       <span class="hud-ohlc-group">
         <span class="hud-kv"><span class="hud-k">开</span><span class="hud-v num">${fmtPrice(item.open, dec)}</span></span>
         <span class="hud-kv"><span class="hud-k">高</span><span class="hud-v num">${fmtPrice(item.high, dec)}</span></span>
         <span class="hud-kv"><span class="hud-k">低</span><span class="hud-v num">${fmtPrice(item.low, dec)}</span></span>
         <span class="hud-kv"><span class="hud-k">收</span><span class="hud-v num">${fmtPrice(item.close, dec)}</span></span>
-        <span class="hud-kv"><span class="hud-v num ${cls}">${fmtSigned(item.changePct, 2, "%")}</span></span>
+        <span class="hud-kv"><span class="hud-v num ${cls}">${fmtSigned(item.change, dec)} (${fmtSigned(item.changePct, 2, "%")})</span></span>
         ${volHtml}
       </span>
     `;
@@ -1184,18 +1255,14 @@
     }
   }
 
-  async function loadQuoteAndTrades() {
+  async function loadQuote() {
     try {
-      const [q, tr] = await Promise.all([
-        apiJSON(`/api/quote?code=${encodeURIComponent(state.code)}`),
-        apiJSON(`/api/trades?code=${encodeURIComponent(state.code)}&count=60`).catch(() => null),
-      ]);
+      const q = await apiJSON(`/api/quote?code=${encodeURIComponent(state.code)}`);
       state.quote = q;
       state.trading = !!q.trading;
-      renderQuote(q);
-      if (tr) renderTrades(tr);
-      updateMarketStatus(q.trading, q.serverTime);
+      renderQuoteHeader(q);
       updateToolbarUI();
+      renderCurrentHud();
     } catch (err) {
       console.error("quote error:", err);
     }
@@ -1214,108 +1281,12 @@
   }
 
   // ---------- Renderers ----------
-  function renderQuote(q) {
+  function renderQuoteHeader(q) {
     const dec = q.decimal || 2;
-    const cls = dirClass(q.change);
-    const ex = exchangeLabel(q.exchange);
-    const kLabel = kindLabel(q.kind);
-
-    $("hdrName").textContent = q.name || q.code;
-    $("hdrCode").textContent = q.code.replace(/^[a-z]+/i, "") || q.code.toUpperCase();
-
-    $("dtName").textContent = q.name || q.code;
-    $("dtCode").textContent = q.code.toUpperCase();
-    $("quoteKindTag").textContent = [ex, kLabel].filter(Boolean).join(" · ");
-
-    $("hdrPrice").textContent = fmtPrice(q.price, dec);
-    $("hdrChange").textContent = fmtSigned(q.change, dec);
-    $("hdrChange").className = `detail-change num ${cls}`;
-    $("hdrChangePct").textContent = fmtSigned(q.changePct, 2, "%");
-    $("hdrChangePct").className = `detail-changepct num ${cls}`;
-
+    $("hdrName").textContent = q.name || stripExchange(q.code);
+    $("hdrCode").textContent = stripExchange(q.code);
+    $("serverTime").textContent = q.serverTime ? `${q.serverTime} UTC+8` : "--:--:--";
     document.title = `${q.name} ${fmtPrice(q.price, dec)} (${fmtSigned(q.changePct, 2, "%")}) — Omatick`;
-
-    $("stOpen").textContent = q.open ? fmtPrice(q.open, dec) : "--";
-    $("stPrev").textContent = q.prevClose ? fmtPrice(q.prevClose, dec) : "--";
-    $("stHigh").textContent = q.high ? fmtPrice(q.high, dec) : "--";
-    $("stLow").textContent = q.low ? fmtPrice(q.low, dec) : "--";
-    $("stVol").textContent = fmtVol(q.volume);
-    $("stAmt").textContent = fmtAmount(q.amount);
-    $("stTurnover").textContent = q.turnover > 0 ? `${q.turnover.toFixed(2)}%` : "--";
-    $("stAmp").textContent = q.amplitude > 0 ? `${q.amplitude.toFixed(2)}%` : "--";
-    $("stOuter").textContent = q.outerDisc ? fmtVol(q.outerDisc) : "--";
-    $("stInner").textContent = q.insideDish ? fmtVol(q.insideDish) : "--";
-
-    const asks = q.asks || [];
-    const bids = q.bids || [];
-    const hasLevels = [...asks, ...bids].some((l) => l.price > 0 || l.volume > 0);
-    const showOrderbook = q.kind !== "index" && hasLevels;
-
-    $("orderbookCard").classList.toggle("hidden", !showOrderbook);
-    if (!showOrderbook) return;
-
-    $("intuitionTag").textContent = `现手 ${q.intuition || 0}`;
-    $("obMidPrice").textContent = fmtPrice(q.price, dec);
-    $("obMidPrice").className = `num ${cls}`;
-    $("obMidPct").textContent = fmtSigned(q.changePct, 2, "%");
-    $("obMidPct").className = `num ${cls}`;
-
-    const maxVol = Math.max(1, ...asks.map((x) => x.volume || 0), ...bids.map((x) => x.volume || 0));
-    const askLabels = ["卖一", "卖二", "卖三", "卖四", "卖五"];
-    const bidLabels = ["买一", "买二", "买三", "买四", "买五"];
-
-    const askHtml = [];
-    for (let i = 4; i >= 0; i--) {
-      const lv = asks[i] || { price: 0, volume: 0 };
-      const w = Math.min(72, (lv.volume / maxVol) * 72);
-      const pCls = priceDirClass(lv.price, q.prevClose);
-      askHtml.push(`
-        <div class="ob-row">
-          <div class="ob-bar ask" style="width:${w.toFixed(1)}%"></div>
-          <span class="ob-label">${askLabels[i]}</span>
-          <span class="ob-price num ${pCls}">${lv.price > 0 ? fmtPrice(lv.price, dec) : "--"}</span>
-          <span class="ob-vol num">${lv.volume > 0 ? lv.volume : "--"}</span>
-        </div>
-      `);
-    }
-    $("orderbookAsks").innerHTML = askHtml.join("");
-
-    const bidHtml = [];
-    for (let i = 0; i < 5; i++) {
-      const lv = bids[i] || { price: 0, volume: 0 };
-      const w = Math.min(72, (lv.volume / maxVol) * 72);
-      const pCls = priceDirClass(lv.price, q.prevClose);
-      bidHtml.push(`
-        <div class="ob-row">
-          <div class="ob-bar bid" style="width:${w.toFixed(1)}%"></div>
-          <span class="ob-label">${bidLabels[i]}</span>
-          <span class="ob-price num ${pCls}">${lv.price > 0 ? fmtPrice(lv.price, dec) : "--"}</span>
-          <span class="ob-vol num">${lv.volume > 0 ? lv.volume : "--"}</span>
-        </div>
-      `);
-    }
-    $("orderbookBids").innerHTML = bidHtml.join("");
-  }
-
-  function renderTrades(resp) {
-    const dec = resp.decimal || 2;
-    const list = resp.trades || [];
-    if (list.length === 0) {
-      $("tradesBody").innerHTML = `<div class="ob-empty">暂无逐笔成交</div>`;
-      return;
-    }
-    $("tradesBody").innerHTML = list.map((tr) => {
-      const sideText = tr.side === "buy" ? "B" : tr.side === "sell" ? "S" : "·";
-      const sideCls = tr.side === "buy" ? "up" : tr.side === "sell" ? "down" : "flat";
-      return `
-        <div class="trade-row">
-          <span class="trade-time num">${tr.time}</span>
-          <span class="trade-price num">${fmtPrice(tr.price, dec)}</span>
-          <span class="trade-vol num">${tr.volume}</span>
-          <span class="trade-side num ${sideCls}">${sideText}</span>
-        </div>
-      `;
-    }).join("");
   }
 
   function renderWatchlist() {
@@ -1328,7 +1299,7 @@
         <div class="wl-row ${active}" data-code="${item.code}">
           <div class="wl-info">
             <span class="wl-name">${escapeHtml(item.name)}</span>
-            <span class="wl-code num">${item.code.toUpperCase()}</span>
+            <span class="wl-code num">${stripExchange(item.code)}</span>
           </div>
           <span class="wl-price num">${item.price > 0 ? fmtPrice(item.price, dec) : "--"}</span>
           <span class="wl-pct num ${cls}">${item.price > 0 ? fmtSigned(item.changePct, 2, "%") : "--"}</span>
@@ -1345,38 +1316,44 @@
     btn.title = starred ? "移出自选" : "加入自选";
   }
 
-  function updateMarketStatus(trading, serverTime) {
-    const pill = $("marketStatus");
-    pill.classList.toggle("live", !!trading);
-    $("marketStatusText").textContent = trading ? "交易中" : "已休市";
-    $("serverTime").textContent = serverTime ? `${serverTime} UTC+8` : "--:--:--";
-  }
-
   function updateToolbarUI() {
+    // Primary period buttons + overflow indicator
+    const extraBtn = $("extraPeriodBtn");
+    if (!PRIMARY_PERIODS.has(state.period)) {
+      extraBtn.dataset.period = state.period;
+      extraBtn.textContent = PERIOD_SHORT[state.period] || state.period;
+      extraBtn.classList.remove("hidden");
+    } else {
+      extraBtn.classList.add("hidden");
+    }
+
     document.querySelectorAll("#periodGroup .tb-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.period === state.period);
     });
-    document.querySelectorAll("#adjustGroup .tb-btn").forEach((b) => {
+    document.querySelectorAll("#periodMenu .pop-item[data-period]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.period === state.period);
+    });
+
+    // Candle style icon state
+    const cBtn = $("candleStyleBtn");
+    cBtn.classList.toggle("color-on", state.candleStyle === "color");
+    cBtn.title = state.candleStyle === "mono"
+      ? "当前：黑白蜡烛（点击切红绿，快捷键 C）"
+      : "当前：红绿蜡烛（点击切黑白，快捷键 C）";
+
+    // Indicator popover checkmarks
+    document.querySelectorAll("#indicatorMenu [data-ma]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.ma === state.maMode);
+    });
+    $("popVolToggle").classList.toggle("active", state.showVolume);
+    document.querySelectorAll("#indicatorMenu [data-adjust]").forEach((b) => {
       b.classList.toggle("active", b.dataset.adjust === state.adjust);
     });
 
     const isMinute = state.period === "minute";
     const isDailyOrAbove = ["day", "week", "month"].includes(state.period);
     const isStock = !state.quote || state.quote.kind === "stock" || state.quote.kind === "";
-    const showAdjust = isDailyOrAbove && isStock;
-
-    $("adjustGroup").classList.toggle("disabled", !showAdjust);
-    $("adjustSep").classList.toggle("hidden", !showAdjust);
-
-    $("candleStyleLabel").textContent = state.candleStyle === "mono" ? "黑白" : "红绿";
-    $("candleStyleBtn").classList.toggle("active", true);
-
-    const maLabels = { ma20: "MA20", multi: "MA×4", off: "均线" };
-    $("maModeLabel").textContent = maLabels[state.maMode] || "MA20";
-    $("maModeBtn").classList.toggle("active", state.maMode !== "off");
-    $("maModeBtn").classList.toggle("hidden", isMinute);
-
-    $("volToggleBtn").classList.toggle("active", state.showVolume);
+    $("popAdjustWrap").classList.toggle("hidden", !(isDailyOrAbove && isStock));
 
     $("rangeGroup").classList.toggle("hidden", isMinute);
     $("minuteDateLabel").classList.toggle("hidden", !isMinute);
@@ -1391,13 +1368,14 @@
     state.code = code;
     localStorage.setItem("omatick.code", code);
     closeSearch();
+    closePopovers();
     renderWatchlist();
     updateStarButton();
 
     const activeRow = $("watchlistBody").querySelector(".wl-row.active");
     if (activeRow) activeRow.scrollIntoView({ block: "nearest" });
 
-    loadQuoteAndTrades();
+    loadQuote();
     loadChart(false);
   }
 
@@ -1408,6 +1386,7 @@
       state.lastKlinePeriod = nextPeriod;
       localStorage.setItem("omatick.lastKlinePeriod", nextPeriod);
     }
+    closePopovers();
     loadChart(false);
   }
 
@@ -1422,13 +1401,17 @@
     }
   }
 
-  function cycleMAMode() {
-    const order = ["ma20", "multi", "off"];
-    const idx = order.indexOf(state.maMode);
-    state.maMode = order[(idx + 1) % order.length];
+  function setMAMode(mode) {
+    state.maMode = mode;
     localStorage.setItem("omatick.maMode", state.maMode);
     updateToolbarUI();
     recolorKlineSeries();
+  }
+
+  function cycleMAMode() {
+    const order = ["ma20", "multi", "off"];
+    const idx = order.indexOf(state.maMode);
+    setMAMode(order[(idx + 1) % order.length]);
   }
 
   function toggleVolumePane() {
@@ -1462,30 +1445,16 @@
     const n = Number(rangeVal);
     if (!n || Number.isNaN(n)) return;
     const from = Math.max(0, bars.length - n);
-    chart.timeScale().setVisibleLogicalRange({ from, to: bars.length + 4 });
+    chart.timeScale().setVisibleLogicalRange({ from, to: bars.length + 6 });
   }
 
-  function resetAutoScale() {
+  function toggleAutoScale() {
     if (!chart) return;
-    chart.priceScale("right", 0).applyOptions({ autoScale: true });
-    if (chart.panes().length > 1) {
-      try {
-        chart.priceScale("right", 1).applyOptions({
-          mode: LWC.PriceScaleMode.Normal,
-          autoScale: true,
-        });
-      } catch {}
-    }
-    if (state.period === "minute") {
-      chart.timeScale().fitContent();
-      return;
-    }
-    const bars = state.klineData?.bars || [];
-    if (bars.length > 130) {
-      chart.timeScale().setVisibleLogicalRange({ from: bars.length - 130, to: bars.length + 6 });
-    } else {
-      chart.timeScale().fitContent();
-    }
+    const ps = chart.priceScale("right", 0);
+    const currentlyAuto = ps.options().autoScale !== false;
+    ps.applyOptions({ autoScale: !currentlyAuto });
+    enforceVolumeScaleLinear();
+    syncAutoScaleButton();
   }
 
   async function toggleWatchlist(code) {
@@ -1507,6 +1476,7 @@
   let searchDebounce = null;
 
   function openSearch() {
+    closePopovers();
     state.searchOpen = true;
     $("searchOverlay").classList.remove("hidden");
     const input = $("searchInput");
@@ -1562,7 +1532,7 @@
     const intervalMs = state.trading ? 3000 : 20000;
     state.refreshTimer = setTimeout(async () => {
       if (!document.hidden) {
-        await Promise.all([loadQuoteAndTrades(), loadWatchlist()]);
+        await Promise.all([loadQuote(), loadWatchlist()]);
         if (state.trading) {
           await loadChart(true);
         }
@@ -1574,41 +1544,62 @@
   // ---------- Event Wiring ----------
   function bindEvents() {
     $("toggleLeftBtn").addEventListener("click", toggleLeftDock);
-    $("toggleRightBtn").addEventListener("click", toggleRightDock);
     $("symbolTrigger").addEventListener("click", openSearch);
     $("wlAddBtn").addEventListener("click", openSearch);
     $("themeModeBtn").addEventListener("click", cycleThemeMode);
+    $("candleStyleBtn").addEventListener("click", toggleCandleStyle);
+    $("starBtn").addEventListener("click", () => toggleWatchlist(state.code));
 
     $("periodGroup").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-period]");
+      if (!btn || !btn.dataset.period) return;
+      switchPeriod(btn.dataset.period);
+    });
+
+    $("periodMenuBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      togglePopover("period");
+    });
+
+    $("periodMenu").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-period]");
       if (!btn) return;
       switchPeriod(btn.dataset.period);
     });
 
-    $("adjustGroup").addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-adjust]");
-      if (!btn) return;
-      state.adjust = btn.dataset.adjust;
-      localStorage.setItem("omatick.adjust", state.adjust);
-      loadChart(false);
+    $("indicatorMenuBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      togglePopover("indicator");
     });
 
-    $("candleStyleBtn").addEventListener("click", toggleCandleStyle);
-    $("maModeBtn").addEventListener("click", cycleMAMode);
-    $("volToggleBtn").addEventListener("click", toggleVolumePane);
+    $("indicatorMenu").addEventListener("click", (e) => {
+      const maBtn = e.target.closest("[data-ma]");
+      if (maBtn) {
+        setMAMode(maBtn.dataset.ma);
+        return;
+      }
+      if (e.target.closest("#popVolToggle")) {
+        toggleVolumePane();
+        return;
+      }
+      const adjBtn = e.target.closest("[data-adjust]");
+      if (adjBtn) {
+        state.adjust = adjBtn.dataset.adjust;
+        localStorage.setItem("omatick.adjust", state.adjust);
+        updateToolbarUI();
+        loadChart(false);
+      }
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!state.openPopover) return;
+      if (!e.target.closest(".menu-anchor")) closePopovers();
+    });
 
     $("hudIndToggle").addEventListener("click", () => {
       state.indExpanded = !state.indExpanded;
       localStorage.setItem("omatick.indExpanded", state.indExpanded ? "1" : "0");
       renderCurrentHud();
-    });
-
-    document.querySelector(".detail-tabs").addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-tab]");
-      if (!btn) return;
-      state.detailTab = btn.dataset.tab;
-      localStorage.setItem("omatick.detailTab", state.detailTab);
-      applyDetailTab();
     });
 
     $("rangeGroup").addEventListener("click", (e) => {
@@ -1618,14 +1609,7 @@
     });
     $("pctScaleBtn").addEventListener("click", () => setScaleMode("percent"));
     $("logScaleBtn").addEventListener("click", () => setScaleMode("log"));
-    $("autoScaleBtn").addEventListener("click", resetAutoScale);
-
-    $("starBtn").addEventListener("click", () => toggleWatchlist(state.code));
-    $("refreshBtn").addEventListener("click", () => {
-      loadQuoteAndTrades();
-      loadWatchlist();
-      loadChart(true);
-    });
+    $("autoScaleBtn").addEventListener("click", toggleAutoScale);
 
     $("watchlistBody").addEventListener("click", (e) => {
       const del = e.target.closest("[data-del]");
@@ -1690,13 +1674,20 @@
         return;
       }
 
-      if (state.searchOpen) {
-        if (e.key === "Escape") {
+      if (e.key === "Escape") {
+        if (state.searchOpen) {
           e.preventDefault();
           closeSearch();
+          return;
         }
-        return;
+        if (state.openPopover) {
+          e.preventDefault();
+          closePopovers();
+          return;
+        }
       }
+
+      if (state.searchOpen) return;
 
       const tag = document.activeElement?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
@@ -1708,9 +1699,6 @@
       } else if (e.key === "[") {
         e.preventDefault();
         toggleLeftDock();
-      } else if (e.key === "]") {
-        e.preventDefault();
-        toggleRightDock();
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
         cycleWatchlist(1);
@@ -1741,7 +1729,7 @@
         setScaleMode("log");
       } else if (e.key.toLowerCase() === "r") {
         e.preventDefault();
-        loadQuoteAndTrades();
+        loadQuote();
         loadWatchlist();
         loadChart(true);
       }
@@ -1751,12 +1739,11 @@
   // ---------- Boot ----------
   async function boot() {
     applyDockVisibility();
-    applyDetailTab();
     initChart();
     bindEvents();
     initThemeStream();
     updateToolbarUI();
-    await Promise.all([loadWatchlist(), loadQuoteAndTrades(), loadChart(false)]);
+    await Promise.all([loadWatchlist(), loadQuote(), loadChart(false)]);
     scheduleRefresh();
   }
 
