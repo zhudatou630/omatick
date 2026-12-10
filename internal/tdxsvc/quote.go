@@ -220,6 +220,14 @@ func (s *Service) convertQuote(code string, q *protocol.Quote, trading bool) *Qu
 		name = strings.ToUpper(code)
 	}
 
+	outerDisc := q.OuterDisc
+	insideDish := q.InsideDish
+	if protocol.IsIndex(code) {
+		// TDX index quotes do not have meaningful buy/sell outer/inner volume
+		outerDisc = 0
+		insideDish = 0
+	}
+
 	return &QuoteData{
 		Code:       code,
 		Number:     q.Code,
@@ -239,8 +247,8 @@ func (s *Service) convertQuote(code string, q *protocol.Quote, trading bool) *Qu
 		Amount:     math.Round(q.Kline.Amount.Float64()*100) / 100,
 		Turnover:   turnover,
 		Intuition:  q.Intuition,
-		OuterDisc:  q.OuterDisc,
-		InsideDish: q.InsideDish,
+		OuterDisc:  outerDisc,
+		InsideDish: insideDish,
 		ServerTime: formatServerTime(q.ServerTime),
 		Bids:       bids,
 		Asks:       asks,

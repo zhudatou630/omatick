@@ -3,122 +3,188 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Omatick — 轻量本地看盘</title>
+  <title>Omatick</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='5' fill='%23131722'/><path d='M5 16l4-5 4 3 6-7' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- Top Header -->
+    <!-- Edge-to-edge TradingView 38px Topbar -->
     <header class="topbar">
-      <div class="topbar-left">
-        <div class="brand" title="Omatick 本地行情终端">
-          <span class="brand-dot"></span>
-          <span class="brand-name">Omatick</span>
-        </div>
-
-        <div class="search-wrap" id="searchWrap">
-          <svg class="search-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
-            <circle cx="9" cy="9" r="6"></circle>
-            <path d="M13.5 13.5L17 17" stroke-linecap="round"></path>
+      <div class="tb-left">
+        <button id="toggleLeftBtn" class="tb-icon-btn" title="折叠/展开自选列表 ( [ )" aria-label="切换自选列表">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+            <rect x="2.5" y="3.5" width="13" height="11" rx="1.5"></rect>
+            <line x1="6.5" y1="3.5" x2="6.5" y2="14.5"></line>
           </svg>
-          <input
-            id="searchInput"
-            type="text"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="搜索代码 / 名称 / 拼音 ( / )"
-          />
-          <kbd class="search-kbd">/</kbd>
-          <div id="searchDropdown" class="search-dropdown hidden"></div>
-        </div>
-      </div>
+        </button>
 
-      <div class="topbar-center" id="activeHeader">
-        <div class="active-title">
+        <button id="symbolTrigger" class="symbol-pill" title="搜索切换标的 ( / 或 Ctrl+K )">
+          <svg class="symbol-search-ico" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="8" cy="8" r="4.6"></circle>
+            <path d="M11.6 11.6L15 15" stroke-linecap="round"></path>
+          </svg>
           <span id="hdrName" class="hdr-name">--</span>
-          <span id="hdrCode" class="hdr-code">--</span>
-          <span id="hdrKind" class="hdr-kind"></span>
-          <button id="starBtn" class="icon-btn star-btn" title="加入/移出自选股">☆</button>
+          <span id="hdrCode" class="hdr-code num">--</span>
+        </button>
+
+        <span class="tb-sep" aria-hidden="true"></span>
+
+        <div class="tb-group" id="periodGroup" role="tablist" aria-label="周期切换">
+          <button class="tb-btn" data-period="minute" title="分时 (Space)">分时</button>
+          <button class="tb-btn" data-period="1m">1m</button>
+          <button class="tb-btn" data-period="5m">5m</button>
+          <button class="tb-btn" data-period="15m">15m</button>
+          <button class="tb-btn" data-period="30m">30m</button>
+          <button class="tb-btn" data-period="60m">60m</button>
+          <button class="tb-btn active" data-period="day">日</button>
+          <button class="tb-btn" data-period="week">周</button>
+          <button class="tb-btn" data-period="month">月</button>
         </div>
-        <div class="active-price-wrap">
-          <span id="hdrPrice" class="hdr-price num">--</span>
-          <span id="hdrChange" class="hdr-change num">--</span>
-          <span id="hdrChangePct" class="hdr-changepct num">--</span>
+
+        <span class="tb-sep" id="adjustSep" aria-hidden="true"></span>
+
+        <div class="tb-group" id="adjustGroup" aria-label="复权方式">
+          <button class="tb-btn active" data-adjust="qfq" title="前复权">前复权</button>
+          <button class="tb-btn" data-adjust="none" title="不复权">不复权</button>
+          <button class="tb-btn" data-adjust="hfq" title="后复权">后复权</button>
+        </div>
+
+        <span class="tb-sep" id="chartCtrlSep" aria-hidden="true"></span>
+
+        <div class="tb-group" id="chartCtrlGroup">
+          <button id="candleStyleBtn" class="tb-btn tb-flat-toggle" title="切换 K 线画风：黑白 / 红绿 ( C )">
+            <span id="candleStyleLabel">黑白</span>
+          </button>
+          <button id="maModeBtn" class="tb-btn tb-flat-toggle active" title="切换均线：MA20 / 多均线 / 关闭 ( M )">
+            <span id="maModeLabel">MA20</span>
+          </button>
+          <button id="volToggleBtn" class="tb-btn tb-flat-toggle active" title="显示/隐藏成交量副图 ( V )">
+            <span>成交量</span>
+          </button>
         </div>
       </div>
 
-      <div class="topbar-right">
-        <div id="marketStatus" class="status-pill" title="A股交易时段状态">
-          <span class="status-dot"></span>
-          <span id="marketStatusText">连接中</span>
-          <span id="serverTime" class="status-time num"></span>
-        </div>
-        <button id="refreshBtn" class="icon-btn" title="立即刷新 (R)">↻</button>
+      <div class="tb-right">
+        <button id="starBtn" class="tb-icon-btn star-btn" title="加入/移出自选" aria-label="自选">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+            <path d="M9 2.7l1.95 3.95 4.36.64-3.16 3.08.75 4.34L9 12.66l-3.9 2.05.75-4.34-3.16-3.08 4.36-.64L9 2.7z" stroke-linejoin="round"></path>
+          </svg>
+        </button>
+
+        <button id="refreshBtn" class="tb-icon-btn" title="立即刷新 ( R )" aria-label="刷新">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14.2 9a5.2 5.2 0 1 1-1.35-3.5"></path>
+            <path d="M14.2 3.7v2.2h-2.2"></path>
+          </svg>
+        </button>
+
+        <button id="themeModeBtn" class="tb-icon-btn" title="切换外观：跟随 Omarchy / 浅色 / 深色" aria-label="外观主题">
+          <svg id="themeModeIcon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="9" cy="9" r="5.2"></circle>
+            <path d="M9 3.8v10.4a5.2 5.2 0 0 0 0-10.4z" fill="currentColor"></path>
+          </svg>
+        </button>
+
+        <button id="toggleRightBtn" class="tb-icon-btn" title="折叠/展开右侧详情 ( ] )" aria-label="切换右侧详情">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.35">
+            <rect x="2.5" y="3.5" width="13" height="11" rx="1.5"></rect>
+            <line x1="11.5" y1="3.5" x2="11.5" y2="14.5"></line>
+          </svg>
+        </button>
       </div>
     </header>
 
-    <!-- Main 3-Pane Workspace -->
-    <main class="workspace">
-      <!-- Left: Watchlist -->
-      <aside class="sidebar">
-        <div class="panel-header">
-          <span class="panel-title">自选股</span>
-          <span id="watchlistCount" class="panel-badge num">0</span>
+    <!-- Edge-to-edge 3-Pane Workspace (only internal 4px gutters, zero outer frame) -->
+    <main id="workspace" class="workspace">
+      <!-- Left Pane: Watchlist -->
+      <aside class="sidebar pane" id="leftDock">
+        <div class="pane-head">
+          <span class="pane-title">自选</span>
+          <button id="wlAddBtn" class="micro-icon-btn" title="添加标的到自选 ( / )" aria-label="添加标的">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+              <line x1="8" y1="3.5" x2="8" y2="12.5"></line>
+              <line x1="3.5" y1="8" x2="12.5" y2="8"></line>
+            </svg>
+          </button>
+        </div>
+        <div class="wl-cols">
+          <span>标的</span>
+          <span>最新</span>
+          <span>涨跌%</span>
         </div>
         <div id="watchlistBody" class="watchlist-body"></div>
       </aside>
 
-      <!-- Center: Chart -->
-      <section class="chart-pane">
-        <div class="chart-toolbar">
-          <div class="toolbar-group" id="periodGroup" role="tablist" aria-label="周期切换">
-            <button class="seg-btn" data-period="minute">分时</button>
-            <button class="seg-btn" data-period="1m">1m</button>
-            <button class="seg-btn" data-period="5m">5m</button>
-            <button class="seg-btn" data-period="15m">15m</button>
-            <button class="seg-btn" data-period="30m">30m</button>
-            <button class="seg-btn" data-period="60m">60m</button>
-            <button class="seg-btn active" data-period="day">日K</button>
-            <button class="seg-btn" data-period="week">周K</button>
-            <button class="seg-btn" data-period="month">月K</button>
-          </div>
-
-          <div class="toolbar-right">
-            <div class="toolbar-group" id="adjustGroup" aria-label="复权方式">
-              <button class="seg-btn active" data-adjust="qfq" title="前复权 (基于通达信除权除息)">前复权</button>
-              <button class="seg-btn" data-adjust="none" title="不复权">不复权</button>
-              <button class="seg-btn" data-adjust="hfq" title="后复权">后复权</button>
-            </div>
-
-            <button id="maToggleBtn" class="pill-btn active" title="显示/隐藏均线 MA5/10/20/60">MA</button>
-
-            <div class="toolbar-group scale-group" id="scaleGroup" aria-label="纵坐标模式">
-              <button class="seg-btn active" data-scale="normal" title="线性坐标">线性</button>
-              <button class="seg-btn" data-scale="log" title="对数坐标 Logarithmic (快捷键 L)">对数</button>
-              <button class="seg-btn" data-scale="percent" title="百分比坐标">百分比</button>
-            </div>
-          </div>
-        </div>
-
+      <!-- Center Pane: Hero Chart + Integrated Bottom Strip -->
+      <section class="chart-pane pane">
         <div class="chart-stage">
-          <!-- Crosshair HUD Legend -->
           <div id="chartHud" class="chart-hud">
-            <div class="hud-row" id="hudOhlcv"></div>
-            <div class="hud-row hud-ma" id="hudMa"></div>
+            <div class="hud-line-main" id="hudOhlcv"></div>
+            <div class="hud-line-ind" id="hudIndWrap">
+              <button id="hudIndToggle" class="hud-ind-link hidden" title="展开/收起指标数值"></button>
+              <div class="hud-ma-values" id="hudMa"></div>
+            </div>
           </div>
           <div id="chartNotice" class="chart-notice hidden"></div>
-          <div id="chartLoading" class="chart-loading hidden">加载行情中…</div>
+          <div id="chartLoading" class="chart-loading hidden">加载中…</div>
           <div id="chartContainer" class="chart-container"></div>
         </div>
+
+        <footer class="chart-footer">
+          <div class="cf-left" id="rangeGroup" aria-label="快捷时间范围">
+            <button class="cf-btn" data-range="22" title="近 1 个月">1M</button>
+            <button class="cf-btn" data-range="66" title="近 3 个月">3M</button>
+            <button class="cf-btn" data-range="132" title="近 6 个月">6M</button>
+            <button class="cf-btn" data-range="250" title="近 1 年">1Y</button>
+            <button class="cf-btn" data-range="all" title="显示全部">全部</button>
+          </div>
+          <div class="cf-left hidden" id="minuteDateLabel"></div>
+
+          <div class="cf-right">
+            <span id="serverTime" class="cf-clock num">--:--:--</span>
+            <span class="cf-sep" aria-hidden="true"></span>
+            <button class="cf-btn" id="pctScaleBtn" data-scale="percent" title="百分比坐标">%</button>
+            <button class="cf-btn" id="logScaleBtn" data-scale="log" title="对数坐标 ( L )">log</button>
+            <button class="cf-btn" id="autoScaleBtn" title="重置缩放与视图">auto</button>
+          </div>
+        </footer>
       </section>
 
-      <!-- Right: Quote / 5-level Orderbook / Trades -->
-      <aside class="quote-pane">
-        <div class="quote-card">
-          <div class="panel-header">
-            <span class="panel-title">实时盘口</span>
-            <span id="quoteKindTag" class="panel-badge">--</span>
+      <!-- Right Pane: TradingView-style Clean Quote & Details -->
+      <aside class="quote-pane pane" id="rightDock">
+        <div class="detail-hero">
+          <div class="detail-title-row">
+            <span id="dtName" class="detail-name">--</span>
           </div>
+          <div class="detail-sub-row">
+            <span id="dtCode" class="num">--</span>
+            <span class="dot-sep">·</span>
+            <span id="quoteKindTag">--</span>
+          </div>
+
+          <div class="detail-price-row">
+            <span id="hdrPrice" class="detail-price num">--</span>
+            <span class="detail-unit">CNY</span>
+          </div>
+          <div class="detail-change-row">
+            <span id="hdrChange" class="detail-change num">--</span>
+            <span id="hdrChangePct" class="detail-changepct num">--</span>
+            <span id="marketStatus" class="detail-status">
+              <span class="status-dot"></span>
+              <span id="marketStatusText">连接中</span>
+            </span>
+          </div>
+        </div>
+
+        <!-- Crisp Flat Underline Tabs (zero Shadcn pill boxes) -->
+        <div class="detail-tabs" role="tablist" aria-label="详情视图">
+          <button class="detail-tab active" data-tab="book" role="tab">盘口</button>
+          <button class="detail-tab" data-tab="trades" role="tab">逐笔</button>
+        </div>
+
+        <!-- Tab 1: Stats + 5-Level Orderbook -->
+        <div id="tabBook" class="detail-body">
           <div class="stats-grid" id="statsGrid">
             <div class="stat-item"><span class="stat-k">今开</span><span id="stOpen" class="stat-v num">--</span></div>
             <div class="stat-item"><span class="stat-k">昨收</span><span id="stPrev" class="stat-v num">--</span></div>
@@ -128,39 +194,62 @@
             <div class="stat-item"><span class="stat-k">成交额</span><span id="stAmt" class="stat-v num">--</span></div>
             <div class="stat-item"><span class="stat-k">换手率</span><span id="stTurnover" class="stat-v num">--</span></div>
             <div class="stat-item"><span class="stat-k">振幅</span><span id="stAmp" class="stat-v num">--</span></div>
-            <div class="stat-item"><span class="stat-k">外盘</span><span id="stOuter" class="stat-v num up">--</span></div>
-            <div class="stat-item"><span class="stat-k">内盘</span><span id="stInner" class="stat-v num down">--</span></div>
+            <div class="stat-item"><span class="stat-k">外盘</span><span id="stOuter" class="stat-v num">--</span></div>
+            <div class="stat-item"><span class="stat-k">内盘</span><span id="stInner" class="stat-v num">--</span></div>
+          </div>
+
+          <div class="orderbook-block" id="orderbookCard">
+            <div class="sub-head">
+              <span>五档</span>
+              <span id="intuitionTag" class="sub-meta num">现手 --</span>
+            </div>
+            <div id="orderbookAsks" class="ob-section"></div>
+            <div class="ob-mid">
+              <span id="obMidPrice" class="num">--</span>
+              <span id="obMidPct" class="num">--</span>
+            </div>
+            <div id="orderbookBids" class="ob-section"></div>
           </div>
         </div>
 
-        <div class="orderbook-card" id="orderbookCard">
-          <div class="panel-header">
-            <span class="panel-title">五档盘口</span>
-            <span id="intuitionTag" class="panel-badge num">现手 --</span>
-          </div>
-          <div id="orderbookAsks" class="ob-section"></div>
-          <div class="ob-mid">
-            <span id="obMidPrice" class="num">--</span>
-            <span id="obMidPct" class="num">--</span>
-          </div>
-          <div id="orderbookBids" class="ob-section"></div>
-        </div>
-
-        <div class="trades-card">
-          <div class="panel-header">
-            <span class="panel-title">分时逐笔</span>
-            <span class="panel-badge">最新成交</span>
-          </div>
+        <!-- Tab 2: Live Trades Tape -->
+        <div id="tabTrades" class="detail-body trades-pane hidden">
           <div class="trades-head">
             <span>时间</span>
             <span>价格</span>
             <span>手数</span>
-            <span>方向</span>
+            <span>向</span>
           </div>
           <div id="tradesBody" class="trades-body"></div>
         </div>
       </aside>
     </main>
+
+    <!-- Floating Command-Palette Symbol Search -->
+    <div id="searchOverlay" class="search-overlay hidden" role="dialog" aria-modal="true" aria-label="搜索证券">
+      <div class="search-dialog" id="searchDialog">
+        <div class="search-input-row">
+          <svg class="search-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="8" cy="8" r="4.8"></circle>
+            <path d="M11.8 11.8L15.2 15.2" stroke-linecap="round"></path>
+          </svg>
+          <input
+            id="searchInput"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="输入代码、中文名或拼音首字母…"
+          />
+          <kbd class="search-esc">ESC</kbd>
+        </div>
+        <div id="searchDropdown" class="search-results"></div>
+        <div class="search-foot">
+          <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+          <span><kbd>Enter</kbd> 切换</span>
+          <span><kbd>/</kbd> 搜索</span>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script src="/static/lightweight-charts.standalone.production.js"></script>
