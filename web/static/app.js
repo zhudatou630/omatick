@@ -57,6 +57,7 @@
     quote: null,
     klineData: null,
     minuteData: null,
+    renderedBars: [],
     barsByTime: new Map(),
     maByTime: { 5: new Map(), 10: new Map(), 20: new Map(), 60: new Map() },
     omarchyTheme: null,
@@ -79,6 +80,7 @@
   let prevCloseLine = null;
   let lastPriceLine = null;
   let maSeries = {};
+  let drawingMgr = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -367,6 +369,7 @@
     } else if (state.period === "minute" && state.minuteData) {
       recolorMinuteSeries();
     }
+    if (drawingMgr) drawingMgr.onThemeChanged();
   }
 
   function updateThemeIcon() {
@@ -620,6 +623,8 @@
     // TradingView-style dynamic axis cursors (ns-resize on price axis, ew-resize on time axis)
     container.addEventListener("mousemove", (e) => {
       const rect = container.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
       const fromRight = rect.right - e.clientX;
       const fromBottom = rect.bottom - e.clientY;
       if (fromRight <= 70 && fromBottom > 28) {
@@ -627,9 +632,29 @@
       } else if (fromBottom <= 28 && fromRight > 70) {
         container.style.cursor = "ew-resize";
       } else {
-        container.style.cursor = "crosshair";
+        const drawCursor = drawingMgr ? drawingMgr.getCursorOverride(x, y) : null;
+        container.style.cursor = drawCursor || "crosshair";
       }
     });
+
+    if (window.OmatickDrawings) {
+      drawingMgr = window.OmatickDrawings.createDrawingManager({
+        container,
+        stageEl: $("chartStage"),
+        getChart: () => chart,
+        getSeries: () => mainSeries,
+        getContext: () => ({
+          code: state.code,
+          period: state.period,
+          adjust: state.adjust,
+          scale: state.scale,
+          decimal: (state.period === "minute" ? state.minuteData?.decimal : state.klineData?.decimal) || state.quote?.decimal || 2,
+          bars: state.renderedBars,
+          palette: state.palette,
+        }),
+        apiJSON,
+      });
+    }
 
     // Keep bottom-right `auto` button synced when user drags or double-clicks the price axis
     container.addEventListener("pointerup", () => setTimeout(syncAutoScaleButton, 0));
@@ -872,6 +897,7 @@
     enforceVolumeScaleLinear();
     syncAutoScaleButton();
     updateToolbarUI();
+    if (drawingMgr) drawingMgr.redraw();
   }
 
   function setScaleMode(nextScale) {
@@ -948,8 +974,10 @@
       }
     }
 
+    state.renderedBars = bars;
     mainSeries.setData(candleData);
     if (volumeSeries) volumeSeries.setData(volData);
+    if (drawingMgr) drawingMgr.attachToSeries(mainSeries);
 
     const lastBar = bars.length > 0 ? bars[bars.length - 1] : null;
     syncMonoLastPriceLine(lastBar ? lastBar.close : 0);
@@ -1057,9 +1085,11 @@
       prevPrice = pt.price;
     }
 
+    state.renderedBars = pts;
     mainSeries.setData(priceData);
     avgSeries.setData(avgData);
     if (volumeSeries) volumeSeries.setData(volData);
+    if (drawingMgr) drawingMgr.attachToSeries(mainSeries);
 
     const lastPt = pts.length > 0 ? pts[pts.length - 1] : null;
     syncMonoLastPriceLine(lastPt ? lastPt.price : 0);
@@ -1377,6 +1407,7 @@
 
     loadQuote();
     loadChart(false);
+    if (drawingMgr) drawingMgr.loadForSymbol(code);
   }
 
   function switchPeriod(nextPeriod) {
@@ -1691,6 +1722,7 @@
 
       const tag = document.activeElement?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (drawingMgr && drawingMgr.handleKeyDown(e)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === "/") {
@@ -1743,7 +1775,12 @@
     bindEvents();
     initThemeStream();
     updateToolbarUI();
-    await Promise.all([loadWatchlist(), loadQuote(), loadChart(false)]);
+    await Promise.all([
+      loadWatchlist(),
+      loadQuote(),
+      loadChart(false),
+      drawingMgr ? drawingMgr.loadForSymbol(state.code) : Promise.resolve(),
+    ]);
     scheduleRefresh();
   }
 

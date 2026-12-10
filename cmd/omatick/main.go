@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"omatick/internal/config"
+	"omatick/internal/drawings"
 	"omatick/internal/server"
 	"omatick/internal/tdxsvc"
 	"omatick/internal/theme"
@@ -38,6 +39,11 @@ func main() {
 		log.Fatalf("init watchlist: %v", err)
 	}
 
+	dr, err := drawings.NewStore(config.DrawingsPath())
+	if err != nil {
+		log.Fatalf("init drawings: %v", err)
+	}
+
 	tw := theme.NewWatcher(config.OmarchyThemeDir())
 	defer tw.Close()
 
@@ -47,7 +53,7 @@ func main() {
 	}
 	defer tdxSvc.Close()
 
-	srv := server.New(tdxSvc, wl, tw, web.FS)
+	srv := server.New(tdxSvc, wl, dr, tw, web.FS)
 
 	ln, addr, err := listenLocal(*port)
 	if err != nil {

@@ -121,7 +121,7 @@
       </div>
     </header>
 
-    <!-- Pure 2-Pane Workspace: Left Watchlist + Hero Chart -->
+    <!-- 3-Pane TradingView Workspace: Left Watchlist + 40px Drawing Rail + Hero Chart -->
     <main id="workspace" class="workspace">
       <aside class="sidebar pane" id="leftDock">
         <div class="pane-head">
@@ -141,8 +141,153 @@
         <div id="watchlistBody" class="watchlist-body"></div>
       </aside>
 
+      <!-- TradingView-Style Left Drawing Toolbar (40px) -->
+      <aside class="draw-rail pane" id="drawRail" aria-label="画线工具栏">
+        <div class="draw-rail-scroll">
+          <button class="dr-btn active" data-tool="cursor" title="十字光标（选择与编辑画线）" aria-label="十字光标">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
+              <line x1="10" y1="2.5" x2="10" y2="7.2"></line>
+              <line x1="10" y1="12.8" x2="10" y2="17.5"></line>
+              <line x1="2.5" y1="10" x2="7.2" y2="10"></line>
+              <line x1="12.8" y1="10" x2="17.5" y2="10"></line>
+              <circle cx="10" cy="10" r="1.2" fill="currentColor" stroke="none"></circle>
+            </svg>
+          </button>
+
+          <span class="dr-sep" aria-hidden="true"></span>
+
+          <button class="dr-btn" data-tool="trend" title="趋势线（两点连线）" aria-label="趋势线">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
+              <line x1="5.2" y1="14.8" x2="14.8" y2="5.2"></line>
+              <circle cx="4" cy="16" r="1.7" fill="var(--surface)"></circle>
+              <circle cx="16" cy="4" r="1.7" fill="var(--surface)"></circle>
+            </svg>
+          </button>
+
+          <button class="dr-btn" data-tool="hline" title="水平线（支撑/阻力）" aria-label="水平线">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
+              <line x1="2.5" y1="10" x2="8.2" y2="10"></line>
+              <line x1="11.8" y1="10" x2="17.5" y2="10"></line>
+              <circle cx="10" cy="10" r="1.8" fill="var(--surface)"></circle>
+            </svg>
+          </button>
+
+          <button class="dr-btn" data-tool="hray" title="水平射线（从点击处向右延伸）" aria-label="水平射线">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
+              <line x1="6.8" y1="10" x2="17.5" y2="10"></line>
+              <circle cx="5" cy="10" r="1.8" fill="var(--surface)"></circle>
+            </svg>
+          </button>
+
+          <button class="dr-btn" data-tool="path" title="折线（多次单击连续画线，双击或右键完成）" aria-label="折线">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3.5,14.5 7.8,7.5 12.2,12.5 16.5,5.5"></polyline>
+              <circle cx="3.5" cy="14.5" r="1.4" fill="var(--surface)"></circle>
+              <circle cx="7.8" cy="7.5" r="1.4" fill="var(--surface)"></circle>
+              <circle cx="12.2" cy="12.5" r="1.4" fill="var(--surface)"></circle>
+              <circle cx="16.5" cy="5.5" r="1.4" fill="var(--surface)"></circle>
+            </svg>
+          </button>
+
+          <button class="dr-btn" data-tool="rect" title="矩形区域（箱体/缺口/供需区）" aria-label="矩形">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round">
+              <rect x="3.5" y="5.5" width="13" height="9" rx="0.8"></rect>
+              <circle cx="3.5" cy="5.5" r="1.4" fill="var(--surface)"></circle>
+              <circle cx="16.5" cy="14.5" r="1.4" fill="var(--surface)"></circle>
+            </svg>
+          </button>
+
+          <button class="dr-btn" data-tool="fib" title="简洁斐波那契回撤（0 / 0.382 / 0.5 / 0.618 / 1）" aria-label="斐波那契">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round">
+              <line x1="3" y1="4.5" x2="17" y2="4.5"></line>
+              <line x1="3" y1="8.2" x2="17" y2="8.2" stroke-opacity="0.72"></line>
+              <line x1="3" y1="11.8" x2="17" y2="11.8" stroke-opacity="0.72"></line>
+              <line x1="3" y1="15.5" x2="17" y2="15.5"></line>
+              <circle cx="5.2" cy="15.5" r="1.3" fill="var(--surface)"></circle>
+              <circle cx="14.8" cy="4.5" r="1.3" fill="var(--surface)"></circle>
+            </svg>
+          </button>
+
+          <button class="dr-btn" data-tool="eq11" title="1:1 等距测幅（依次点击起点、终点、回调点）" aria-label="1:1等距">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="3" y1="16" x2="7.5" y2="9.5"></line>
+              <line x1="7.5" y1="9.5" x2="11" y2="12.5" stroke-dasharray="1.8 1.8" stroke-opacity="0.75"></line>
+              <line x1="11" y1="12.5" x2="15.5" y2="6"></line>
+              <line x1="12" y1="4.5" x2="17.5" y2="4.5" stroke-width="1.45"></line>
+              <circle cx="3" cy="16" r="1.25" fill="var(--surface)"></circle>
+              <circle cx="7.5" cy="9.5" r="1.25" fill="var(--surface)"></circle>
+              <circle cx="11" cy="12.5" r="1.25" fill="var(--surface)"></circle>
+            </svg>
+          </button>
+
+          <span class="dr-sep" aria-hidden="true"></span>
+
+          <button class="dr-btn" data-tool="measure" title="测距尺（测量涨跌幅、K线根数与天数）" aria-label="测距尺">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M13.5 3.3l3.2 3.2-10.2 10.2-3.2-3.2L13.5 3.3z"></path>
+              <line x1="11.2" y1="5.6" x2="12.6" y2="7"></line>
+              <line x1="8.8" y1="8" x2="10.2" y2="9.4"></line>
+              <line x1="6.4" y1="10.4" x2="7.8" y2="11.8"></line>
+            </svg>
+          </button>
+
+          <button class="dr-btn" id="drawMagnetBtn" title="磁铁吸附：关闭（点击开启自动吸附 K 线高低开收）" aria-label="磁铁吸附">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5.5 4.5v5.8a4.5 4.5 0 0 0 9 0V4.5"></path>
+              <line x1="4" y1="4.5" x2="7" y2="4.5"></line>
+              <line x1="13" y1="4.5" x2="16" y2="4.5"></line>
+              <line x1="5.5" y1="7.2" x2="7" y2="7.2"></line>
+              <line x1="13" y1="7.2" x2="14.5" y2="7.2"></line>
+            </svg>
+          </button>
+
+          <button class="dr-btn" id="drawStayBtn" title="连续画线模式：关闭（开启后画完自动保持当前工具）" aria-label="连续画线">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12.5 3.8l3.7 3.7-7.8 7.8-4 .6.6-4 7.5-8.1z"></path>
+              <circle cx="15" cy="14.5" r="2.2" fill="var(--surface)"></circle>
+            </svg>
+          </button>
+
+          <button class="dr-btn active" id="drawSyncBtn" title="跨周期显示：已开启（切周期自动同步画线，点击切为仅当前周期）" aria-label="跨周期同步">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="10,3.2 16.8,6.8 10,10.4 3.2,6.8"></polygon>
+              <polyline points="3.2,10.5 10,14.1 16.8,10.5"></polyline>
+              <polyline points="3.2,13.8 10,17.4 16.8,13.8"></polyline>
+            </svg>
+          </button>
+
+          <button class="dr-btn" id="drawHideBtn" title="隐藏/显示全部画线" aria-label="显示或隐藏画线">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.5 10s2.8-4.8 7.5-4.8S17.5 10 17.5 10s-2.8 4.8-7.5 4.8S2.5 10 2.5 10z"></path>
+              <circle cx="10" cy="10" r="2.1"></circle>
+            </svg>
+          </button>
+
+          <button class="dr-btn" id="drawUndoBtn" title="撤销上一步画线操作" aria-label="撤销">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="7,5.5 3.5,9 7,12.5"></polyline>
+              <path d="M3.8 9h7.8a4.4 4.4 0 1 1 0 8.8H9.5"></path>
+            </svg>
+          </button>
+
+          <div class="dr-menu-anchor">
+            <button class="dr-btn" id="drawClearBtn" title="清空画线" aria-label="清空画线">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4.5 6h11"></path>
+                <path d="M8 6V4.2h4V6"></path>
+                <path d="M6 6l.7 9.8a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9L14 6"></path>
+              </svg>
+            </button>
+            <div id="drawClearMenu" class="tv-popover dr-popover hidden" role="menu">
+              <button class="pop-item" id="drawClearPeriod"><span>清空当前周期画线</span></button>
+              <button class="pop-item dr-danger" id="drawClearAll"><span>清空本标的全部画线</span></button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
       <section class="chart-pane pane">
-        <div class="chart-stage">
+        <div class="chart-stage" id="chartStage">
           <div id="chartHud" class="chart-hud">
             <div class="hud-line-main" id="hudOhlcv"></div>
             <div class="hud-line-ind" id="hudIndWrap">
@@ -150,6 +295,34 @@
               <div class="hud-ma-values" id="hudMa"></div>
             </div>
           </div>
+
+          <!-- TradingView-Style Floating Selected-Drawing Toolbar -->
+          <div id="drawFloatBar" class="draw-float-bar hidden" role="toolbar" aria-label="画线属性">
+            <span class="dfb-grip" id="drawFloatGrip" title="拖动工具栏">
+              <svg viewBox="0 0 8 14" fill="currentColor">
+                <circle cx="2" cy="3" r="1"></circle><circle cx="6" cy="3" r="1"></circle>
+                <circle cx="2" cy="7" r="1"></circle><circle cx="6" cy="7" r="1"></circle>
+                <circle cx="2" cy="11" r="1"></circle><circle cx="6" cy="11" r="1"></circle>
+              </svg>
+            </span>
+            <div class="dfb-colors" id="drawFloatColors"></div>
+            <span class="dfb-sep"></span>
+            <button class="dfb-btn" id="drawFloatWidth" title="切换线宽"></button>
+            <button class="dfb-btn" id="drawFloatStyle" title="切换线型（实线/虚线/点线）"></button>
+            <div class="dfb-extra" id="drawFloatExtra"></div>
+            <span class="dfb-sep"></span>
+            <button class="dfb-text-btn" id="drawFloatScope" title="切换此画线跨周期可见性"></button>
+            <button class="dfb-btn" id="drawFloatLock" title="锁定/解锁防误拖"></button>
+            <button class="dfb-btn dfb-del" id="drawFloatDelete" title="删除此画线">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3.5 4.8h9"></path>
+                <path d="M6.4 4.8V3.4h3.2v1.4"></path>
+                <path d="M4.8 4.8l.6 7.8a.8.8 0 0 0 .8.7h3.6a.8.8 0 0 0 .8-.7l.6-7.8"></path>
+              </svg>
+            </button>
+          </div>
+
+          <div id="drawHintPill" class="draw-hint-pill hidden"></div>
           <div id="chartNotice" class="chart-notice hidden"></div>
           <div id="chartLoading" class="chart-loading hidden">加载中…</div>
           <div id="chartContainer" class="chart-container"></div>
@@ -204,6 +377,7 @@
   </div>
 
   <script src="/static/lightweight-charts.standalone.production.js"></script>
+  <script src="/static/drawings.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

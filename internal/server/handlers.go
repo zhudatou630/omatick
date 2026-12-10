@@ -287,3 +287,46 @@ func (s *Server) handleTrades(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
+
+func (s *Server) handleDrawingsGet(w http.ResponseWriter, r *http.Request) {
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	if code == "" {
+		writeErr(w, http.StatusBadRequest, "missing code")
+		return
+	}
+	if norm, err := s.tdx.NormalizeCode(code); err == nil {
+		code = norm
+	}
+	items := s.drawings.Get(code)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code":  code,
+		"items": items,
+	})
+}
+
+func (s *Server) handleDrawingsPut(w http.ResponseWriter, r *http.Request) {
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	if code == "" {
+		writeErr(w, http.StatusBadRequest, "missing code")
+		return
+	}
+	if norm, err := s.tdx.NormalizeCode(code); err == nil {
+		code = norm
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20) // 2 MiB guard
+	var body struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	if err := s.drawings.Set(code, body.Items); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code":  code,
+		"count": len(body.Items),
+	})
+}

@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"net/http"
 
+	"omatick/internal/drawings"
 	"omatick/internal/tdxsvc"
 	"omatick/internal/theme"
 	"omatick/internal/watchlist"
@@ -12,15 +13,17 @@ import (
 type Server struct {
 	tdx       *tdxsvc.Service
 	watchlist *watchlist.Store
+	drawings  *drawings.Store
 	theme     *theme.Watcher
 	webFS     fs.FS
 	mux       *http.ServeMux
 }
 
-func New(tdxSvc *tdxsvc.Service, wl *watchlist.Store, tw *theme.Watcher, webFS fs.FS) *Server {
+func New(tdxSvc *tdxsvc.Service, wl *watchlist.Store, dr *drawings.Store, tw *theme.Watcher, webFS fs.FS) *Server {
 	s := &Server{
 		tdx:       tdxSvc,
 		watchlist: wl,
+		drawings:  dr,
 		theme:     tw,
 		webFS:     webFS,
 		mux:       http.NewServeMux(),
@@ -41,6 +44,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/watchlist", s.handleWatchlistGet)
 	s.mux.HandleFunc("POST /api/watchlist", s.handleWatchlistAdd)
 	s.mux.HandleFunc("DELETE /api/watchlist", s.handleWatchlistDelete)
+	s.mux.HandleFunc("GET /api/drawings", s.handleDrawingsGet)
+	s.mux.HandleFunc("PUT /api/drawings", s.handleDrawingsPut)
 	s.mux.HandleFunc("GET /api/quote", s.handleQuote)
 	s.mux.HandleFunc("GET /api/quotes", s.handleQuotes)
 	s.mux.HandleFunc("GET /api/kline", s.handleKline)

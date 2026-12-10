@@ -30,6 +30,10 @@ func WatchlistPath() string {
 	return filepath.Join(DataDir(), "watchlist.json")
 }
 
+func DrawingsPath() string {
+	return filepath.Join(DataDir(), "drawings.json")
+}
+
 func ChromeProfileDir() string {
 	return filepath.Join(DataDir(), "chrome-profile")
 }
