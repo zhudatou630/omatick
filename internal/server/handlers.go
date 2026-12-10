@@ -250,8 +250,18 @@ func (s *Server) handleKline(w http.ResponseWriter, r *http.Request) {
 	period := r.URL.Query().Get("period")
 	adjust := r.URL.Query().Get("adjust")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	tail, _ := strconv.Atoi(r.URL.Query().Get("tail"))
+	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	refresh := r.URL.Query().Get("refresh") == "1"
 
-	resp, err := s.tdx.GetKline(code, period, adjust, limit)
+	resp, err := s.tdx.GetKline(code, period, adjust, tdxsvc.KlineOptions{
+		Limit:        limit,
+		Tail:         tail,
+		Before:       before,
+		Offset:       offset,
+		ForceRefresh: refresh,
+	})
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return

@@ -69,6 +69,11 @@
     openPopover: null, // "period" | "indicator" | null
     refreshTimer: null,
     chartRequestId: 0,
+    quoteRequestId: 0,
+    chartLoading: false,
+    hasMoreHistory: false,
+    loadingMoreHistory: false,
+    historyLoadFailedAt: 0,
     paneStretch: [4.2, 1.0],
     lastHoverTime: null,
   };
@@ -670,6 +675,17 @@
       state.lastHoverTime = param.time;
       renderHudAtTime(param.time);
     });
+
+    chart.timeScale().subscribeVisibleLogicalRangeChange((logicalRange) => {
+      if (!logicalRange || !mainSeries || avgSeries) return;
+      if (!state.hasMoreHistory || state.loadingMoreHistory || state.chartLoading) return;
+      if (state.period === "minute" || ["day", "week", "month"].includes(state.period)) return;
+      if (Date.now() - state.historyLoadFailedAt < 5000) return;
+      const info = mainSeries.barsInLogicalRange(logicalRange);
+      if (info !== null && info.barsBefore < 60) {
+        loadMoreHistory();
+      }
+    });
   }
 
   function clearLastPriceLine() {
@@ -924,14 +940,8 @@
     return out;
   }
 
-  function renderKlineChart(resp, preserveRange = false) {
-    const prevLogicalRange = preserveRange && chart ? chart.timeScale().getVisibleLogicalRange() : null;
-    clearChartSeries();
-
-    const dec = resp.decimal || 2;
-    const minMove = Number((1 / Math.pow(10, dec)).toFixed(dec));
-
-    let bars = resp.bars || [];
+  function buildKlineSeriesData(rawBars, kind, period) {
+    let bars = rawBars || [];
     let clippedCount = 0;
     if (state.scale === "log") {
       const positive = bars.filter((b) => b.low > 0 && b.open > 0 && b.high > 0 && b.close > 0);
@@ -946,16 +956,10 @@
       $("chartNotice").classList.add("hidden");
     }
 
-    mainSeries = chart.addSeries(LWC.CandlestickSeries, {
-      ...candleSeriesColors(),
-      priceFormat: { type: "price", precision: dec, minMove },
-    }, 0);
-
-    createVolumePane();
-
+    state.barsByTime.clear();
     const candleData = [];
     const volData = [];
-    const useAmt = useAmountForVolumePane(resp.kind, resp.period);
+    const useAmt = useAmountForVolumePane(kind, period);
     for (const b of bars) {
       state.barsByTime.set(String(b.time), b);
       candleData.push({
@@ -974,9 +978,43 @@
       }
     }
 
+    const maData = {};
+    for (const per of [5, 10, 20, 60]) {
+      state.maByTime[per].clear();
+      const pts = computeMA(bars, per);
+      for (const pt of pts) state.maByTime[per].set(String(pt.time), pt.value);
+      maData[per] = pts;
+    }
+
+    return {
+      bars: bars.slice(),
+      candleData,
+      volData,
+      maData,
+    };
+  }
+
+  function renderKlineChart(resp, preserveRange = false) {
+    const prevLen = state.renderedBars.length;
+    const prevLogicalRange = preserveRange && chart ? chart.timeScale().getVisibleLogicalRange() : null;
+    clearChartSeries();
+
+    const dec = resp.decimal || 2;
+    const minMove = Number((1 / Math.pow(10, dec)).toFixed(dec));
+
+    mainSeries = chart.addSeries(LWC.CandlestickSeries, {
+      ...candleSeriesColors(),
+      priceFormat: { type: "price", precision: dec, minMove },
+    }, 0);
+
+    createVolumePane();
+
+    const built = buildKlineSeriesData(resp.bars || [], resp.kind, resp.period);
+    const bars = built.bars;
+
     state.renderedBars = bars;
-    mainSeries.setData(candleData);
-    if (volumeSeries) volumeSeries.setData(volData);
+    mainSeries.setData(built.candleData);
+    if (volumeSeries) volumeSeries.setData(built.volData);
     if (drawingMgr) drawingMgr.attachToSeries(mainSeries);
 
     const lastBar = bars.length > 0 ? bars[bars.length - 1] : null;
@@ -985,8 +1023,6 @@
     const maColors = getMAColors();
     const activeSet = new Set(activeMAPeriods());
     for (const per of [5, 10, 20, 60]) {
-      const pts = computeMA(bars, per);
-      for (const pt of pts) state.maByTime[per].set(String(pt.time), pt.value);
       maSeries[per] = chart.addSeries(LWC.LineSeries, {
         color: maColors[per] || state.palette.monoMa,
         lineWidth: per === 20 && state.maMode === "ma20" ? 1.2 : 1,
@@ -995,7 +1031,7 @@
         priceLineVisible: false,
         visible: activeSet.has(per),
       }, 0);
-      maSeries[per].setData(pts);
+      maSeries[per].setData(built.maData[per]);
     }
 
     const isIntraday = !["day", "week", "month"].includes(resp.period);
@@ -1016,8 +1052,16 @@
     });
     enforceVolumeScaleLinear();
 
-    if (prevLogicalRange) {
-      chart.timeScale().setVisibleLogicalRange(prevLogicalRange);
+    if (prevLogicalRange && prevLen > 0 && bars.length > 0) {
+      const delta = bars.length - prevLen;
+      let from = prevLogicalRange.from + delta;
+      let to = prevLogicalRange.to + delta;
+      if (to <= 0) {
+        const span = Math.max(20, prevLogicalRange.to - prevLogicalRange.from);
+        from = 0;
+        to = Math.min(bars.length + 4, span);
+      }
+      chart.timeScale().setVisibleLogicalRange({ from, to });
     } else if (bars.length > 130) {
       chart.timeScale().setVisibleLogicalRange({
         from: bars.length - 130,
@@ -1085,7 +1129,7 @@
       prevPrice = pt.price;
     }
 
-    state.renderedBars = pts;
+    state.renderedBars = pts.slice();
     mainSeries.setData(priceData);
     avgSeries.setData(avgData);
     if (volumeSeries) volumeSeries.setData(volData);
@@ -1255,9 +1299,257 @@
     }
   }
 
+  function cmpBarTime(a, b) {
+    if (a === b) return 0;
+    return a < b ? -1 : 1;
+  }
+
+  function mergeTailBars(resp) {
+    if (
+      !mainSeries ||
+      avgSeries ||
+      !state.klineData ||
+      !Array.isArray(state.klineData.bars) ||
+      state.klineData.code !== resp?.code ||
+      state.klineData.period !== resp?.period ||
+      state.klineData.adjust !== resp?.adjust
+    ) {
+      return false;
+    }
+    const incoming = resp?.bars || [];
+    if (incoming.length === 0) return true;
+
+    const allBars = state.klineData.bars;
+    if (allBars.length === 0) return false;
+
+    const lastExisting = allBars[allBars.length - 1];
+    // If incoming starts strictly after our last bar, there is a gap (e.g. after sleep) -> full reload
+    if (cmpBarTime(incoming[0].time, lastExisting.time) > 0) return false;
+
+    // Detect week/month bar timestamp replacement: tail spans across lastExisting.time without containing it
+    if (
+      cmpBarTime(incoming[0].time, lastExisting.time) < 0 &&
+      cmpBarTime(incoming[incoming.length - 1].time, lastExisting.time) > 0 &&
+      !incoming.some((b) => b.time === lastExisting.time)
+    ) {
+      return false;
+    }
+
+    // Verify continuity of overlapping prior bars (catches ex-dividend QFQ shifts & history edits)
+    const tailScanStart = Math.max(0, allBars.length - incoming.length - 4);
+    for (const inc of incoming) {
+      if (cmpBarTime(inc.time, lastExisting.time) >= 0) break;
+      let matched = null;
+      for (let i = allBars.length - 1; i >= tailScanStart; i--) {
+        if (allBars[i].time === inc.time) {
+          matched = allBars[i];
+          break;
+        }
+      }
+      if (!matched) return false;
+      if (
+        matched.open !== inc.open ||
+        matched.high !== inc.high ||
+        matched.low !== inc.low ||
+        matched.close !== inc.close
+      ) {
+        return false;
+      }
+    }
+
+    const toApply = incoming.filter((b) => cmpBarTime(b.time, lastExisting.time) >= 0);
+    if (toApply.length === 0) return true;
+
+    const useAmt = useAmountForVolumePane(state.klineData.kind, state.period);
+    let renderedStartIdx = state.renderedBars.length;
+    let appended = false;
+    let changed = false;
+
+    for (const inc of toApply) {
+      const curLast = allBars[allBars.length - 1];
+      const validForLog = state.scale !== "log" || (inc.low > 0 && inc.open > 0 && inc.high > 0 && inc.close > 0);
+
+      if (inc.time === curLast.time) {
+        if (
+          curLast.open === inc.open &&
+          curLast.high === inc.high &&
+          curLast.low === inc.low &&
+          curLast.close === inc.close &&
+          curLast.volume === inc.volume &&
+          curLast.amount === inc.amount &&
+          curLast.change === inc.change &&
+          curLast.changePct === inc.changePct
+        ) {
+          continue;
+        }
+        allBars[allBars.length - 1] = inc;
+        state.barsByTime.set(String(inc.time), inc);
+        if (validForLog) {
+          const rb = state.renderedBars;
+          if (rb.length > 0 && rb[rb.length - 1].time === inc.time) {
+            rb[rb.length - 1] = inc;
+            renderedStartIdx = Math.min(renderedStartIdx, rb.length - 1);
+          } else {
+            rb.push(inc);
+            renderedStartIdx = Math.min(renderedStartIdx, rb.length - 1);
+            appended = true;
+          }
+          mainSeries.update({
+            time: inc.time,
+            open: inc.open,
+            high: inc.high,
+            low: inc.low,
+            close: inc.close,
+          });
+          if (volumeSeries) {
+            volumeSeries.update({
+              time: inc.time,
+              value: useAmt ? inc.amount : inc.volume,
+              color: volumeBarColor(inc.close >= inc.open),
+            });
+          }
+          changed = true;
+        }
+      } else {
+        allBars.push(inc);
+        state.klineData.count = allBars.length;
+        state.barsByTime.set(String(inc.time), inc);
+        if (validForLog) {
+          const rb = state.renderedBars;
+          rb.push(inc);
+          renderedStartIdx = Math.min(renderedStartIdx, rb.length - 1);
+          mainSeries.update({
+            time: inc.time,
+            open: inc.open,
+            high: inc.high,
+            low: inc.low,
+            close: inc.close,
+          });
+          if (volumeSeries) {
+            volumeSeries.update({
+              time: inc.time,
+              value: useAmt ? inc.amount : inc.volume,
+              color: volumeBarColor(inc.close >= inc.open),
+            });
+          }
+          appended = true;
+          changed = true;
+        }
+      }
+    }
+
+    if (!changed) return true;
+
+    const rb = state.renderedBars;
+    for (const per of [5, 10, 20, 60]) {
+      if (!maSeries[per]) continue;
+      const from = Math.max(renderedStartIdx, per - 1);
+      for (let i = from; i < rb.length; i++) {
+        let sum = 0;
+        for (let j = i - per + 1; j <= i; j++) sum += rb[j].close;
+        const val = Number((sum / per).toFixed(3));
+        state.maByTime[per].set(String(rb[i].time), val);
+        maSeries[per].update({ time: rb[i].time, value: val });
+      }
+    }
+
+    const latestBar = rb.length > 0 ? rb[rb.length - 1] : null;
+    syncMonoLastPriceLine(latestBar ? latestBar.close : 0);
+    if (appended && drawingMgr) drawingMgr.onDataUpdated();
+    renderCurrentHud();
+    return true;
+  }
+
+  function patchMinuteChart(resp) {
+    if (
+      !mainSeries ||
+      !avgSeries ||
+      !state.minuteData ||
+      resp.date !== state.minuteData.date ||
+      resp.prevClose !== state.minuteData.prevClose
+    ) {
+      state.minuteData = resp;
+      renderMinuteChart(resp, true);
+      return;
+    }
+
+    const prevLen = state.renderedBars.length;
+    const pts = resp.points || [];
+    const priceData = [];
+    const avgData = [];
+    const volData = [];
+    const useAmt = useAmountForVolumePane(resp.kind, "minute");
+    let prevPrice = resp.prevClose || 0;
+
+    state.barsByTime.clear();
+    for (const pt of pts) {
+      state.barsByTime.set(String(pt.time), pt);
+      priceData.push({ time: pt.time, value: pt.price });
+      avgData.push({ time: pt.time, value: pt.avgPrice });
+      if (volumeSeries) {
+        volData.push({
+          time: pt.time,
+          value: useAmt ? pt.amount : pt.volume,
+          color: volumeBarColor(pt.price >= prevPrice),
+        });
+      }
+      prevPrice = pt.price;
+    }
+
+    state.minuteData = resp;
+    state.renderedBars = pts.slice();
+    mainSeries.setData(priceData);
+    avgSeries.setData(avgData);
+    if (volumeSeries) volumeSeries.setData(volData);
+
+    const lastPt = pts.length > 0 ? pts[pts.length - 1] : null;
+    syncMonoLastPriceLine(lastPt ? lastPt.price : 0);
+    if (pts.length !== prevLen && drawingMgr) drawingMgr.onDataUpdated();
+    renderCurrentHud();
+  }
+
+  function prependHistoryBars(olderBars) {
+    if (
+      !mainSeries ||
+      avgSeries ||
+      !state.klineData ||
+      !Array.isArray(state.klineData.bars) ||
+      state.klineData.bars.length === 0
+    ) {
+      return 0;
+    }
+    const firstTime = state.klineData.bars[0].time;
+    const older = (olderBars || []).filter((b) => cmpBarTime(b.time, firstTime) < 0);
+    if (older.length === 0) return 0;
+
+    const merged = older.concat(state.klineData.bars);
+    state.klineData.bars = merged;
+    state.klineData.count = merged.length;
+
+    const built = buildKlineSeriesData(merged, state.klineData.kind, state.period);
+    state.renderedBars = built.bars;
+
+    // LWC preserves right-edge offset on setData() prepend, keeping visible bars pinned without jumping
+    mainSeries.setData(built.candleData);
+    if (volumeSeries) volumeSeries.setData(built.volData);
+    for (const per of [5, 10, 20, 60]) {
+      if (maSeries[per]) maSeries[per].setData(built.maData[per]);
+    }
+
+    const lastBar = built.bars.length > 0 ? built.bars[built.bars.length - 1] : null;
+    syncMonoLastPriceLine(lastBar ? lastBar.close : 0);
+    if (drawingMgr) drawingMgr.onDataUpdated();
+    renderCurrentHud();
+    return older.length;
+  }
+
   // ---------- Data Loading ----------
-  async function loadChart(preserveRange = false) {
+  async function loadChart(preserveRange = false, forceRefresh = false) {
     const reqId = ++state.chartRequestId;
+    state.chartLoading = true;
+    state.hasMoreHistory = false;
+    state.loadingMoreHistory = false;
+    state.historyLoadFailedAt = 0;
     if (!preserveRange) $("chartLoading").classList.remove("hidden");
     updateToolbarUI();
 
@@ -1268,10 +1560,24 @@
         state.minuteData = data;
         renderMinuteChart(data, preserveRange);
       } else {
-        const url = `/api/kline?code=${encodeURIComponent(state.code)}&period=${encodeURIComponent(state.period)}&adjust=${encodeURIComponent(state.adjust)}`;
+        const refreshParam = forceRefresh ? "&refresh=1" : "";
+        let limitParam = "";
+        if (
+          preserveRange &&
+          !["day", "week", "month"].includes(state.period) &&
+          state.klineData &&
+          state.klineData.code === state.code &&
+          state.klineData.period === state.period &&
+          Array.isArray(state.klineData.bars) &&
+          state.klineData.bars.length > 600
+        ) {
+          limitParam = `&limit=${Math.min(state.klineData.bars.length, 2400)}`;
+        }
+        const url = `/api/kline?code=${encodeURIComponent(state.code)}&period=${encodeURIComponent(state.period)}&adjust=${encodeURIComponent(state.adjust)}${limitParam}${refreshParam}`;
         const data = await apiJSON(url);
         if (reqId !== state.chartRequestId) return;
         state.klineData = data;
+        state.hasMoreHistory = !!data.hasMore;
         renderKlineChart(data, preserveRange);
       }
     } catch (err) {
@@ -1280,14 +1586,104 @@
       }
     } finally {
       if (reqId === state.chartRequestId) {
+        state.chartLoading = false;
         $("chartLoading").classList.add("hidden");
       }
     }
   }
 
-  async function loadQuote() {
+  async function loadMoreHistory() {
+    if (state.loadingMoreHistory || state.chartLoading || !state.hasMoreHistory) return;
+    if (
+      !state.klineData ||
+      !Array.isArray(state.klineData.bars) ||
+      state.klineData.bars.length === 0 ||
+      state.period === "minute" ||
+      ["day", "week", "month"].includes(state.period)
+    ) {
+      return;
+    }
+
+    const reqId = state.chartRequestId;
+    const reqCode = state.code;
+    const reqPeriod = state.period;
+    const reqAdjust = state.adjust;
+    const before = state.klineData.bars[0].time;
+    const offset = state.klineData.bars.length;
+
+    state.loadingMoreHistory = true;
     try {
-      const q = await apiJSON(`/api/quote?code=${encodeURIComponent(state.code)}`);
+      const url = `/api/kline?code=${encodeURIComponent(reqCode)}&period=${encodeURIComponent(reqPeriod)}&adjust=${encodeURIComponent(reqAdjust)}&before=${encodeURIComponent(before)}&offset=${offset}`;
+      const data = await apiJSON(url);
+      if (
+        reqId !== state.chartRequestId ||
+        reqCode !== state.code ||
+        reqPeriod !== state.period ||
+        reqAdjust !== state.adjust
+      ) {
+        return;
+      }
+      const added = prependHistoryBars(data.bars || []);
+      state.hasMoreHistory = added > 0 && !!data.hasMore;
+    } catch (err) {
+      if (reqId === state.chartRequestId) {
+        state.historyLoadFailedAt = Date.now();
+      }
+      console.error("loadMoreHistory error:", err);
+    } finally {
+      if (reqId === state.chartRequestId) {
+        state.loadingMoreHistory = false;
+      }
+    }
+  }
+
+  async function refreshLiveChart() {
+    if (state.chartLoading) return;
+    const reqId = state.chartRequestId;
+    const reqCode = state.code;
+    const reqPeriod = state.period;
+    const reqAdjust = state.adjust;
+
+    try {
+      if (reqPeriod === "minute") {
+        const data = await apiJSON(`/api/minute?code=${encodeURIComponent(reqCode)}`);
+        if (
+          reqId !== state.chartRequestId ||
+          reqCode !== state.code ||
+          reqPeriod !== state.period
+        ) {
+          return;
+        }
+        patchMinuteChart(data);
+      } else {
+        // Always request tail=3 so at least one bar strictly precedes lastExisting,
+        // enabling detection of overnight/ex-dividend QFQ price shifts on daily/weekly/monthly charts.
+        const tail = 3;
+        const url = `/api/kline?code=${encodeURIComponent(reqCode)}&period=${encodeURIComponent(reqPeriod)}&adjust=${encodeURIComponent(reqAdjust)}&tail=${tail}`;
+        const data = await apiJSON(url);
+        if (
+          reqId !== state.chartRequestId ||
+          reqCode !== state.code ||
+          reqPeriod !== state.period ||
+          reqAdjust !== state.adjust
+        ) {
+          return;
+        }
+        if (!mergeTailBars(data)) {
+          await loadChart(true);
+        }
+      }
+    } catch (err) {
+      console.error("live chart refresh error:", err);
+    }
+  }
+
+  async function loadQuote() {
+    const reqId = ++state.quoteRequestId;
+    const reqCode = state.code;
+    try {
+      const q = await apiJSON(`/api/quote?code=${encodeURIComponent(reqCode)}`);
+      if (reqId !== state.quoteRequestId || reqCode !== state.code) return;
       state.quote = q;
       state.trading = !!q.trading;
       renderQuoteHeader(q);
@@ -1565,7 +1961,7 @@
       if (!document.hidden) {
         await Promise.all([loadQuote(), loadWatchlist()]);
         if (state.trading) {
-          await loadChart(true);
+          await refreshLiveChart();
         }
       }
       scheduleRefresh();
@@ -1763,7 +2159,7 @@
         e.preventDefault();
         loadQuote();
         loadWatchlist();
-        loadChart(true);
+        loadChart(true, true);
       }
     });
   }

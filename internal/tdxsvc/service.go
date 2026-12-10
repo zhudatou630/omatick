@@ -33,25 +33,46 @@ type gbbqCacheEntry struct {
 	fetchedAt time.Time
 }
 
-type Service struct {
-	pool      *tdx.Pool
-	codes     *tdx.Codes
-	dbDir     string
+type dailyHotEntry struct {
+	bars     protocol.Klines
+	syncedAt time.Time
+	usedAt   time.Time
+}
 
-	mu        sync.RWMutex
-	entries   []StockEntry
-	byCode    map[string]StockEntry
-	gbbqCache map[string]*gbbqCacheEntry
-	ready     bool
-	initErr   string
+const maxDailyHotEntries = 8
+
+type Service struct {
+	pool  *tdx.Pool
+	codes *tdx.Codes
+	store *klineStore
+	dbDir string
+
+	mu            sync.RWMutex
+	entries       []StockEntry
+	byCode        map[string]StockEntry
+	gbbqCache     map[string]*gbbqCacheEntry
+	dailyHotCache map[string]*dailyHotEntry
+	ready         bool
+	initErr       string
+
+	syncLockMu sync.Mutex
+	syncLocks  map[string]*sync.Mutex
 }
 
 func NewService(dbDir string) (*Service, error) {
 	s := &Service{
-		dbDir:     dbDir,
-		byCode:    make(map[string]StockEntry),
-		gbbqCache: make(map[string]*gbbqCacheEntry),
+		dbDir:         dbDir,
+		byCode:        make(map[string]StockEntry),
+		gbbqCache:     make(map[string]*gbbqCacheEntry),
+		dailyHotCache: make(map[string]*dailyHotEntry),
+		syncLocks:     make(map[string]*sync.Mutex),
 	}
+
+	store, err := openKlineStore(filepath.Join(dbDir, "kline.db"))
+	if err != nil {
+		return nil, fmt.Errorf("init kline store: %w", err)
+	}
+	s.store = store
 
 	dial := newFastDirectDial(tdx.Hosts, 3*time.Second)
 	pool, err := tdx.NewPool(func() (*tdx.Client, error) {
@@ -63,6 +84,7 @@ func NewService(dbDir string) (*Service, error) {
 		return c, nil
 	}, 3)
 	if err != nil {
+		_ = store.Close()
 		return nil, fmt.Errorf("connect tdx pool: %w", err)
 	}
 	s.pool = pool
@@ -70,6 +92,8 @@ func NewService(dbDir string) (*Service, error) {
 	// Load codes synchronously from SQLite cache (or TDX server on first run)
 	c, err := pool.Get()
 	if err != nil {
+		_ = pool.Close()
+		_ = store.Close()
 		return nil, err
 	}
 	codesPath := filepath.Join(dbDir, "codes.db")
@@ -82,6 +106,8 @@ func NewService(dbDir string) (*Service, error) {
 	pool.Put(c)
 	if err != nil {
 		s.initErr = err.Error()
+		_ = pool.Close()
+		_ = store.Close()
 		return s, fmt.Errorf("init codes: %w", err)
 	}
 	s.codes = codes
@@ -95,6 +121,54 @@ func NewService(dbDir string) (*Service, error) {
 func (s *Service) Close() {
 	if s.pool != nil {
 		_ = s.pool.Close()
+	}
+	if s.store != nil {
+		_ = s.store.Close()
+	}
+}
+
+func (s *Service) symbolLock(code string) *sync.Mutex {
+	s.syncLockMu.Lock()
+	defer s.syncLockMu.Unlock()
+	m, ok := s.syncLocks[code]
+	if !ok {
+		m = &sync.Mutex{}
+		s.syncLocks[code] = m
+	}
+	return m
+}
+
+func (s *Service) getDailyHot(code string) (protocol.Klines, time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ent, ok := s.dailyHotCache[code]
+	if !ok {
+		return nil, time.Time{}, false
+	}
+	ent.usedAt = time.Now()
+	return ent.bars, ent.syncedAt, true
+}
+
+func (s *Service) setDailyHot(code string, bars protocol.Klines, syncedAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.dailyHotCache[code]; !exists && len(s.dailyHotCache) >= maxDailyHotEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range s.dailyHotCache {
+			if oldestKey == "" || v.usedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.usedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(s.dailyHotCache, oldestKey)
+		}
+	}
+	s.dailyHotCache[code] = &dailyHotEntry{
+		bars:     bars,
+		syncedAt: syncedAt,
+		usedAt:   time.Now(),
 	}
 }
 
@@ -400,17 +474,63 @@ func isSubsequence(q, target string) bool {
 	return false
 }
 
+// latestWeekdayAt returns the most recent Mon-Fri timestamp at hh:mm CST that is <= now.
+func latestWeekdayAt(now time.Time, hh, mm int) time.Time {
+	t := now.In(cstZone)
+	cand := time.Date(t.Year(), t.Month(), t.Day(), hh, mm, 0, 0, cstZone)
+	if t.Weekday() != time.Saturday && t.Weekday() != time.Sunday && !t.Before(cand) {
+		return cand
+	}
+	// Step back to previous weekday
+	for {
+		cand = cand.AddDate(0, 0, -1)
+		if cand.Weekday() != time.Saturday && cand.Weekday() != time.Sunday {
+			return cand
+		}
+	}
+}
+
+func isGbbqFresh(fetchedAt, now time.Time) bool {
+	if fetchedAt.IsZero() {
+		return false
+	}
+	return !fetchedAt.Before(latestWeekdayAt(now, 9, 0))
+}
+
 // getGbbq fetches and caches Gbbq records (XRXD + Equity) for a single stock.
-func (s *Service) getGbbq(code string) ([]*protocol.Gbbq, error) {
+// Checks memory -> SQLite -> TDX, falling back to cached SQLite data on transient TDX errors.
+func (s *Service) getGbbq(code string, forceRefresh bool) ([]*protocol.Gbbq, error) {
 	if !protocol.IsStock(code) {
 		return nil, nil
 	}
-	s.mu.RLock()
-	if ent, ok := s.gbbqCache[code]; ok && time.Since(ent.fetchedAt) < 6*time.Hour {
+	now := time.Now()
+
+	var fallback []*protocol.Gbbq
+	var hasFallback bool
+
+	if !forceRefresh {
+		s.mu.RLock()
+		ent, ok := s.gbbqCache[code]
 		s.mu.RUnlock()
-		return ent.list, nil
+		if ok {
+			if isGbbqFresh(ent.fetchedAt, now) {
+				return ent.list, nil
+			}
+			fallback = ent.list
+			hasFallback = true
+		} else if s.store != nil {
+			if list, syncedAt, found, err := s.store.loadGbbq(code); err == nil && found {
+				if isGbbqFresh(syncedAt, now) {
+					s.mu.Lock()
+					s.gbbqCache[code] = &gbbqCacheEntry{list: list, fetchedAt: syncedAt}
+					s.mu.Unlock()
+					return list, nil
+				}
+				fallback = list
+				hasFallback = true
+			}
+		}
 	}
-	s.mu.RUnlock()
 
 	var resp *protocol.GbbqResp
 	err := s.pool.Do(func(c *tdx.Client) error {
@@ -419,6 +539,9 @@ func (s *Service) getGbbq(code string) ([]*protocol.Gbbq, error) {
 		return e
 	})
 	if err != nil {
+		if hasFallback && !forceRefresh {
+			return fallback, nil
+		}
 		return nil, err
 	}
 
@@ -427,17 +550,21 @@ func (s *Service) getGbbq(code string) ([]*protocol.Gbbq, error) {
 		return list[i].Time.Before(list[j].Time)
 	})
 
+	fetchedAt := time.Now()
+	if s.store != nil {
+		_ = s.store.saveGbbq(code, list, fetchedAt)
+	}
 	s.mu.Lock()
 	s.gbbqCache[code] = &gbbqCacheEntry{
 		list:      list,
-		fetchedAt: time.Now(),
+		fetchedAt: fetchedAt,
 	}
 	s.mu.Unlock()
 	return list, nil
 }
 
 func (s *Service) getLatestFloatShares(code string) int64 {
-	list, err := s.getGbbq(code)
+	list, err := s.getGbbq(code, false)
 	if err != nil || len(list) == 0 {
 		return 0
 	}

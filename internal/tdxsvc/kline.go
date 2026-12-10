@@ -12,8 +12,8 @@ import (
 )
 
 type KlineBar struct {
-	Time      any     `json:"time"`      // "YYYY-MM-DD" for day/week/month, or int64 (CST wall-clock unix) for intraday
-	Label     string  `json:"label"`     // Human-readable timestamp
+	Time      any     `json:"time"`  // "YYYY-MM-DD" for day/week/month, or int64 (market wall-clock unix) for intraday
+	Label     string  `json:"label"` // Human-readable timestamp
 	Open      float64 `json:"open"`
 	High      float64 `json:"high"`
 	Low       float64 `json:"low"`
@@ -33,12 +33,47 @@ type KlineResponse struct {
 	Period  string     `json:"period"`
 	Adjust  string     `json:"adjust"`
 	Count   int        `json:"count"`
+	HasMore bool       `json:"hasMore"`
 	Bars    []KlineBar `json:"bars"`
+}
+
+type KlineOptions struct {
+	Limit        int   // <=0 returns full history for day/week/month, or 600 for intraday
+	Tail         int   // >0 returns only the last Tail bars with accurate prevClose (for live polling)
+	Before       int64 // >0 (intraday only): return bars strictly earlier than this wall-clock unix timestamp
+	Offset       int   // >=0 (intraday only): TDX start-offset hint for cursor pagination
+	ForceRefresh bool  // forces incremental catch-up sync + gbbq refresh
 }
 
 var cstZone = time.FixedZone("CST", 8*3600)
 
-func (s *Service) GetKline(rawCode, period, adjust string, limit int) (*KlineResponse, error) {
+// isIntradayWindow returns true on weekdays between 09:15 and 15:05 CST (including lunch break),
+// when today's daily bar may exist as a live/unsettled bar on TDX.
+func isIntradayWindow(now time.Time) bool {
+	t := now.In(cstZone)
+	wd := t.Weekday()
+	if wd == time.Saturday || wd == time.Sunday {
+		return false
+	}
+	mins := t.Hour()*60 + t.Minute()
+	return mins >= 9*60+15 && mins < 15*60+5
+}
+
+func isDailyBarFinished(barDate string, now time.Time) bool {
+	t := now.In(cstZone)
+	today := t.Format("2006-01-02")
+	if barDate < today {
+		return true
+	}
+	if barDate > today {
+		return false
+	}
+	// barDate == today: finished once past 15:05 CST
+	mins := t.Hour()*60 + t.Minute()
+	return mins >= 15*60+5
+}
+
+func (s *Service) GetKline(rawCode, period, adjust string, opts KlineOptions) (*KlineResponse, error) {
 	code, err := s.NormalizeCode(rawCode)
 	if err != nil {
 		return nil, err
@@ -67,50 +102,116 @@ func (s *Service) GetKline(rawCode, period, adjust string, limit int) (*KlineRes
 	if !isStock || !isDailyOrAbove {
 		adjust = "none"
 	}
-	if limit <= 0 {
-		if isDailyOrAbove {
-			limit = 1200
-		} else {
-			limit = 600
-		}
-	}
 
 	var klines protocol.Klines
+	var outLimit int
+	var hasMore bool
 
-	if isDailyOrAbove && isStock && (adjust == "qfq" || adjust == "hfq") {
-		// Fetch full daily history, apply exact affine QFQ/HFQ via Gbbq, then aggregate for week/month
-		var rawResp *protocol.KlineResp
-		err = s.pool.Do(func(c *tdx.Client) error {
-			var e error
-			rawResp, e = c.GetKlineDayAll(code)
-			return e
-		})
-		if err != nil {
-			return nil, fmt.Errorf("fetch day kline: %w", err)
+	if isDailyOrAbove {
+		if opts.Tail == 0 && opts.Before > 0 {
+			// Day/week/month already return full history on initial load
+			return &KlineResponse{
+				Code:    code,
+				Name:    entry.Name,
+				Kind:    entry.Kind,
+				Decimal: entry.Decimal,
+				Period:  period,
+				Adjust:  adjust,
+				Count:   0,
+				HasMore: false,
+				Bars:    []KlineBar{},
+			}, nil
 		}
-		klines = rawResp.List
-		klines = s.applyAdjust(code, klines, adjust)
+		if opts.Tail > 0 {
+			outLimit = opts.Tail
+		} else if opts.Limit > 0 {
+			outLimit = opts.Limit
+		}
+
+		klines, err = s.loadDailyWithLive(code, isIndex, opts.ForceRefresh, opts.Tail > 0)
+		if err != nil {
+			return nil, err
+		}
+		if isStock && (adjust == "qfq" || adjust == "hfq") {
+			klines, err = s.applyAdjust(code, klines, adjust, opts.ForceRefresh)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if period == "week" {
 			klines = aggregateKlines(klines, "week")
 		} else if period == "month" {
 			klines = aggregateKlines(klines, "month")
 		}
 	} else {
-		klines, err = s.fetchRawKlines(code, isIndex, period, limit)
-		if err != nil {
-			return nil, err
+		if opts.Tail > 0 {
+			outLimit = opts.Tail
+			fetchWant := outLimit + 1
+			klines, err = s.fetchRawKlines(code, isIndex, period, fetchWant)
+			if err != nil {
+				return nil, err
+			}
+			klines = normalizeIntradaySlice(klines)
+		} else if opts.Before > 0 {
+			outLimit = opts.Limit
+			if outLimit <= 0 {
+				outLimit = 600
+			}
+			if outLimit > 1600 {
+				outLimit = 1600
+			}
+			klines, hasMore, err = s.fetchIntradayBefore(code, isIndex, period, opts.Before, opts.Offset, outLimit)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			if opts.Limit > 0 {
+				outLimit = opts.Limit
+			} else {
+				outLimit = 600
+			}
+			// Fetch one extra prior bar so the earliest returned bar has an accurate prevClose
+			fetchWant := outLimit + 1
+			klines, err = s.fetchRawKlines(code, isIndex, period, fetchWant)
+			if err != nil {
+				return nil, err
+			}
+			klines = normalizeIntradaySlice(klines)
+			hasMore = len(klines) > outLimit
 		}
 	}
 
-	// Sort ascending and deduplicate
 	sort.Slice(klines, func(i, j int) bool {
 		return klines[i].Time.Before(klines[j].Time)
 	})
 
-	if limit > 0 && len(klines) > limit {
-		klines = klines[len(klines)-limit:]
+	if opts.Tail > 0 && len(klines) > opts.Tail+2 {
+		klines = klines[len(klines)-(opts.Tail+2):]
 	}
 
+	bars := buildKlineBars(klines, entry.Decimal, isDailyOrAbove)
+	if outLimit > 0 && len(bars) > outLimit {
+		bars = bars[len(bars)-outLimit:]
+	}
+
+	return &KlineResponse{
+		Code:    code,
+		Name:    entry.Name,
+		Kind:    entry.Kind,
+		Decimal: entry.Decimal,
+		Period:  period,
+		Adjust:  adjust,
+		Count:   len(bars),
+		HasMore: hasMore,
+		Bars:    bars,
+	}, nil
+}
+
+func intradayWallUnix(t time.Time) int64 {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, time.UTC).Unix()
+}
+
+func buildKlineBars(klines protocol.Klines, decimal int8, isDailyOrAbove bool) []KlineBar {
 	bars := make([]KlineBar, 0, len(klines))
 	seen := make(map[string]int, len(klines))
 	var prevClose float64
@@ -119,33 +220,34 @@ func (s *Service) GetKline(rawCode, period, adjust string, limit int) (*KlineRes
 		if k == nil {
 			continue
 		}
-		tCST := k.Time.In(cstZone)
+		t := k.Time
 		var tVal any
 		var key, label string
 		if isDailyOrAbove {
-			key = tCST.Format("2006-01-02")
+			// TDX protocol decodes calendar dates at 15:00 local time; format directly without TZ shift
+			key = t.Format("2006-01-02")
 			tVal = key
 			label = key
 		} else {
-			// Shift CST wall clock into UTC unix timestamp so lightweight-charts displays China market hours
-			wallUnix := time.Date(tCST.Year(), tCST.Month(), tCST.Day(), tCST.Hour(), tCST.Minute(), 0, 0, time.UTC).Unix()
+			// TDX protocol decodes China market wall-clock digits into local time; pack into UTC unix for lightweight-charts
+			wallUnix := intradayWallUnix(t)
 			key = fmt.Sprintf("%d", wallUnix)
 			tVal = wallUnix
-			label = tCST.Format("2006-01-02 15:04")
+			label = t.Format("2006-01-02 15:04")
 		}
 
-		o := roundPrice(k.Open.Float64(), entry.Decimal)
-		h := roundPrice(k.High.Float64(), entry.Decimal)
-		l := roundPrice(k.Low.Float64(), entry.Decimal)
-		cl := roundPrice(k.Close.Float64(), entry.Decimal)
+		o := roundPrice(k.Open.Float64(), decimal)
+		h := roundPrice(k.High.Float64(), decimal)
+		l := roundPrice(k.Low.Float64(), decimal)
+		cl := roundPrice(k.Close.Float64(), decimal)
 
 		pc := prevClose
 		if pc == 0 && k.Last != 0 {
-			pc = roundPrice(k.Last.Float64(), entry.Decimal)
+			pc = roundPrice(k.Last.Float64(), decimal)
 		}
 		var chg, chgPct float64
 		if pc != 0 {
-			chg = roundPrice(cl-pc, entry.Decimal)
+			chg = roundPrice(cl-pc, decimal)
 			chgPct = math.Round((cl-pc)/math.Abs(pc)*10000) / 100
 		}
 
@@ -171,31 +273,454 @@ func (s *Service) GetKline(rawCode, period, adjust string, limit int) (*KlineRes
 		}
 		prevClose = cl
 	}
-
-	return &KlineResponse{
-		Code:    code,
-		Name:    entry.Name,
-		Kind:    entry.Kind,
-		Decimal: entry.Decimal,
-		Period:  period,
-		Adjust:  adjust,
-		Count:   len(bars),
-		Bars:    bars,
-	}, nil
+	return bars
 }
 
-func (s *Service) fetchRawKlines(code string, isIndex bool, period string, limit int) (protocol.Klines, error) {
+// loadDailyWithLive returns raw (unadjusted) daily klines by combining:
+// 1. Finished historical daily bars cached in SQLite (+ hot RAM cache), synced incrementally when stale.
+// 2. Today's live/partial bar fetched via a tiny 2-bar TDX packet during weekday 09:15-15:05 CST.
+// Never holds any SQLite connection/transaction across TDX network I/O.
+func (s *Service) loadDailyWithLive(code string, isIndex, forceRefresh, isTailPoll bool) (protocol.Klines, error) {
+	now := time.Now()
+	lastClose := latestWeekdayAt(now, 15, 5)
+	needLive := isIntradayWindow(now)
+
+	// Fast path: hot RAM cache is already fresh through the last market close
+	if !forceRefresh {
+		if hotBars, syncedAt, ok := s.getDailyHot(code); ok && !syncedAt.Before(lastClose) {
+			return s.overlayDailyLive(code, isIndex, hotBars, now, needLive, isTailPoll)
+		}
+	}
+
+	// Slow/sync path: coalesce concurrent requests for the same symbol
+	mu := s.symbolLock(code)
+	mu.Lock()
+	defer mu.Unlock()
+
+	// Re-check hot cache after acquiring per-symbol lock
+	if !forceRefresh {
+		if hotBars, syncedAt, ok := s.getDailyHot(code); ok && !syncedAt.Before(lastClose) {
+			return s.overlayDailyLive(code, isIndex, hotBars, now, needLive, isTailPoll)
+		}
+	}
+
+	// Fallback if store is unavailable
+	if s.store == nil {
+		all, err := s.fetchAllDaily(code, isIndex)
+		if err != nil {
+			return nil, err
+		}
+		stitchKlineLast(all)
+		return all, nil
+	}
+
+	syncedAt, maxDate, hasMeta, err := s.store.getDailyMeta(code)
+	if err != nil {
+		return nil, fmt.Errorf("read daily meta: %w", err)
+	}
+
+	// Case 1: Cold miss — fetch full daily history from TDX
+	if !hasMeta {
+		all, err := s.fetchAllDaily(code, isIndex)
+		if err != nil {
+			return nil, fmt.Errorf("fetch day kline: %w", err)
+		}
+		finished, live := splitFinishedDaily(all, now)
+		if len(finished) > 0 {
+			syncTime := time.Now()
+			if err := s.store.saveDailyKlines(code, finished, syncTime, true); err != nil {
+				return nil, fmt.Errorf("save daily klines: %w", err)
+			}
+			stitchKlineLast(finished)
+			s.setDailyHot(code, finished, syncTime)
+		}
+		return mergeDailyLive(finished, live), nil
+	}
+
+	// Case 2: Cached history is already up to date through lastClose
+	if !forceRefresh && !syncedAt.Before(lastClose) {
+		finished, err := s.store.loadDailyKlines(code)
+		if err != nil {
+			return nil, fmt.Errorf("load daily klines: %w", err)
+		}
+		s.setDailyHot(code, finished, syncedAt)
+		return s.overlayDailyLive(code, isIndex, finished, now, needLive, isTailPoll)
+	}
+
+	// Case 3: Stale (or forceRefresh) — incremental catch-up from TDX since maxDate
+	fetched, fetchErr := s.fetchDailyCatchup(code, isIndex, maxDate)
+	if fetchErr != nil {
+		if forceRefresh || isTailPoll {
+			return nil, fmt.Errorf("sync day kline: %w", fetchErr)
+		}
+		// Local-first fallback: serve cached SQLite history on transient TDX failure
+		finished, err := s.store.loadDailyKlines(code)
+		if err != nil {
+			return nil, fmt.Errorf("load cached daily klines: %w", err)
+		}
+		s.setDailyHot(code, finished, syncedAt)
+		return cloneKlines(finished), nil
+	}
+
+	newFinishedAll, live := splitFinishedDaily(fetched, now)
+	newFinished := make(protocol.Klines, 0, len(newFinishedAll))
+	for _, k := range newFinishedAll {
+		d := k.Time.Format("2006-01-02")
+		if d >= maxDate {
+			newFinished = append(newFinished, k)
+		}
+	}
+
+	syncTime := time.Now()
+	if err := s.store.saveDailyKlines(code, newFinished, syncTime, false); err != nil {
+		return nil, fmt.Errorf("save incremental daily klines: %w", err)
+	}
+
+	finished, err := s.store.loadDailyKlines(code)
+	if err != nil {
+		return nil, fmt.Errorf("reload daily klines: %w", err)
+	}
+	s.setDailyHot(code, finished, syncTime)
+	return mergeDailyLive(finished, live), nil
+}
+
+func (s *Service) overlayDailyLive(code string, isIndex bool, finished protocol.Klines, now time.Time, needLive, strict bool) (protocol.Klines, error) {
+	if !needLive {
+		return cloneKlines(finished), nil
+	}
+	recent, err := s.fetchDailyTail(code, isIndex, 2)
+	if err != nil {
+		if strict {
+			return nil, fmt.Errorf("fetch live daily bar: %w", err)
+		}
+		return cloneKlines(finished), nil
+	}
+	return overlayRecentDaily(finished, recent, now), nil
+}
+
+func overlayRecentDaily(finished, recent protocol.Klines, now time.Time) protocol.Klines {
+	lastFinishedDate := ""
+	if len(finished) > 0 {
+		lastFinishedDate = finished[len(finished)-1].Time.Format("2006-01-02")
+	}
+	toOverlay := make(protocol.Klines, 0, len(recent))
+	for _, k := range recent {
+		if k == nil {
+			continue
+		}
+		d := k.Time.Format("2006-01-02")
+		// Include today's unsettled bar AND any recently published finished bar newer than our cached tail
+		if !isDailyBarFinished(d, now) || d > lastFinishedDate {
+			toOverlay = append(toOverlay, k)
+		}
+	}
+	return mergeDailyLive(finished, toOverlay)
+}
+
+func (s *Service) fetchAllDaily(code string, isIndex bool) (protocol.Klines, error) {
+	var resp *protocol.KlineResp
+	err := s.pool.Do(func(c *tdx.Client) error {
+		var e error
+		if isIndex {
+			resp, e = c.GetIndexAll(protocol.TypeKlineDay, code)
+		} else {
+			resp, e = c.GetKlineDayAll(code)
+		}
+		return e
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, nil
+	}
+	return normalizeDailySlice(resp.List), nil
+}
+
+func (s *Service) fetchDailyTail(code string, isIndex bool, count uint16) (protocol.Klines, error) {
+	var resp *protocol.KlineResp
+	err := s.pool.Do(func(c *tdx.Client) error {
+		var e error
+		if isIndex {
+			resp, e = c.GetIndex(protocol.TypeKlineDay, code, 0, count)
+		} else {
+			resp, e = c.GetKline(protocol.TypeKlineDay, code, 0, count)
+		}
+		return e
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, nil
+	}
+	return normalizeDailySlice(resp.List), nil
+}
+
+// fetchDailyCatchup paginates backwards from start=0 until reaching bars <= maxDate.
+func (s *Service) fetchDailyCatchup(code string, isIndex bool, maxDate string) (protocol.Klines, error) {
+	firstPage := uint16(800)
+	if maxT, ok := parseTDXDateLocal(maxDate); ok {
+		daysGap := int(time.Since(maxT).Hours() / 24)
+		if daysGap >= 0 && daysGap <= 30 {
+			firstPage = 60
+		}
+	}
+
+	var all protocol.Klines
+	err := s.pool.Do(func(c *tdx.Client) error {
+		var start uint16
+		for {
+			cnt := uint16(800)
+			if start == 0 {
+				cnt = firstPage
+			}
+			var resp *protocol.KlineResp
+			var e error
+			if isIndex {
+				resp, e = c.GetIndex(protocol.TypeKlineDay, code, start, cnt)
+			} else {
+				resp, e = c.GetKline(protocol.TypeKlineDay, code, start, cnt)
+			}
+			if e != nil {
+				return e
+			}
+			if resp == nil || len(resp.List) == 0 {
+				break
+			}
+			all = append(resp.List, all...)
+
+			// Check if we have reached or passed maxDate
+			oldest := resp.List[0].Time.Format("2006-01-02")
+			for _, k := range resp.List {
+				if d := k.Time.Format("2006-01-02"); d < oldest {
+					oldest = d
+				}
+			}
+			if oldest <= maxDate || len(resp.List) < int(cnt) {
+				break
+			}
+			if int(start)+int(cnt) > math.MaxUint16 {
+				break
+			}
+			start += cnt
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return normalizeDailySlice(all), nil
+}
+
+func normalizeDailySlice(raw protocol.Klines) protocol.Klines {
+	if len(raw) == 0 {
+		return nil
+	}
+	cp := make(protocol.Klines, 0, len(raw))
+	for _, k := range raw {
+		if k != nil {
+			cp = append(cp, k)
+		}
+	}
+	sort.Slice(cp, func(i, j int) bool {
+		return cp[i].Time.Before(cp[j].Time)
+	})
+	// Deduplicate by calendar date, keeping last occurrence
+	out := make(protocol.Klines, 0, len(cp))
+	seen := make(map[string]int, len(cp))
+	for _, k := range cp {
+		d := k.Time.Format("2006-01-02")
+		if idx, ok := seen[d]; ok {
+			out[idx] = k
+		} else {
+			seen[d] = len(out)
+			out = append(out, k)
+		}
+	}
+	stitchKlineLast(out)
+	return out
+}
+
+func splitFinishedDaily(ks protocol.Klines, now time.Time) (finished, live protocol.Klines) {
+	finished = make(protocol.Klines, 0, len(ks))
+	for _, k := range ks {
+		if k == nil {
+			continue
+		}
+		d := k.Time.Format("2006-01-02")
+		if isDailyBarFinished(d, now) {
+			finished = append(finished, k)
+		} else {
+			live = append(live, k)
+		}
+	}
+	return finished, live
+}
+
+func cloneKlines(src protocol.Klines) protocol.Klines {
+	out := make(protocol.Klines, len(src))
+	copy(out, src)
+	return out
+}
+
+func mergeDailyLive(finished, live protocol.Klines) protocol.Klines {
+	out := make(protocol.Klines, len(finished), len(finished)+len(live))
+	copy(out, finished)
+	if len(live) == 0 {
+		return out
+	}
+	lastDate := ""
+	if len(out) > 0 {
+		lastDate = out[len(out)-1].Time.Format("2006-01-02")
+	}
+	for _, k := range live {
+		if k == nil {
+			continue
+		}
+		d := k.Time.Format("2006-01-02")
+		if d == lastDate && len(out) > 0 {
+			nk := *k
+			if nk.Last == 0 && len(out) >= 2 {
+				nk.Last = out[len(out)-2].Close
+			}
+			out[len(out)-1] = &nk
+		} else if d > lastDate {
+			nk := *k
+			if nk.Last == 0 && len(out) > 0 {
+				nk.Last = out[len(out)-1].Close
+			}
+			out = append(out, &nk)
+			lastDate = d
+		}
+	}
+	return out
+}
+
+func normalizeIntradaySlice(raw protocol.Klines) protocol.Klines {
+	if len(raw) == 0 {
+		return nil
+	}
+	cp := make(protocol.Klines, 0, len(raw))
+	for _, k := range raw {
+		if k != nil {
+			cp = append(cp, k)
+		}
+	}
+	sort.Slice(cp, func(i, j int) bool {
+		return intradayWallUnix(cp[i].Time) < intradayWallUnix(cp[j].Time)
+	})
+	out := make(protocol.Klines, 0, len(cp))
+	seen := make(map[int64]int, len(cp))
+	for _, k := range cp {
+		ts := intradayWallUnix(k.Time)
+		if idx, ok := seen[ts]; ok {
+			out[idx] = k
+		} else {
+			seen[ts] = len(out)
+			out = append(out, k)
+		}
+	}
+	stitchKlineLast(out)
+	return out
+}
+
+// fetchIntradayBefore pages backward from max(0, offsetHint-20) until collecting at least
+// want+1 unique bars strictly earlier than `before` (so the oldest returned bar has an accurate prevClose),
+// or until TDX reaches end-of-history / protocol uint16 limit / page cap.
+func (s *Service) fetchIntradayBefore(code string, isIndex bool, period string, before int64, offsetHint, want int) (protocol.Klines, bool, error) {
+	kType, err := parsePeriodType(period)
+	if err != nil {
+		return nil, false, err
+	}
+	if want <= 0 {
+		want = 600
+	}
+
+	const (
+		pageSize = 800
+		overlap  = 20
+		maxPages = 10
+	)
+	start := offsetHint - overlap
+	if start < 0 {
+		start = 0
+	}
+	if start > math.MaxUint16 {
+		return nil, false, nil
+	}
+
+	var raw protocol.Klines
+	seenBefore := make(map[int64]struct{}, want+16)
+	hitEnd := false
+
+	err = s.pool.Do(func(c *tdx.Client) error {
+		for page := 0; page < maxPages; page++ {
+			if start > math.MaxUint16 {
+				hitEnd = true
+				break
+			}
+			var resp *protocol.KlineResp
+			var e error
+			if isIndex {
+				resp, e = c.GetIndex(kType, code, uint16(start), uint16(pageSize))
+			} else {
+				resp, e = c.GetKline(kType, code, uint16(start), uint16(pageSize))
+			}
+			if e != nil {
+				return e
+			}
+			if resp == nil || len(resp.List) == 0 {
+				hitEnd = true
+				break
+			}
+			for _, k := range resp.List {
+				if k == nil {
+					continue
+				}
+				ts := intradayWallUnix(k.Time)
+				if ts < before {
+					raw = append(raw, k)
+					seenBefore[ts] = struct{}{}
+				}
+			}
+			if len(resp.List) < pageSize {
+				hitEnd = true
+				break
+			}
+			if len(seenBefore) >= want+1 {
+				break
+			}
+			start += len(resp.List)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+
+	filtered := normalizeIntradaySlice(raw)
+	hasMore := len(filtered) > want
+	if len(filtered) > want+1 {
+		filtered = filtered[len(filtered)-(want+1):]
+	}
+	if hitEnd && len(filtered) <= want {
+		hasMore = false
+	}
+	return filtered, hasMore, nil
+}
+
+func (s *Service) fetchRawKlines(code string, isIndex bool, period string, want int) (protocol.Klines, error) {
 	kType, err := parsePeriodType(period)
 	if err != nil {
 		return nil, err
 	}
 
-	want := limit
 	if want <= 0 {
-		want = 800
+		want = 600
 	}
-	if want > 2400 {
-		want = 2400
+	if want > 2401 {
+		want = 2401
 	}
 
 	var all protocol.Klines
@@ -216,7 +741,7 @@ func (s *Service) fetchRawKlines(code string, isIndex bool, period string, limit
 			if e != nil {
 				return e
 			}
-			if len(resp.List) == 0 {
+			if resp == nil || len(resp.List) == 0 {
 				break
 			}
 			all = append(resp.List, all...)
@@ -255,13 +780,16 @@ func parsePeriodType(period string) (uint8, error) {
 	}
 }
 
-func (s *Service) applyAdjust(code string, ks protocol.Klines, adjust string) protocol.Klines {
+func (s *Service) applyAdjust(code string, ks protocol.Klines, adjust string, forceRefresh bool) (protocol.Klines, error) {
 	if len(ks) == 0 {
-		return ks
+		return ks, nil
 	}
-	gbbqList, err := s.getGbbq(code)
-	if err != nil || len(gbbqList) == 0 {
-		return ks
+	gbbqList, err := s.getGbbq(code, forceRefresh)
+	if err != nil {
+		return nil, fmt.Errorf("fetch gbbq for %s: %w", adjust, err)
+	}
+	if len(gbbqList) == 0 {
+		return ks, nil
 	}
 	xrxds := make(protocol.XRXDs, 0, len(gbbqList))
 	for _, g := range gbbqList {
@@ -270,13 +798,13 @@ func (s *Service) applyAdjust(code string, ks protocol.Klines, adjust string) pr
 		}
 	}
 	if len(xrxds) == 0 {
-		return ks
+		return ks, nil
 	}
 	factors := xrxds.Pre(ks).Factors()
 	if adjust == "hfq" {
-		return protocol.ApplyHFQ(ks, factors)
+		return protocol.ApplyHFQ(ks, factors), nil
 	}
-	return protocol.ApplyQFQ(ks, factors)
+	return protocol.ApplyQFQ(ks, factors), nil
 }
 
 func aggregateKlines(daily protocol.Klines, target string) protocol.Klines {
@@ -292,7 +820,7 @@ func aggregateKlines(daily protocol.Klines, target string) protocol.Klines {
 	var curBucket string
 
 	for _, k := range daily {
-		t := k.Time.In(cstZone)
+		t := k.Time
 		var bucket string
 		if target == "week" {
 			y, w := t.ISOWeek()
