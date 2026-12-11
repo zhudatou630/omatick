@@ -107,6 +107,7 @@ type WatchlistRow struct {
 	PrevClose float64 `json:"prevClose"`
 	Change    float64 `json:"change"`
 	ChangePct float64 `json:"changePct"`
+	Auction   bool    `json:"auction,omitempty"`
 }
 
 func (s *Server) handleWatchlistGet(w http.ResponseWriter, r *http.Request) {
@@ -152,6 +153,7 @@ func (s *Server) handleWatchlistGet(w http.ResponseWriter, r *http.Request) {
 			row.PrevClose = q.PrevClose
 			row.Change = q.Change
 			row.ChangePct = q.ChangePct
+			row.Auction = q.Auction
 			if q.Name != "" {
 				row.Name = q.Name
 			}

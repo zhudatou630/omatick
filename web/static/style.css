@@ -839,6 +839,10 @@ html, body {
   color: var(--live);
 }
 
+.hud-status.auction {
+  color: var(--warn);
+}
+
 .hud-status-dot {
   width: 5px;
   height: 5px;

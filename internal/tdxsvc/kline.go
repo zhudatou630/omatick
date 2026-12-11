@@ -88,18 +88,18 @@ func (s *Service) GetKline(rawCode, period, adjust string, opts KlineOptions) (*
 		period = "day"
 	}
 	adjust = strings.ToLower(strings.TrimSpace(adjust))
-	isStock := protocol.IsStock(code)
+	canAdjust := supportsAdjust(code)
 	isIndex := protocol.IsIndex(code)
 	isDailyOrAbove := period == "day" || period == "week" || period == "month"
 
 	if adjust == "" {
-		if isStock && isDailyOrAbove {
+		if canAdjust && isDailyOrAbove {
 			adjust = "qfq"
 		} else {
 			adjust = "none"
 		}
 	}
-	if !isStock || !isDailyOrAbove {
+	if !canAdjust || !isDailyOrAbove {
 		adjust = "none"
 	}
 
@@ -132,8 +132,8 @@ func (s *Service) GetKline(rawCode, period, adjust string, opts KlineOptions) (*
 		if err != nil {
 			return nil, err
 		}
-		if isStock && (adjust == "qfq" || adjust == "hfq") {
-			klines, err = s.applyAdjust(code, klines, adjust, opts.ForceRefresh)
+		if canAdjust && (adjust == "qfq" || adjust == "hfq") {
+			klines, err = s.applyAdjust(code, klines, adjust, entry.Decimal, opts.ForceRefresh)
 			if err != nil {
 				return nil, err
 			}
@@ -780,7 +780,7 @@ func parsePeriodType(period string) (uint8, error) {
 	}
 }
 
-func (s *Service) applyAdjust(code string, ks protocol.Klines, adjust string, forceRefresh bool) (protocol.Klines, error) {
+func (s *Service) applyAdjust(code string, ks protocol.Klines, adjust string, decimal int8, forceRefresh bool) (protocol.Klines, error) {
 	if len(ks) == 0 {
 		return ks, nil
 	}
@@ -791,20 +791,114 @@ func (s *Service) applyAdjust(code string, ks protocol.Klines, adjust string, fo
 	if len(gbbqList) == 0 {
 		return ks, nil
 	}
-	xrxds := make(protocol.XRXDs, 0, len(gbbqList))
+	return applyGbbqAdjust(ks, gbbqList, adjust, decimal), nil
+}
+
+type adjustEvent struct {
+	date string
+	m, c float64
+}
+
+// applyGbbqAdjust applies Tongdaxin-compatible affine QFQ/HFQ adjustment to raw daily klines,
+// supporting both Category 1 (除权除息: cash dividend / bonus / rights) and Category 11 (扩缩股:
+// ETF/stock splits & reverse splits), while preserving 3-decimal precision for ETFs.
+func applyGbbqAdjust(ks protocol.Klines, gbbqList []*protocol.Gbbq, adjust string, decimal int8) protocol.Klines {
+	if len(ks) == 0 || len(gbbqList) == 0 {
+		return ks
+	}
+	sorted := make(protocol.Klines, len(ks))
+	copy(sorted, ks)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Time.Before(sorted[j].Time)
+	})
+
+	latestDate := sorted[len(sorted)-1].Time.Format("2006-01-02")
+	evs := make([]adjustEvent, 0, len(gbbqList))
 	for _, g := range gbbqList {
-		if g.IsXRXD() {
-			xrxds = append(xrxds, g.XRXD())
+		if g == nil {
+			continue
+		}
+		evDate := g.Time.Format("2006-01-02")
+		if evDate > latestDate {
+			// Future ex-day (announced but not yet effective)
+			continue
+		}
+		switch g.Category {
+		case 1:
+			fenhong := math.Round(g.C1*10000) / 10000
+			peigujia := math.Round(g.C2*10000) / 10000
+			songzhuangu := math.Round(g.C3*10000) / 10000
+			peigu := math.Round(g.C4*10000) / 10000
+			m := (10 + songzhuangu + peigu) / 10
+			c := (fenhong - peigu*peigujia) / 10
+			if m <= 0 {
+				m = 1
+			}
+			if m != 1 || c != 0 {
+				evs = append(evs, adjustEvent{date: evDate, m: m, c: c})
+			}
+		case 11:
+			// 扩缩股 / 基金拆分合并: C3 is split ratio (e.g. 3.0 for 1-for-3 split, 0.5 for 2-for-1 reverse split)
+			if g.C3 > 0 && g.C3 != 1 {
+				evs = append(evs, adjustEvent{date: evDate, m: g.C3, c: 0})
+			}
 		}
 	}
-	if len(xrxds) == 0 {
-		return ks, nil
+	if len(evs) == 0 {
+		return sorted
 	}
-	factors := xrxds.Pre(ks).Factors()
-	if adjust == "hfq" {
-		return protocol.ApplyHFQ(ks, factors), nil
+
+	sort.SliceStable(evs, func(i, j int) bool {
+		return evs[i].date < evs[j].date
+	})
+
+	// Compute QFQ affine factors (A, B) anchored at the latest bar (A=1, B=0)
+	type affine struct{ a, b float64 }
+	qfqFactors := make([]affine, len(sorted))
+	a, b := 1.0, 0.0
+	ei := len(evs) - 1
+	for i := len(sorted) - 1; i >= 0; i-- {
+		barDate := sorted[i].Time.Format("2006-01-02")
+		for ei >= 0 && evs[ei].date > barDate {
+			a = a / evs[ei].m
+			b = b - a*evs[ei].c
+			ei--
+		}
+		qfqFactors[i] = affine{a: a, b: b}
 	}
-	return protocol.ApplyQFQ(ks, factors), nil
+
+	a0, b0 := qfqFactors[0].a, qfqFactors[0].b
+	isHFQ := adjust == "hfq"
+	out := make(protocol.Klines, len(sorted))
+	for i, k := range sorted {
+		mul, add := qfqFactors[i].a, qfqFactors[i].b
+		if isHFQ {
+			if a0 != 0 {
+				mul = mul / a0
+				add = (add - b0) / a0
+			} else {
+				mul, add = 1, 0
+			}
+		}
+		nk := *k
+		if k.Last != 0 {
+			nk.Last = adjustPrice(k.Last, mul, add, decimal)
+		}
+		nk.Open = adjustPrice(k.Open, mul, add, decimal)
+		nk.High = adjustPrice(k.High, mul, add, decimal)
+		nk.Low = adjustPrice(k.Low, mul, add, decimal)
+		nk.Close = adjustPrice(k.Close, mul, add, decimal)
+		out[i] = &nk
+	}
+	return out
+}
+
+func adjustPrice(raw protocol.Price, mul, add float64, decimal int8) protocol.Price {
+	yuan := mul*raw.Float64() + add
+	if decimal >= 3 {
+		return protocol.Price(math.Round(yuan * 1000))
+	}
+	return protocol.Price(math.Round(yuan*100) * 10)
 }
 
 func aggregateKlines(daily protocol.Klines, target string) protocol.Klines {

@@ -82,6 +82,7 @@
   let mainSeries = null;
   let volumeSeries = null;
   let avgSeries = null;
+  let minuteAnchorSeries = null;
   let prevCloseLine = null;
   let lastPriceLine = null;
   let maSeries = {};
@@ -171,6 +172,9 @@
     if (typeof time === "number") {
       const d = new Date(time * 1000);
       if (state.period === "minute") {
+        if (state.minuteData?.auction) {
+          return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+        }
         return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
       }
       return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
@@ -180,11 +184,11 @@
 
   function parseDateParts(time) {
     if (typeof time === "object" && time !== null && "year" in time) {
-      return { year: time.year, month: time.month, day: time.day, hour: 0, minute: 0, isIntraday: false };
+      return { year: time.year, month: time.month, day: time.day, hour: 0, minute: 0, second: 0, isIntraday: false };
     }
     if (typeof time === "string") {
       const m = time.match(/^(\d{4})-(\d{2})-(\d{2})/);
-      if (m) return { year: +m[1], month: +m[2], day: +m[3], hour: 0, minute: 0, isIntraday: false };
+      if (m) return { year: +m[1], month: +m[2], day: +m[3], hour: 0, minute: 0, second: 0, isIntraday: false };
     }
     if (typeof time === "number") {
       const d = new Date(time * 1000);
@@ -194,6 +198,7 @@
         day: d.getUTCDate(),
         hour: d.getUTCHours(),
         minute: d.getUTCMinutes(),
+        second: d.getUTCSeconds(),
         isIntraday: true,
       };
     }
@@ -207,6 +212,9 @@
     if (tickMarkType === T.Year) return `${p.year}`;
     if (tickMarkType === T.Month) return `${p.month}月`;
     if (tickMarkType === T.DayOfMonth) return p.isIntraday ? `${p.month}/${p.day}` : `${p.day}`;
+    if (tickMarkType === T.TimeWithSeconds || (state.period === "minute" && state.minuteData?.auction)) {
+      return `${pad2(p.hour)}:${pad2(p.minute)}:${pad2(p.second)}`;
+    }
     return `${pad2(p.hour)}:${pad2(p.minute)}`;
   }
 
@@ -672,6 +680,14 @@
         renderDefaultHud();
         return;
       }
+      const key = typeof param.time === "object" && param.time !== null
+        ? `${param.time.year}-${pad2(param.time.month)}-${pad2(param.time.day)}`
+        : String(param.time);
+      if (!state.barsByTime.has(key)) {
+        state.lastHoverTime = null;
+        renderDefaultHud();
+        return;
+      }
       state.lastHoverTime = param.time;
       renderHudAtTime(param.time);
     });
@@ -734,6 +750,10 @@
     if (avgSeries) {
       chart.removeSeries(avgSeries);
       avgSeries = null;
+    }
+    if (minuteAnchorSeries) {
+      chart.removeSeries(minuteAnchorSeries);
+      minuteAnchorSeries = null;
     }
     if (volumeSeries) {
       chart.removeSeries(volumeSeries);
@@ -829,13 +849,27 @@
     return hexToRgba(isUp ? p.up : p.down, p.isLight ? 0.24 : 0.28);
   }
 
+  function effectiveKlineLastPrice(bars) {
+    const q = state.quote;
+    if (
+      q &&
+      q.auction &&
+      q.price > 0 &&
+      String(q.code || "").toLowerCase() === state.code.toLowerCase() &&
+      state.adjust !== "hfq"
+    ) {
+      return q.price;
+    }
+    const lastBar = bars && bars.length > 0 ? bars[bars.length - 1] : null;
+    return lastBar ? lastBar.close : 0;
+  }
+
   function recolorKlineSeries() {
     if (!mainSeries || !state.klineData) return;
     mainSeries.applyOptions(candleSeriesColors());
 
     const bars = state.klineData.bars || [];
-    const lastBar = bars.length > 0 ? bars[bars.length - 1] : null;
-    syncMonoLastPriceLine(lastBar ? lastBar.close : 0);
+    syncMonoLastPriceLine(effectiveKlineLastPrice(bars));
 
     if (volumeSeries) {
       const useAmt = useAmountForVolumePane(state.klineData.kind, state.period);
@@ -886,10 +920,12 @@
       });
     }
     if (volumeSeries) {
-      const useAmt = useAmountForVolumePane(state.minuteData.kind, "minute");
+      const useAmt = !state.minuteData.auction && useAmountForVolumePane(state.minuteData.kind, "minute");
       let prev = state.minuteData.prevClose || 0;
       const volData = pts.map((pt) => {
-        const isUp = pt.price >= prev;
+        const isUp = pt.auction && pt.side
+          ? pt.side === "buy"
+          : pt.price >= prev;
         prev = pt.price;
         return { time: pt.time, value: useAmt ? pt.amount : pt.volume, color: volumeBarColor(isUp) };
       });
@@ -906,8 +942,11 @@
 
   function applyScaleMode() {
     if (!chart) return;
+    const mode = state.period === "minute"
+      ? (state.scale === "percent" ? LWC.PriceScaleMode.Percentage : LWC.PriceScaleMode.Normal)
+      : lwcPriceScaleMode(state.scale);
     chart.priceScale("right", 0).applyOptions({
-      mode: lwcPriceScaleMode(state.scale),
+      mode,
       autoScale: true,
     });
     enforceVolumeScaleLinear();
@@ -1017,8 +1056,7 @@
     if (volumeSeries) volumeSeries.setData(built.volData);
     if (drawingMgr) drawingMgr.attachToSeries(mainSeries);
 
-    const lastBar = bars.length > 0 ? bars[bars.length - 1] : null;
-    syncMonoLastPriceLine(lastBar ? lastBar.close : 0);
+    syncMonoLastPriceLine(effectiveKlineLastPrice(bars));
 
     const maColors = getMAColors();
     const activeSet = new Set(activeMAPeriods());
@@ -1039,6 +1077,10 @@
       timeScale: {
         timeVisible: isIntraday,
         secondsVisible: false,
+        rightOffset: 8,
+        minBarSpacing: 2,
+        fixLeftEdge: false,
+        fixRightEdge: false,
       },
     });
     chart.priceScale("right", 0).applyOptions({
@@ -1076,6 +1118,56 @@
     renderDefaultHud();
   }
 
+  // Build full A-share 241-minute trading day slots (09:30-11:30, 13:01-15:00)
+  // so the minute chart stays anchored to the full day instead of stretching early bars.
+  function buildMinuteDayPriceData(resp) {
+    const pts = resp.points || [];
+    const priceData = [];
+    for (const pt of pts) {
+      priceData.push({ time: pt.time, value: pt.price });
+    }
+    if (resp.auction || !resp.date) return priceData;
+
+    const m = String(resp.date).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return priceData;
+    const y = +m[1];
+    const mo = +m[2] - 1;
+    const d = +m[3];
+    const lastRealTime = pts.length > 0 ? pts[pts.length - 1].time : 0;
+
+    for (let mins = 9 * 60 + 30; mins <= 11 * 60 + 30; mins++) {
+      const ts = Math.floor(Date.UTC(y, mo, d, Math.floor(mins / 60), mins % 60, 0) / 1000);
+      if (ts > lastRealTime) priceData.push({ time: ts });
+    }
+    for (let mins = 13 * 60 + 1; mins <= 15 * 60; mins++) {
+      const ts = Math.floor(Date.UTC(y, mo, d, Math.floor(mins / 60), mins % 60, 0) / 1000);
+      if (ts > lastRealTime) priceData.push({ time: ts });
+    }
+    return priceData;
+  }
+
+  function minuteAutoscaleProvider() {
+    const md = state.minuteData;
+    if (!md || !(md.prevClose > 0)) return null;
+    const pc = md.prevClose;
+    const pts = md.points || [];
+    let maxDev = 0;
+    for (const pt of pts) {
+      if (pt.price > 0) maxDev = Math.max(maxDev, Math.abs(pt.price - pc));
+      if (pt.avgPrice > 0) maxDev = Math.max(maxDev, Math.abs(pt.avgPrice - pc));
+    }
+    const minFloor = pc * (md.kind === "index" ? 0.003 : 0.005);
+    const span = Math.max(maxDev * 1.12, minFloor);
+    const minVal = pc - span;
+    if (minVal <= 0) return null;
+    return {
+      priceRange: {
+        minValue: minVal,
+        maxValue: pc + span,
+      },
+    };
+  }
+
   function renderMinuteChart(resp, preserveRange = false) {
     const prevLogicalRange = preserveRange && chart ? chart.timeScale().getVisibleLogicalRange() : null;
     clearChartSeries();
@@ -1096,6 +1188,7 @@
       priceLineStyle: LWC.LineStyle.Dotted,
       priceLineWidth: 1,
       priceFormat: { type: "price", precision: dec, minMove },
+      autoscaleInfoProvider: minuteAutoscaleProvider,
     }, 0);
 
     avgSeries = chart.addSeries(LWC.LineSeries, {
@@ -1109,21 +1202,25 @@
     createVolumePane();
 
     const pts = resp.points || [];
-    const priceData = [];
+    const priceData = buildMinuteDayPriceData(resp);
     const avgData = [];
     const volData = [];
-    const useAmt = useAmountForVolumePane(resp.kind, "minute");
+    const useAmt = !resp.auction && useAmountForVolumePane(resp.kind, "minute");
     let prevPrice = resp.prevClose || 0;
 
     for (const pt of pts) {
       state.barsByTime.set(String(pt.time), pt);
-      priceData.push({ time: pt.time, value: pt.price });
-      avgData.push({ time: pt.time, value: pt.avgPrice });
+      if (pt.avgPrice > 0) {
+        avgData.push({ time: pt.time, value: pt.avgPrice });
+      }
       if (volumeSeries) {
+        const isUp = pt.auction && pt.side
+          ? pt.side === "buy"
+          : pt.price >= prevPrice;
         volData.push({
           time: pt.time,
           value: useAmt ? pt.amount : pt.volume,
-          color: volumeBarColor(pt.price >= prevPrice),
+          color: volumeBarColor(isUp),
         });
       }
       prevPrice = pt.price;
@@ -1141,7 +1238,7 @@
     if (resp.prevClose > 0) {
       prevCloseLine = mainSeries.createPriceLine({
         price: resp.prevClose,
-        color: hexToRgba(p.fgDim, 0.35),
+        color: hexToRgba(p.fgDim, 0.42),
         lineWidth: 1,
         lineStyle: LWC.LineStyle.Dashed,
         axisLabelVisible: true,
@@ -1151,20 +1248,43 @@
       });
     }
 
+    const isFullDay = !resp.auction && priceData.length > 0;
+    if (isFullDay) {
+      // Transparent 2-point anchor locks LWC's baseIndex to 15:00 so 09:30 stays flush-left
+      // while future whitespace slots occupy the right side of the trading day.
+      minuteAnchorSeries = chart.addSeries(LWC.LineSeries, {
+        color: "rgba(0, 0, 0, 0)",
+        lineWidth: 1,
+        crosshairMarkerVisible: false,
+        lastValueVisible: false,
+        priceLineVisible: false,
+        priceScaleId: "minute-grid-anchor",
+        autoscaleInfoProvider: () => null,
+      }, 0);
+      minuteAnchorSeries.setData([
+        { time: priceData[0].time, value: 0 },
+        { time: priceData[priceData.length - 1].time, value: 0 },
+      ]);
+    }
+
     chart.applyOptions({
       timeScale: {
         timeVisible: true,
-        secondsVisible: false,
+        secondsVisible: Boolean(resp.auction),
+        rightOffset: resp.auction ? 4 : 0,
+        minBarSpacing: 0.5,
+        fixLeftEdge: isFullDay,
+        fixRightEdge: isFullDay,
       },
     });
     chart.priceScale("right", 0).applyOptions({
-      mode: lwcPriceScaleMode(state.scale),
+      mode: state.scale === "percent" ? LWC.PriceScaleMode.Percentage : LWC.PriceScaleMode.Normal,
       autoScale: true,
       borderVisible: false,
       ticksVisible: false,
       entireTextOnly: true,
       minimumWidth: 68,
-      scaleMargins: { top: 0.10, bottom: 0.08 },
+      scaleMargins: { top: 0.08, bottom: 0.06 },
     });
     enforceVolumeScaleLinear();
 
@@ -1174,7 +1294,9 @@
       chart.timeScale().fitContent();
     }
 
-    $("minuteDateLabel").textContent = resp.date ? `分时 · ${resp.date}` : "分时";
+    $("minuteDateLabel").textContent = resp.auction
+      ? (resp.date ? `集合竞价 · ${resp.date}` : "集合竞价")
+      : (resp.date ? `分时 · ${resp.date}` : "分时");
     syncAutoScaleButton();
     updateToolbarUI();
     renderDefaultHud();
@@ -1210,9 +1332,23 @@
   }
 
   function statusBadgeHtml() {
+    const isAuction = Boolean(
+      (state.quote?.auction && String(state.quote.code || "").toLowerCase() === state.code.toLowerCase()) ||
+      (state.period === "minute" && state.minuteData?.auction)
+    );
+    if (isAuction) {
+      return `<span class="hud-status auction"><span class="hud-status-dot"></span>集合竞价</span>`;
+    }
     const cls = state.trading ? "hud-status live" : "hud-status";
     const text = state.trading ? "交易中" : "已休市";
     return `<span class="${cls}"><span class="hud-status-dot"></span>${text}</span>`;
+  }
+
+  function auctionUnmatchedHtml(unmatched, side) {
+    if (!unmatched || unmatched <= 0) return "";
+    const label = side === "buy" ? "买未配" : side === "sell" ? "卖未配" : "未配";
+    const cls = side === "buy" ? "up" : side === "sell" ? "down" : "";
+    return `<span class="hud-kv"><span class="hud-k">${label}</span><span class="hud-v num ${cls}">${fmtVol(unmatched)}</span></span>`;
   }
 
   function renderHudAtTime(timeKey) {
@@ -1229,47 +1365,83 @@
       const dec = state.minuteData?.decimal || 2;
       const cls = dirClass(item.changePct);
       const name = state.minuteData?.name || state.quote?.name || shortCode;
-      const useAmt = useAmountForVolumePane(state.minuteData?.kind, "minute");
-      const volHtml = useAmt
-        ? `<span class="hud-kv"><span class="hud-k">额</span><span class="hud-v num">${fmtAmount(item.amount)}</span></span>`
-        : `<span class="hud-kv"><span class="hud-k">量</span><span class="hud-v num">${fmtVol(item.volume)}</span></span>`;
-      $("hudOhlcv").innerHTML = `
-        <span class="hud-title">${escapeHtml(name)}</span>
-        <span class="hud-meta">${pLabel}</span>
-        ${statusBadgeHtml()}
-        <span class="hud-ohlc-group">
-          <span class="hud-kv"><span class="hud-k">价</span><span class="hud-v num">${fmtPrice(item.price, dec)}</span></span>
-          <span class="hud-kv"><span class="hud-k">均</span><span class="hud-v num">${fmtPrice(item.avgPrice, dec)}</span></span>
-          <span class="hud-kv"><span class="hud-v num ${cls}">${fmtSigned(item.changePct, 2, "%")}</span></span>
-          ${volHtml}
-        </span>
-      `;
+      if (item.auction) {
+        $("hudOhlcv").innerHTML = `
+          <span class="hud-title">${escapeHtml(name)}</span>
+          <span class="hud-meta">集合竞价</span>
+          ${statusBadgeHtml()}
+          <span class="hud-ohlc-group">
+            ${item.label ? `<span class="hud-kv"><span class="hud-k">时</span><span class="hud-v num">${escapeHtml(item.label)}</span></span>` : ""}
+            <span class="hud-kv"><span class="hud-k">竞价</span><span class="hud-v num ${cls}">${fmtPrice(item.price, dec)}</span></span>
+            <span class="hud-kv"><span class="hud-v num ${cls}">${fmtSigned(item.changePct, 2, "%")}</span></span>
+            <span class="hud-kv"><span class="hud-k">匹配</span><span class="hud-v num">${fmtVol(item.volume)}</span></span>
+            ${auctionUnmatchedHtml(item.unmatched, item.side)}
+          </span>
+        `;
+      } else {
+        const useAmt = useAmountForVolumePane(state.minuteData?.kind, "minute");
+        const volHtml = useAmt
+          ? `<span class="hud-kv"><span class="hud-k">额</span><span class="hud-v num">${fmtAmount(item.amount)}</span></span>`
+          : `<span class="hud-kv"><span class="hud-k">量</span><span class="hud-v num">${fmtVol(item.volume)}</span></span>`;
+        $("hudOhlcv").innerHTML = `
+          <span class="hud-title">${escapeHtml(name)}</span>
+          <span class="hud-meta">${pLabel}</span>
+          ${statusBadgeHtml()}
+          <span class="hud-ohlc-group">
+            <span class="hud-kv"><span class="hud-k">价</span><span class="hud-v num">${fmtPrice(item.price, dec)}</span></span>
+            <span class="hud-kv"><span class="hud-k">均</span><span class="hud-v num">${fmtPrice(item.avgPrice, dec)}</span></span>
+            <span class="hud-kv"><span class="hud-v num ${cls}">${fmtSigned(item.changePct, 2, "%")}</span></span>
+            ${volHtml}
+          </span>
+        `;
+      }
       $("hudIndToggle").classList.add("hidden");
       $("hudMa").innerHTML = "";
       return;
     }
 
     const dec = state.klineData?.decimal || 2;
-    const cls = dirClass(item.changePct);
     const name = state.klineData?.name || state.quote?.name || shortCode;
-    const useAmt = useAmountForVolumePane(state.klineData?.kind, state.period);
-    const volHtml = useAmt
-      ? `<span class="hud-kv"><span class="hud-k">额</span><span class="hud-v num">${fmtAmount(item.amount)}</span></span>`
-      : `<span class="hud-kv"><span class="hud-k">量</span><span class="hud-v num">${fmtVol(item.volume)}</span></span>`;
+    const liveAuctionQuote = !state.lastHoverTime &&
+      state.quote?.auction &&
+      String(state.quote.code || "").toLowerCase() === state.code.toLowerCase()
+      ? state.quote
+      : null;
 
-    $("hudOhlcv").innerHTML = `
-      <span class="hud-title">${escapeHtml(name)}</span>
-      <span class="hud-meta">${pLabel}</span>
-      ${statusBadgeHtml()}
-      <span class="hud-ohlc-group">
-        <span class="hud-kv"><span class="hud-k">开</span><span class="hud-v num">${fmtPrice(item.open, dec)}</span></span>
-        <span class="hud-kv"><span class="hud-k">高</span><span class="hud-v num">${fmtPrice(item.high, dec)}</span></span>
-        <span class="hud-kv"><span class="hud-k">低</span><span class="hud-v num">${fmtPrice(item.low, dec)}</span></span>
-        <span class="hud-kv"><span class="hud-k">收</span><span class="hud-v num">${fmtPrice(item.close, dec)}</span></span>
-        <span class="hud-kv"><span class="hud-v num ${cls}">${fmtSigned(item.change, dec)} (${fmtSigned(item.changePct, 2, "%")})</span></span>
-        ${volHtml}
-      </span>
-    `;
+    if (liveAuctionQuote) {
+      const qCls = dirClass(liveAuctionQuote.changePct);
+      $("hudOhlcv").innerHTML = `
+        <span class="hud-title">${escapeHtml(name)}</span>
+        <span class="hud-meta">${pLabel}</span>
+        ${statusBadgeHtml()}
+        <span class="hud-ohlc-group">
+          <span class="hud-kv"><span class="hud-k">竞价</span><span class="hud-v num ${qCls}">${fmtPrice(liveAuctionQuote.price, dec)}</span></span>
+          <span class="hud-kv"><span class="hud-v num ${qCls}">${fmtSigned(liveAuctionQuote.change, dec)} (${fmtSigned(liveAuctionQuote.changePct, 2, "%")})</span></span>
+          <span class="hud-kv"><span class="hud-k">匹配</span><span class="hud-v num">${fmtVol(liveAuctionQuote.auctionMatch)}</span></span>
+          ${auctionUnmatchedHtml(liveAuctionQuote.auctionUnmatched, liveAuctionQuote.auctionSide)}
+        </span>
+      `;
+    } else {
+      const cls = dirClass(item.changePct);
+      const useAmt = useAmountForVolumePane(state.klineData?.kind, state.period);
+      const volHtml = useAmt
+        ? `<span class="hud-kv"><span class="hud-k">额</span><span class="hud-v num">${fmtAmount(item.amount)}</span></span>`
+        : `<span class="hud-kv"><span class="hud-k">量</span><span class="hud-v num">${fmtVol(item.volume)}</span></span>`;
+
+      $("hudOhlcv").innerHTML = `
+        <span class="hud-title">${escapeHtml(name)}</span>
+        <span class="hud-meta">${pLabel}</span>
+        ${statusBadgeHtml()}
+        <span class="hud-ohlc-group">
+          <span class="hud-kv"><span class="hud-k">开</span><span class="hud-v num">${fmtPrice(item.open, dec)}</span></span>
+          <span class="hud-kv"><span class="hud-k">高</span><span class="hud-v num">${fmtPrice(item.high, dec)}</span></span>
+          <span class="hud-kv"><span class="hud-k">低</span><span class="hud-v num">${fmtPrice(item.low, dec)}</span></span>
+          <span class="hud-kv"><span class="hud-k">收</span><span class="hud-v num">${fmtPrice(item.close, dec)}</span></span>
+          <span class="hud-kv"><span class="hud-v num ${cls}">${fmtSigned(item.change, dec)} (${fmtSigned(item.changePct, 2, "%")})</span></span>
+          ${volHtml}
+        </span>
+      `;
+    }
 
     const periods = activeMAPeriods();
     const toggleBtn = $("hudIndToggle");
@@ -1453,54 +1625,66 @@
       }
     }
 
-    const latestBar = rb.length > 0 ? rb[rb.length - 1] : null;
-    syncMonoLastPriceLine(latestBar ? latestBar.close : 0);
+    syncMonoLastPriceLine(effectiveKlineLastPrice(rb));
     if (appended && drawingMgr) drawingMgr.onDataUpdated();
     renderCurrentHud();
     return true;
   }
 
   function patchMinuteChart(resp) {
+    const auctionChanged = !state.minuteData || Boolean(resp.auction) !== Boolean(state.minuteData.auction);
+    const dateChanged = !state.minuteData || resp.date !== state.minuteData.date;
     if (
       !mainSeries ||
       !avgSeries ||
       !state.minuteData ||
-      resp.date !== state.minuteData.date ||
-      resp.prevClose !== state.minuteData.prevClose
+      dateChanged ||
+      resp.prevClose !== state.minuteData.prevClose ||
+      auctionChanged
     ) {
       state.minuteData = resp;
-      renderMinuteChart(resp, true);
+      renderMinuteChart(resp, !auctionChanged && !dateChanged);
       return;
     }
 
     const prevLen = state.renderedBars.length;
     const pts = resp.points || [];
-    const priceData = [];
+    const priceData = buildMinuteDayPriceData(resp);
     const avgData = [];
     const volData = [];
-    const useAmt = useAmountForVolumePane(resp.kind, "minute");
+    const useAmt = !resp.auction && useAmountForVolumePane(resp.kind, "minute");
     let prevPrice = resp.prevClose || 0;
 
     state.barsByTime.clear();
     for (const pt of pts) {
       state.barsByTime.set(String(pt.time), pt);
-      priceData.push({ time: pt.time, value: pt.price });
-      avgData.push({ time: pt.time, value: pt.avgPrice });
+      if (pt.avgPrice > 0) {
+        avgData.push({ time: pt.time, value: pt.avgPrice });
+      }
       if (volumeSeries) {
+        const isUp = pt.auction && pt.side
+          ? pt.side === "buy"
+          : pt.price >= prevPrice;
         volData.push({
           time: pt.time,
           value: useAmt ? pt.amount : pt.volume,
-          color: volumeBarColor(pt.price >= prevPrice),
+          color: volumeBarColor(isUp),
         });
       }
       prevPrice = pt.price;
     }
 
+    const prevRange = !resp.auction && chart ? chart.timeScale().getVisibleLogicalRange() : null;
     state.minuteData = resp;
     state.renderedBars = pts.slice();
     mainSeries.setData(priceData);
     avgSeries.setData(avgData);
     if (volumeSeries) volumeSeries.setData(volData);
+    if (!resp.auction && priceData.length > 0 && chart) {
+      chart.timeScale().setVisibleLogicalRange(
+        prevRange || { from: 0, to: priceData.length - 1 }
+      );
+    }
 
     const lastPt = pts.length > 0 ? pts[pts.length - 1] : null;
     syncMonoLastPriceLine(lastPt ? lastPt.price : 0);
@@ -1536,8 +1720,7 @@
       if (maSeries[per]) maSeries[per].setData(built.maData[per]);
     }
 
-    const lastBar = built.bars.length > 0 ? built.bars[built.bars.length - 1] : null;
-    syncMonoLastPriceLine(lastBar ? lastBar.close : 0);
+    syncMonoLastPriceLine(effectiveKlineLastPrice(built.bars));
     if (drawingMgr) drawingMgr.onDataUpdated();
     renderCurrentHud();
     return older.length;
@@ -1688,6 +1871,9 @@
       state.trading = !!q.trading;
       renderQuoteHeader(q);
       updateToolbarUI();
+      if (state.period !== "minute" && state.renderedBars.length > 0) {
+        syncMonoLastPriceLine(effectiveKlineLastPrice(state.renderedBars));
+      }
       renderCurrentHud();
     } catch (err) {
       console.error("quote error:", err);
@@ -1778,8 +1964,8 @@
 
     const isMinute = state.period === "minute";
     const isDailyOrAbove = ["day", "week", "month"].includes(state.period);
-    const isStock = !state.quote || state.quote.kind === "stock" || state.quote.kind === "";
-    $("popAdjustWrap").classList.toggle("hidden", !(isDailyOrAbove && isStock));
+    const supportsAdjust = !state.quote || state.quote.kind === "stock" || state.quote.kind === "etf" || state.quote.kind === "";
+    $("popAdjustWrap").classList.toggle("hidden", !(isDailyOrAbove && supportsAdjust));
 
     $("rangeGroup").classList.toggle("hidden", isMinute);
     $("minuteDateLabel").classList.toggle("hidden", !isMinute);

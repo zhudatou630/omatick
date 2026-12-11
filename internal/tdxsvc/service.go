@@ -497,10 +497,14 @@ func isGbbqFresh(fetchedAt, now time.Time) bool {
 	return !fetchedAt.Before(latestWeekdayAt(now, 9, 0))
 }
 
-// getGbbq fetches and caches Gbbq records (XRXD + Equity) for a single stock.
+func supportsAdjust(code string) bool {
+	return protocol.IsStock(code) || protocol.IsETF(code)
+}
+
+// getGbbq fetches and caches Gbbq records (XRXD + Split + Equity) for a stock or ETF.
 // Checks memory -> SQLite -> TDX, falling back to cached SQLite data on transient TDX errors.
 func (s *Service) getGbbq(code string, forceRefresh bool) ([]*protocol.Gbbq, error) {
-	if !protocol.IsStock(code) {
+	if !supportsAdjust(code) {
 		return nil, nil
 	}
 	now := time.Now()
