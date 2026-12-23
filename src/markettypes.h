@@ -31,9 +31,15 @@ enum class ConnectionState {
     AuthError,
 };
 
-enum class ChartMode {
+// Everything after Intraday is drawn as candles.
+enum class ChartPeriod {
     Intraday = 0,
-    Daily,
+    Min5,
+    Min15,
+    Min60,
+    Day,
+    Week,
+    Month,
 };
 
 struct QuoteSnapshot {

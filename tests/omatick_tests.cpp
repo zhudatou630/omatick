@@ -1,4 +1,5 @@
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -20,8 +21,10 @@
 
 #include "backend.h"
 #include "candlechartitem.h"
+#include "candleseries.h"
 #include "fakequotesource.h"
 #include "longbridgequotesource.h"
+#include "securitycatalog.h"
 #include "symbolresolver.h"
 #include "theme.h"
 #include "translator.h"
@@ -178,11 +181,62 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
 }
 
 QImage render(CandleChartItem &chart) {
-    QImage image(1000, 500, QImage::Format_ARGB32_Premultiplied);
+    QImage image((QSizeF(1000, 500) * chart.pixelRatio()).toSize(), QImage::Format_ARGB32_Premultiplied);
+    image.setDevicePixelRatio(chart.pixelRatio());
     image.fill(Qt::transparent);
     QPainter painter(&image);
     chart.paint(&painter);
     return image;
+}
+
+QColor over(const QColor &color, double alpha, const QColor &paper) {
+    const auto mix = [&](int a, int b) { return qRound(a * alpha + b * (1 - alpha)); };
+    return QColor(mix(color.red(), paper.red()), mix(color.green(), paper.green()), mix(color.blue(), paper.blue()));
+}
+
+// What is wrong with a candle chart's pixels, or nothing: every one has to be
+// exactly one of the chart's colors, never a mix of two, and every candle has
+// to be equally wide. The area is of the price and volume panes, in pixels.
+QString blurIn(const QImage &image, const QRect &area, const CandleChartItem &chart) {
+    const QColor paper = chart.backgroundColor();
+    const QList<QColor> palette{paper, chart.upColor(), chart.downColor(),
+                                over(chart.upColor(), 0.45, paper), over(chart.downColor(), 0.85, paper),
+                                over(chart.downColor(), 0.5, paper)};
+    for (int y = area.top(); y <= area.bottom(); ++y) {
+        for (int x = area.left(); x <= area.right(); ++x) {
+            const QColor pixel = image.pixelColor(x, y);
+            const bool known = std::any_of(palette.begin(), palette.end(), [&](const QColor &c) {
+                return std::abs(c.red() - pixel.red()) <= 1 && std::abs(c.green() - pixel.green()) <= 1
+                    && std::abs(c.blue() - pixel.blue()) <= 1;
+            });
+            if (!known)
+                return QString("%1 at %2,%3").arg(pixel.name()).arg(x).arg(y);
+        }
+    }
+    // Along the bottom of the volume every candle shows its whole width.
+    QSet<int> widths, gaps;
+    int run = 0;
+    bool inside = false;
+    for (int x = area.left(); x <= area.right(); ++x) {
+        const bool filled = image.pixelColor(x, area.bottom()) != paper;
+        if (filled != inside) {
+            if (run > 0 && (inside || !widths.isEmpty()))
+                (inside ? widths : gaps) << run;
+            inside = filled;
+            run = 0;
+        }
+        ++run;
+    }
+    if (widths.size() != 1 || gaps.size() != 1)
+        return QString("%1 widths and %2 gaps").arg(widths.size()).arg(gaps.size());
+    return {};
+}
+
+// The price and volume panes of a chart whose top left is at a pixel.
+QRect panes(const CandleChartItem &chart, const QPoint &at) {
+    const double ratio = chart.pixelRatio();
+    const QVariantMap found = chart.inspectAt(0);
+    return QRect(at, QSize(qRound(found["plotRight"].toDouble() * ratio), qRound(chart.height() * ratio) - qRound(20 * ratio)));
 }
 
 // Daily bars from Monday 2024-01-01 in Shanghai, rising and falling in turn.
@@ -366,12 +420,13 @@ private slots:
     void dailyTailFollowsTheRegularSession() {
         FakeQuoteSource source;
         Backend backend(&source);
-        backend.setChartMode(1);
+        backend.setChartPeriod(4);
         backend.selectSymbol("AAPL.US");
         backend.start();
         QTRY_COMPARE(backend.currentCandles().size(), 120);
         const CandleBar before = backend.currentCandles().last();
-        QCOMPARE(source.dailyRequests, QStringList{"AAPL.US"});
+        QCOMPARE(source.candleRequests, QStringList{"candles:AAPL.US:4:1000"});
+        QTRY_VERIFY(backend.selectedSubscribed());
 
         // 23:59 UTC is still the same afternoon in New York: replaced whole.
         QuoteSnapshot push = source.snapshot("AAPL.US");
@@ -401,27 +456,331 @@ private slots:
         QCOMPARE(backend.selectedExtendedPrice(), 330.0);
         QCOMPARE(backend.selectedExtendedChangePercent(), 10.0);
         QCOMPARE(backend.selectedSessionLabel(), QString("Overnight"));
-        QCOMPARE(source.dailyRequests.size(), 1);
+        QCOMPARE(source.candleRequests.size(), 1);
 
-        // Before the open there is no open price, and no new bar to ask for.
+        // The next day's regular session has a bar of its own, which comes from
+        // the server, and a new previous close.
         const int quoteRequests = source.quoteRequests.size();
+        backend.setCandleIntervals(50, 50);
+        auto &all = source.candles("AAPL.US", ChartPeriod::Day);
+        all.last().close = 300;
+        const std::int64_t nextDay = all.last().timestamp + 86400;
+        all << CandleBar{nextDay, 299, 303, 298, 302, 9, 9};
         push.timestamp = QDateTime::fromString("2026-12-23T14:31:00Z", Qt::ISODate).toSecsSinceEpoch();
-        push.openPrice = 0;
-        source.emitPush(push);
-        QCOMPARE(source.dailyRequests.size(), 1);
-
-        // The next day's regular session: a new bar and a new previous close.
+        push.lastPrice = 302;
         push.openPrice = 299;
+        push.highPrice = 303;
+        push.lowPrice = 298;
+        push.volume = 9;
         source.emitPush(push);
-        QCOMPARE(source.dailyRequests.size(), 2);
+        QCOMPARE(backend.currentCandles().last().timestamp, before.timestamp);
+        QTRY_COMPARE(backend.currentCandles().last().timestamp, nextDay);
+        QCOMPARE(backend.currentCandles().last().close, 302.0);
         QTRY_COMPARE(source.quoteRequests.size(), quoteRequests + 1);
         QCOMPARE(source.quoteRequests.last(), QStringList{"AAPL.US"});
         QVERIFY(!backend.selectedHasExtended());
-        // Still without the new bar, the server isn't asked on every push.
-        QTest::qWait(20);
+
+        // Before the open there is no open price, and nothing to draw.
+        push.openPrice = 0;
+        push.lastPrice = 1;
         ++push.timestamp;
         source.emitPush(push);
-        QCOMPARE(source.dailyRequests.size(), 2);
+        QCOMPARE(backend.currentCandles().last().close, 302.0);
+    }
+
+    void candlesAreComparedNowAndThen() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setCandleIntervals(200, 50);
+        backend.setChartPeriod(int(ChartPeriod::Min5));
+        backend.start();
+        QTRY_COMPARE(backend.currentCandles().size(), 120);
+        QTRY_VERIFY(backend.selectedSubscribed());
+        QCOMPARE(source.candleRequests, QStringList{"candles:700.HK:1:1000"});
+
+        // The quote moves the bar it falls in, and no more than its prices.
+        const CandleBar before = backend.currentCandles().last();
+        QuoteSnapshot push = source.snapshot("700.HK");
+        push.lastPrice = before.high + 5;
+        source.emitPush(push);
+        CandleBar tail = backend.currentCandles().last();
+        QCOMPARE(tail.close, before.high + 5);
+        QCOMPARE(tail.high, before.high + 5);
+        QCOMPARE(tail.open, before.open);
+        QCOMPARE(tail.volume, before.volume);
+
+        // However many pushes there are, one request sees to the volume.
+        auto &all = source.candles("700.HK", ChartPeriod::Min5);
+        all.last().volume = 4242;
+        all.last().high = all.last().close = push.lastPrice;
+        for (int i = 0; i < 10; ++i) {
+            source.emitPush(push);
+            QTest::qWait(5);
+        }
+        QTRY_COMPARE(backend.currentCandles().last().volume, 4242);
+        QCOMPARE(source.candleRequests.mid(1), QStringList{"candles:700.HK:1:2"});
+
+        // Hidden, it waits until the window is seen again.
+        source.candleRequests.clear();
+        backend.setWindowState(false, false);
+        source.emitPush(push);
+        QTest::qWait(300);
+        QVERIFY(source.candleRequests.isEmpty());
+        backend.setWindowState(true, true);
+        QCOMPARE(source.candleRequests.size(), 1);
+
+        // Another period has its own requests and its own candles.
+        source.setOffline(true);
+        backend.setChartPeriod(int(ChartPeriod::Week));
+        QVERIFY(backend.currentCandles().isEmpty());
+        backend.setChartPeriod(int(ChartPeriod::Month));
+        QCOMPARE(source.candleRequests.last(2), (QStringList{"candles:700.HK:5:1000", "candles:700.HK:6:1000"}));
+        backend.setChartPeriod(int(ChartPeriod::Min5));
+        QCOMPARE(backend.currentCandles().size(), 120);
+    }
+
+    void newerCandlesWinOverTheOldQuote_data() {
+        QTest::addColumn<int>("period");
+        QTest::newRow("day") << int(ChartPeriod::Day);
+        QTest::newRow("5m") << int(ChartPeriod::Min5);
+    }
+
+    void newerCandlesWinOverTheOldQuote() {
+        QFETCH(int, period);
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setCandleIntervals(20, 50);
+        backend.setChartPeriod(period);
+        backend.start();
+        QTRY_COMPARE(backend.currentCandles().size(), 120);
+        QTRY_VERIFY(backend.selectedSubscribed());
+        source.setOffline(true); // The replies are sent by hand from here.
+        source.candleRequests.clear();
+        QuoteSnapshot push = source.snapshot("700.HK");
+        push.lastPrice = 613;
+        source.emitPush(push);
+        QCOMPARE(backend.currentCandles().last().close, 613.0);
+        QTRY_COMPARE(source.candleRequests.size(), 1);
+
+        // The server knows of trades the pushes haven't told about yet.
+        QVector<CandleBar> reply = backend.currentCandles().last(2);
+        reply.last() = {reply.last().timestamp, 605, 690, 590, 688, 987654321, 1e12};
+        emit source.candlesReceived("700.HK", ChartPeriod(period), 2, reply);
+        QCOMPARE(backend.currentCandles().last(), reply.last());
+
+        // Nor does the old quote come back another way.
+        source.emitPush(push);
+        QuoteSnapshot overnight;
+        overnight.symbol = "700.HK";
+        overnight.session = overnight.extendedSession = TradeSession::PostMarket;
+        overnight.extendedPrice = 1;
+        overnight.extendedTimestamp = push.timestamp + 5;
+        source.emitPush(overnight);
+        QuoteSnapshot older = push;
+        --older.timestamp;
+        emit source.quotesReceived({older, source.snapshot("AAPL.US")});
+        backend.toggleIntraday();
+        backend.toggleIntraday();
+        QCOMPARE(backend.currentCandles().last(), reply.last());
+
+        // A new one counts again.
+        ++push.timestamp;
+        push.lastPrice = 689;
+        source.emitPush(push);
+        QCOMPARE(backend.currentCandles().last().close, 689.0);
+    }
+
+    void pushesDuringARequestAreKept_data() { newerCandlesWinOverTheOldQuote_data(); }
+
+    void pushesDuringARequestAreKept() {
+        QFETCH(int, period);
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setCandleIntervals(20, 50);
+        backend.setChartPeriod(period);
+        backend.start();
+        QTRY_COMPARE(backend.currentCandles().size(), 120);
+        QTRY_VERIFY(backend.selectedSubscribed());
+        source.setOffline(true);
+        source.candleRequests.clear();
+        const QVector<CandleBar> reply = backend.currentCandles().last(2);
+        QuoteSnapshot push = source.snapshot("700.HK");
+        push.lastPrice = 613;
+        source.emitPush(push);
+        QTRY_COMPARE(source.candleRequests.size(), 1);
+
+        // In the same second as the one before, and yet news.
+        push.lastPrice = 614;
+        push.volume += 100;
+        source.emitPush(push);
+        emit source.candlesReceived("700.HK", ChartPeriod(period), 2, reply);
+        QCOMPARE(backend.currentCandles().last().close, 614.0);
+        if (period == int(ChartPeriod::Day))
+            QCOMPARE(backend.currentCandles().last().volume, push.volume);
+    }
+
+    void olderCandlesOutliveAReconnect() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setCandleIntervals(20, 60);
+        backend.setChartPeriod(int(ChartPeriod::Day));
+        backend.start();
+        QTRY_COMPARE(backend.currentCandles().size(), 120);
+        QTRY_VERIFY(backend.selectedSubscribed());
+
+        // A failure rests a while, and then the chart is told to ask again.
+        source.setFailNextFetch(true);
+        backend.loadOlderCandles();
+        backend.loadOlderCandles();
+        QCOMPARE(source.historyRequests.size(), 1);
+        QSignalSpy redraws(&backend, &Backend::chartDataChanged);
+        QTest::qWait(20);
+        backend.loadOlderCandles();
+        QCOMPARE(source.historyRequests.size(), 1);
+        QTRY_COMPARE(redraws.size(), 1);
+
+        // The server repeats the bar it is asked from, which isn't shown twice.
+        backend.loadOlderCandles();
+        QTRY_COMPARE(backend.currentCandles().size(), 239);
+        const auto inOrder = [&] {
+            const auto bars = backend.currentCandles();
+            return std::adjacent_find(bars.begin(), bars.end(), [](const CandleBar &a, const CandleBar &b) {
+                       return a.timestamp >= b.timestamp;
+                   }) == bars.end();
+        };
+        QVERIFY(inOrder());
+
+        auto &all = source.candles("700.HK", ChartPeriod::Day);
+        backend.retryConnection();
+        QTRY_VERIFY(backend.selectedSubscribed());
+        QTest::qWait(50);
+        QCOMPARE(backend.currentCandles().size(), 239);
+
+        // To the first bar there is, and no further.
+        for (int i = 0; i < 2; ++i) {
+            const auto size = backend.currentCandles().size();
+            backend.loadOlderCandles();
+            QTRY_VERIFY(backend.currentCandles().size() > size);
+        }
+        QCOMPARE(backend.currentCandles(), all);
+        backend.loadOlderCandles();
+        QTest::qWait(30);
+        const auto asked = source.historyRequests.size();
+        backend.loadOlderCandles();
+        QCOMPARE(source.historyRequests.size(), asked);
+
+        // A split makes every loaded price wrong, so none of them is kept.
+        for (CandleBar &bar : all)
+            bar = {bar.timestamp, bar.open / 2, bar.high / 2, bar.low / 2, bar.close / 2, bar.volume, bar.turnover};
+        source.emitPush(source.snapshot("700.HK"));
+        QTRY_COMPARE(backend.currentCandles().size(), 120);
+        QCOMPARE(backend.currentCandles().first(), all[all.size() - 120]);
+        backend.loadOlderCandles();
+        QTRY_COMPARE(backend.currentCandles().size(), 239);
+    }
+
+    void candlesJoinOnlyWhereTheyAgree() {
+        const auto bar = [](std::int64_t time, double price) { return CandleBar{time, price, price, price, price, 1, 1}; };
+        const QVector<CandleBar> loaded{bar(1, 10), bar(2, 11), bar(3, 12)};
+        QVector<CandleBar> bars = loaded;
+        QVERIFY(candles::splice(bars, {bar(2, 11), bar(3, 13), bar(4, 14)}));
+        QCOMPARE(bars, (QVector<CandleBar>{bar(1, 10), bar(2, 11), bar(3, 13), bar(4, 14)}));
+        // Overtaken by what is loaded already.
+        QVERIFY(candles::splice(bars, {bar(2, 11), bar(3, 12)}));
+        QCOMPARE(bars.last(), bar(4, 14));
+        // Other prices, or a gap.
+        bars = loaded;
+        QVERIFY(!candles::splice(bars, {bar(3, 6), bar(4, 7)}));
+        QVERIFY(!candles::splice(bars, {bar(5, 12), bar(6, 12)}));
+        QCOMPARE(bars, loaded);
+
+        QVERIFY(candles::prepend(bars, {bar(0, 9), bar(-1, 8), bar(0, 9), bar(1, 10)}));
+        QCOMPARE(bars, (QVector<CandleBar>{bar(-1, 8), bar(0, 9)} + loaded));
+        QVERIFY(!candles::prepend(bars, {bar(-2, 8), bar(-1, 4)}));
+    }
+
+    void barsEndByTheExchangesCalendar() {
+        const auto at = [](const char *time) { return QDateTime::fromString(time, Qt::ISODate).toSecsSinceEpoch(); };
+        using P = ChartPeriod;
+        const auto open = at("2026-12-23T14:30:00Z"); // 09:30 in New York.
+        QVERIFY(candles::sameBar("AAPL.US", P::Min5, open, open + 299));
+        QVERIFY(!candles::sameBar("AAPL.US", P::Min5, open, open + 300));
+        QVERIFY(!candles::sameBar("AAPL.US", P::Min5, open, open - 1));
+        QVERIFY(candles::sameBar("AAPL.US", P::Min60, open, open + 3599));
+        // The clocks go forward on 2026-03-08, so that day has 23 hours.
+        QVERIFY(candles::sameBar("AAPL.US", P::Day, at("2026-03-08T05:00:00Z"), at("2026-03-09T03:59:59Z")));
+        QVERIFY(!candles::sameBar("AAPL.US", P::Day, at("2026-03-08T05:00:00Z"), at("2026-03-09T04:00:00Z")));
+        QVERIFY(candles::sameBar("700.HK", P::Week, at("2026-12-20T16:00:00Z"), at("2026-12-25T08:00:00Z")));
+        QVERIFY(!candles::sameBar("700.HK", P::Week, at("2026-12-20T16:00:00Z"), at("2026-12-27T16:00:00Z")));
+        QVERIFY(candles::sameBar("600519.SH", P::Month, at("2026-11-30T16:00:00Z"), at("2026-12-31T07:00:00Z")));
+        QVERIFY(!candles::sameBar("600519.SH", P::Month, at("2026-11-30T16:00:00Z"), at("2026-12-31T16:00:00Z")));
+    }
+
+    void historyIsAskedForOnTheExchangesClock() {
+        const auto local = [](const char *symbol, const char *utc) {
+            return SymbolResolver::exchangeTime(symbol, QDateTime::fromString(utc, Qt::ISODate).toSecsSinceEpoch())
+                .toString("yyyy-MM-dd HH:mm:ss");
+        };
+        QCOMPARE(local("600519.SH", "2026-12-22T16:00:00Z"), QString("2026-12-23 00:00:00"));
+        QCOMPARE(local("700.HK", "2026-12-23T01:30:00Z"), QString("2026-12-23 09:30:00"));
+        // Winter and summer time.
+        QCOMPARE(local("AAPL.US", "2026-12-23T14:30:00Z"), QString("2026-12-23 09:30:00"));
+        QCOMPARE(local("AAPL.US", "2026-07-01T13:30:00Z"), QString("2026-07-01 09:30:00"));
+        QCOMPARE(local("AAPL.US", "2026-07-01T04:00:00Z"), QString("2026-07-01 00:00:00"));
+    }
+
+    void unknownClosesAreGatheredOnce() {
+        FakeQuoteSource source;
+        // The network drops right after connecting, before the first snapshot.
+        connect(&source, &QuoteSource::connectionStateChanged, this, [&](ConnectionState state) {
+            if (state == ConnectionState::Connected)
+                source.setOffline(true);
+        });
+        Backend backend(&source);
+        backend.setRetryDelays({400});
+        backend.start();
+        QTRY_COMPARE(source.quoteRequests.size(), 1);
+        emit source.requestFailed("quotes", "Simulated failure");
+
+        const auto pushFor = [&](int ms) {
+            QElapsedTimer clock;
+            for (clock.start(); clock.elapsed() < ms; QTest::qWait(5)) {
+                for (const char *symbol : {"700.HK", "AAPL.US"}) {
+                    QuoteSnapshot push = source.snapshot(symbol);
+                    push.prevClose = 0;
+                    source.emitPush(push);
+                }
+            }
+        };
+        // Pushes keep coming, and neither delay the request nor repeat it.
+        pushFor(350);
+        QCOMPARE(source.quoteRequests.size(), 2);
+        QCOMPARE(QSet<QString>(source.quoteRequests[1].begin(), source.quoteRequests[1].end()), (QSet<QString>{"700.HK", "AAPL.US"}));
+        emit source.requestFailed("quotes", "Simulated failure");
+        pushFor(250);
+        QCOMPARE(source.quoteRequests.size(), 2);
+        pushFor(250);
+        QCOMPARE(source.quoteRequests.size(), 3);
+        emit source.quotesReceived({source.snapshot("700.HK"), source.snapshot("AAPL.US")});
+        QVERIFY(backend.selectedHasChange());
+    }
+
+    void watchlistOrderIsKept() {
+        QTemporaryDir dir;
+        {
+            Backend backend(nullptr, dir.path());
+            backend.selectSymbol("600519.SH");
+            backend.moveSelected(1); // Last already.
+            QVERIFY(!QFile::exists(dir.filePath("symbols.json")));
+            backend.moveSelected(-1);
+            backend.moveSelected(-1);
+            backend.moveSelected(-1);
+            QCOMPARE(backend.selectedSymbol(), QString("600519.SH"));
+            backend.selectSymbol("700.HK");
+            backend.moveSelected(1);
+        }
+        Backend backend(nullptr, dir.path());
+        QCOMPARE(backend.watchlist()->symbols(), (QStringList{"600519.SH", "AAPL.US", "700.HK"}));
     }
 
     void daysTurnAtTheExchange() {
@@ -497,29 +856,29 @@ private slots:
         FakeQuoteSource source;
         Backend backend(&source);
         backend.setDebounceInterval(60);
-        backend.setChartMode(1);
+        backend.setChartPeriod(4);
         backend.start();
         QTRY_COMPARE(backend.currentCandles().size(), 120);
-        source.dailyRequests.clear();
+        source.candleRequests.clear();
         for (const char *symbol : {"AAPL.US", "600519.SH", "700.HK", "AAPL.US", "600519.SH"}) {
             backend.selectSymbol(symbol);
             QCOMPARE(backend.selectedSymbol(), QString(symbol));
         }
         QVERIFY(backend.selectedHasQuote());
-        QVERIFY(source.dailyRequests.isEmpty());
+        QVERIFY(source.candleRequests.isEmpty());
         QTRY_COMPARE(backend.currentCandles().size(), 120);
-        QCOMPARE(source.dailyRequests, QStringList{"600519.SH"});
-        // Loaded once per session.
+        QCOMPARE(source.candleRequests, QStringList{"candles:600519.SH:4:1000"});
+        // Loaded once per session, and only compared when shown again.
         backend.selectSymbol("700.HK");
         QCOMPARE(backend.currentCandles().size(), 120);
         QTest::qWait(120);
-        QCOMPARE(source.dailyRequests.size(), 1);
+        QCOMPARE(source.candleRequests.mid(1), QStringList{"candles:700.HK:4:2"});
     }
 
     void pushesRedrawTheChartInBatches() {
         FakeQuoteSource source;
         Backend backend(&source);
-        backend.setChartMode(1);
+        backend.setChartPeriod(4);
         backend.start();
         QTRY_COMPARE(backend.currentCandles().size(), 120);
         QTest::qWait(250);
@@ -1013,12 +1372,12 @@ private slots:
                     for (const char *key : {"snapX", "snapY", "turnover", "avgPrice", "change", "changePercent"})
                         QVERIFY2(std::isfinite(found.value(key).toDouble()), key);
                 };
-                chart.setChartMode(1);
+                chart.setPeriod(4);
                 for (int i = 0; i < daily.size(); ++i) {
-                    chart.setDailyCandles(daily[i]);
+                    chart.setCandles(daily[i]);
                     check(dailyKept[i]);
                 }
-                chart.setChartMode(0);
+                chart.setPeriod(0);
                 for (int i = 0; i < intraday.size(); ++i) {
                     chart.setIntradayPoints(intraday[i]);
                     check(intradayKept[i]);
@@ -1032,10 +1391,10 @@ private slots:
     void chartInspectsTheDailyBars() {
         CandleChartItem chart;
         chart.setSize({1000, 500});
-        chart.setChartMode(1);
+        chart.setPeriod(4);
         chart.setTimeZoneId("Asia/Shanghai");
         const auto bars = dailyBars(1000);
-        chart.setDailyCandles(bars);
+        chart.setCandles(bars);
         const QImage image = render(chart);
 
         // Past the right edge is still the newest bar.
@@ -1067,6 +1426,110 @@ private slots:
                 drawn |= image.pixelColor(int(snapX), y) != chart.backgroundColor();
             QVERIFY(drawn);
         }
+    }
+
+    void candlesAreSharpAtFractionalScales() {
+        CandleChartItem chart;
+        chart.setSize({1000, 480});
+        chart.setPeriod(4);
+        chart.setCandles(dailyBars(1000));
+        for (double ratio : {1.0, 1.25, 1.5, 1.6, 1.875, 2.0}) {
+            chart.setPixelRatio(ratio);
+            for (bool hollow : {false, true}) {
+                chart.setHollowRises(hollow);
+                chart.setBackgroundColor(hollow ? "#FFFFFF" : "#131313");
+                chart.setUpColor(hollow ? "#2F2F2F" : "#B5B5B5");
+                chart.setDownColor(hollow ? "#2F2F2F" : "#28579C");
+                for (double zoom : {0.0, 3.0, -4.0, 9.0}) {
+                    chart.resetView();
+                    chart.zoomAt(500, zoom);
+                    const QString blur = blurIn(render(chart), panes(chart, {0, 0}), chart);
+                    QVERIFY2(blur.isEmpty(), qPrintable(QString("%1x, zoom %2: %3").arg(ratio).arg(zoom).arg(blur)));
+                }
+            }
+        }
+    }
+
+    void chartKeepsItsPlace() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        const auto all = dailyBars(900);
+        chart.setCandles(all.mid(300, 500));
+        const auto seen = [&](double x) {
+            const QVariantMap found = chart.inspectAt(x);
+            return std::pair(found["timestamp"].toLongLong(), found["snapX"].toDouble());
+        };
+        // The newest candle stays in view while the view is of the newest.
+        chart.setCandles(all.mid(300, 501));
+        QCOMPARE(chart.rightOffset(), 0);
+        QCOMPARE(seen(1000).first, all[800].timestamp);
+
+        chart.pan(400);
+        QCOMPARE(chart.rightOffset(), 50);
+        const auto before = seen(400);
+        chart.setCandles(all.first(801)); // 300 more in front.
+        QCOMPARE(seen(400), before);
+        chart.setCandles(all.first(803)); // And two at the end.
+        QCOMPARE(seen(400), before);
+        QCOMPARE(chart.rightOffset(), 52);
+
+        // Zooming in and out again and again doesn't wander.
+        for (int i = 0; i < 40; ++i)
+            chart.zoomAt(400, i % 4 < 2 ? 0.7 : -0.7);
+        QVERIFY(std::abs(seen(400).first - before.first) <= 86400);
+        chart.zoomAt(400, 3);
+        QVERIFY(std::abs(seen(400).first - before.first) <= 86400);
+
+        // It stops at the oldest candle, and at the newest.
+        chart.pan(1e6);
+        QCOMPARE(chart.inspectAt(0)["index"].toInt(), 0);
+        chart.pan(-1e6);
+        QCOMPARE(chart.rightOffset(), 0);
+
+        // A day of trading is always shown whole.
+        chart.setPeriod(0);
+        chart.setIntradayPoints(intradayPoints(240, 100, 100));
+        const auto day = seen(400);
+        chart.zoomAt(400, 5);
+        chart.pan(300);
+        QCOMPARE(seen(400), day);
+    }
+
+    void logScaleSkipsPricesItCannotShow() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        auto bars = dailyBars(100);
+        for (int i = 0; i < 30; ++i)
+            bars[i] = {bars[i].timestamp, double(i - 40), double(i - 28), double(i - 45), double(i - 35), 100, 1};
+        chart.setCandles(bars);
+        QVector<QVariantMap> linear;
+        for (int x = 0; x < 932; x += 7)
+            linear << chart.inspectAt(x);
+        chart.setLogScale(true);
+        render(chart);
+        for (int i = 0; i < linear.size(); ++i) {
+            const QVariantMap found = chart.inspectAt(i * 7);
+            QCOMPARE(found["index"], linear[i]["index"]);
+            QCOMPARE(found["snapX"], linear[i]["snapX"]);
+            QVERIFY(std::isfinite(found["snapY"].toDouble()));
+            QVERIFY(found["snapY"].toDouble() >= 0 && found["snapY"].toDouble() <= found["plotBottom"].toDouble());
+        }
+        // The same ratio is the same distance, wherever it is.
+        QVector<CandleBar> doubling;
+        for (int i = 0; i < 6; ++i)
+            doubling << CandleBar{bars[i].timestamp, std::pow(2, i), std::pow(2, i), std::pow(2, i), std::pow(2, i), 1, 1};
+        chart.setCandles(doubling);
+        QVector<double> y;
+        for (int i = 5; i >= 0; --i)
+            y << chart.inspectAt(932 - i * 8 - 4)["snapY"].toDouble();
+        for (int i = 2; i < y.size(); ++i)
+            QVERIFY(std::abs((y[i - 1] - y[i]) - (y[0] - y[1])) < 1e-6);
+        // Nothing but such prices leaves an empty chart, not a broken one.
+        chart.setCandles(bars.first(30));
+        render(chart);
+        QVERIFY(std::isfinite(chart.inspectAt(900)["snapY"].toDouble()));
     }
 
     void chartInspectsTheIntradayPoints() {
@@ -1119,7 +1582,7 @@ private slots:
     void chartInspectsWithoutRepainting() {
         QQmlEngine engine;
         QQmlComponent component(&engine);
-        component.setData("import Omatick\nCandleChartItem { width: 1000; height: 500; chartMode: 1; accentColor: \"red\" }", {});
+        component.setData("import Omatick\nCandleChartItem { width: 1000; height: 500; period: 4; accentColor: \"red\" }", {});
         std::unique_ptr<QObject> created(component.create());
         auto *chart = qobject_cast<CandleChartItem *>(created.get());
         QVERIFY2(chart, qPrintable(component.errorString()));
@@ -1131,10 +1594,10 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(&window));
         QTRY_VERIFY(chart->paintCount() > 0);
         chart->setIntradayPoints(intradayPoints(240, 100, 100));
-        for (int mode : {1, 0}) {
+        for (int period : {4, 0}) {
             int painted = chart->paintCount();
-            chart->setChartMode(mode);
-            chart->setDailyCandles(dailyBars(mode ? 1000 : 10));
+            chart->setPeriod(period);
+            chart->setCandles(dailyBars(period ? 1000 : 10));
             QTRY_VERIFY(chart->paintCount() > painted);
             QTest::qWait(100);
             painted = chart->paintCount();
@@ -1186,6 +1649,47 @@ private slots:
         QVERIFY(backend.searchCandidates().isEmpty());
     }
 
+    // Also run on its own with QT_SCALE_FACTOR=1.6, see CMakeLists.txt.
+    void windowChartIsSharp() {
+        for (const char *mode : {"dark", "light"}) {
+            QTemporaryDir dir;
+            QVERIFY(QDir(dir.path()).mkpath("theme"));
+            QVERIFY(write(dir.path() + "/theme/colors.toml", QByteArray("mode = \"") + mode + "\"\nforeground = \"#808080\"\n"));
+            Translator translator(dir.path() + "/language");
+            Theme theme(dir.path());
+            FakeQuoteSource source;
+            Backend backend(&source);
+            backend.setChartPeriod(4);
+            QQmlApplicationEngine engine;
+            engine.rootContext()->setContextProperty("translator", &translator);
+            engine.rootContext()->setContextProperty("theme", &theme);
+            engine.rootContext()->setContextProperty("backend", &backend);
+            engine.load(QUrl("qrc:/Main.qml"));
+            QVERIFY(!engine.rootObjects().isEmpty());
+            auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+            QVERIFY(QTest::qWaitForWindowExposed(window));
+            backend.start();
+            auto *chart = qobject_cast<CandleChartItem *>(item(window->contentItem(), "chart"));
+            QTRY_VERIFY(!chart->empty());
+            const double ratio = window->devicePixelRatio();
+            QCOMPARE(chart->pixelRatio(), ratio);
+            if (qEnvironmentVariableIsSet("QT_SCALE_FACTOR"))
+                QCOMPARE(ratio, qEnvironmentVariable("QT_SCALE_FACTOR").toDouble());
+
+            // The last sizes are ones a tiling window manager may well give.
+            for (const QSize size : {QSize(1080, 680), QSize(983, 611), QSize(1005, 702)}) {
+                window->resize(size);
+                QTest::qWait(300);
+                const QPointF at = chart->mapToScene(QPointF(0, 0)) * ratio;
+                for (double edge : {at.x(), at.y(), chart->width() * ratio, chart->height() * ratio})
+                    QVERIFY2(std::abs(edge - std::round(edge)) < 1e-6, qPrintable(QString::number(edge)));
+                const QString blur = blurIn(window->grabWindow().convertToFormat(QImage::Format_RGB32),
+                                            panes(*chart, at.toPoint()), *chart);
+                QVERIFY2(blur.isEmpty(), qPrintable(QString("%1 %2: %3").arg(mode).arg(size.width()).arg(blur)));
+            }
+        }
+    }
+
     void windowFollowsTheBackend() {
         // A temp language and theme, so the test never depends on the desktop's.
         QTemporaryDir dir;
@@ -1220,15 +1724,16 @@ private slots:
         backend.start();
         QTRY_VERIFY(!chart->empty());
         QCOMPARE(chart->backend(), &backend);
-        QCOMPARE(chart->chartMode(), 0);
+        QCOMPARE(chart->period(), 0);
         QCOMPARE(chart->timeZoneId(), QString("Asia/Hong_Kong"));
         QVERIFY(item(root, "selectedPrice")->property("text").toString().contains("612.50"));
         QVERIFY(!item(root, "banner")->isVisible());
 
         // Connected, and yet this symbol isn't live or its change isn't known.
         QTRY_VERIFY(backend.selectedSubscribed());
-        QCOMPARE(item(root, "status")->property("text").toString(), QString("Connected"));
+        QVERIFY(!item(root, "status")->isVisible());
         backend.watchlist()->setSubscribed({"700.HK"}, false);
+        QVERIFY(item(root, "status")->isVisible());
         QCOMPARE(item(root, "status")->property("text").toString(), QString("Not live"));
         backend.watchlist()->setSubscribed({"700.HK"}, true);
         QVERIFY(item(root, "selectedChange")->property("text").toString().contains("%"));
@@ -1243,8 +1748,8 @@ private slots:
         QCOMPARE(backend.selectedSymbol(), QString("700.HK"));
 
         QTest::keyClick(window, Qt::Key_Space);
-        QCOMPARE(backend.chartMode(), 1);
-        QCOMPARE(chart->chartMode(), 1);
+        QCOMPARE(backend.chartPeriod(), 4);
+        QCOMPARE(chart->period(), 4);
         QTRY_VERIFY(!chart->empty());
 
         // The crosshair follows the pointer, and new data, without a repaint
@@ -1268,6 +1773,59 @@ private slots:
         QTRY_COMPARE(readout->property("at").toMap()["close"].toDouble(), 613.0);
         QTRY_VERIFY(chart->paintCount() > painted);
 
+        // A pointer at rest over the chart draws nothing.
+        QTest::mouseMove(window, chart->mapToScene(QPointF(300, 100)).toPoint());
+        QTest::qWait(400);
+        QSignalSpy frames(window, &QQuickWindow::frameSwapped);
+        QTest::qWait(500);
+        QVERIFY2(frames.size() <= 2, qPrintable(QString::number(frames.size())));
+
+        // The wheel zooms and a drag shows older candles, without the crosshair.
+        const auto middle = chart->mapToScene(QPointF(chart->width() / 2, 100)).toPoint();
+        const double step = chart->barStep();
+        QTest::wheelEvent(window, middle, QPoint(0, 240));
+        QTRY_VERIFY(chart->barStep() > step);
+        QTest::keyClick(window, Qt::Key_0);
+        QCOMPARE(chart->barStep(), step);
+        QCOMPARE(chart->rightOffset(), 0);
+        QTest::mousePress(window, Qt::LeftButton, {}, middle);
+        for (int x = 0; x <= 200; x += 20)
+            QTest::mouseMove(window, middle + QPoint(x, 0));
+        QTRY_VERIFY(chart->rightOffset() > 10);
+        QVERIFY(!readout->isVisible());
+        QTest::mouseRelease(window, Qt::LeftButton, {}, middle + QPoint(200, 0));
+        QTRY_VERIFY(readout->isVisible());
+        // Which was near enough to the oldest loaded one to load more.
+        QTRY_VERIFY(backend.currentCandles().size() > 120);
+        QTest::mouseDClick(window, Qt::LeftButton, {}, middle);
+        QTRY_COMPARE(chart->rightOffset(), 0);
+
+        QTest::keyClick(window, Qt::Key_L);
+        QVERIFY(chart->logScale());
+        QTest::keyClick(window, Qt::Key_L);
+        QVERIFY(!chart->logScale());
+        QTest::keyClick(window, Qt::Key_3);
+        QCOMPARE(backend.chartPeriod(), 2);
+        QTest::keyClick(window, Qt::Key_Space);
+        QCOMPARE(backend.chartPeriod(), 0);
+        QTest::keyClick(window, Qt::Key_Space);
+        QCOMPARE(backend.chartPeriod(), 2);
+        QTest::keyClick(window, Qt::Key_5);
+
+        // The symbol moves with its selection.
+        QTest::keyClick(window, Qt::Key_Down, Qt::AltModifier);
+        QCOMPARE(backend.watchlist()->symbols(), (QStringList{"AAPL.US", "700.HK", "600519.SH"}));
+        QCOMPARE(backend.selectedSymbol(), QString("700.HK"));
+        QTest::keyClick(window, Qt::Key_Up, Qt::AltModifier);
+        QCOMPARE(backend.watchlist()->indexOf("700.HK"), 0);
+
+        const double narrow = chart->width();
+        QTest::keyClick(window, Qt::Key_BracketLeft);
+        QVERIFY(!item(root, "sidebar")->isVisible());
+        QTRY_VERIFY(chart->width() > narrow + 200);
+        QTest::keyClick(window, Qt::Key_BracketLeft);
+        QTRY_COMPARE(chart->width(), narrow);
+
         // Typing in the search reaches the field and no shortcut.
         auto *search = window->findChild<QObject *>("search");
         const auto type = [&](const QString &text) {
@@ -1280,7 +1838,7 @@ private slots:
         auto *field = window->findChild<QQuickItem *>("searchField");
         QVERIFY(field);
         QCOMPARE(field->property("text").toString(), QString("r/q 000001"));
-        QCOMPARE(backend.chartMode(), 1);
+        QCOMPARE(backend.chartPeriod(), 4);
         field->setProperty("text", "920047");
         QVERIFY(backend.searchHint().contains("Beijing"));
         // The second of the two 000001s.
@@ -1327,6 +1885,272 @@ private slots:
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
+    }
+
+    void pinyinInitials_data() {
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<QString>("initials");
+        const QList<std::pair<QString, QString>> rows{
+            {"平安银行", "payh"}, {"长江电力", "cjdl"}, {"厦门钨业", "xmwy"}, {"重庆啤酒", "cqpj"},
+            {"西藏矿业", "xzky"}, {"中国重工", "zgzg"}, {"万 科Ａ", "wka"}, {"腾讯控股", "txkg"},
+            {"贵州茅台", "gzmt"}, {"中国长城", "zgcc"}, {"长安汽车", "caqc"}, {"中国重汽", "zgzq"},
+            {"重药控股", "zykg"}, {"藏格矿业", "zgky"}, {"宝藏", "bz"}, {"ST宁科", "stnk"},
+            {"*ST某某", "stmm"}, {"沪深300ETF", "hs300etf"}, {"哈空调", "hkt"}, {"乐普医疗", "lpyl"},
+            // The same characters, read the other way.
+            {"网易云音乐", "wyyyy"}, {"行动教育", "xdjy"}, {"招商成长", "zscz"}, {"亚厦股份", "ysgf"},
+            {"苏泊尔", "sbe"}, {"天晟新材", "tsxc"}, {"大参林", "dsl"}, {"东阿阿胶", "deej"},
+            // The table's two ends, and characters without a reading.
+            {QString(QChar(0x4E00)), "y"}, {QString(QChar(0x9FFF)), "x"}, {QString(QChar(0x9FFD)), ""}, {"—·（）", ""}, {"", ""},
+        };
+        for (const auto &[name, initials] : rows)
+            QTest::addRow("%s", qPrintable(name.isEmpty() ? QString("empty") : name)) << name << initials;
+    }
+
+    void pinyinInitials() {
+        QFETCH(QString, name);
+        QTEST(SecurityCatalog::computePinyinInitials(name), "initials");
+    }
+
+    void hongKongDerivativesAreFiltered() {
+        for (const char *symbol : {"10000.HK", "11234.HK", "29999.HK", "47000.HK", "48999.HK", "49500.HK",
+                                   "56789.HK", "61234.HK", "69999.HK", "89200.HK", "89599.HK"})
+            QVERIFY2(SecurityCatalog::isFilteredHkDerivative(symbol, "腾讯法兴六乙购A"), symbol);
+        for (const char *symbol : {"700.HK", "00700.HK", "9988.HK", "2800.HK", "3033.HK", "9999.HK", "1810.HK",
+                                   "30000.HK", "41500.HK", "49499.HK", "70000.HK", "80700.HK", "82800.HK",
+                                   "89199.HK", "89600.HK", "HSI.HK", "600519.SH", "000001.SZ", "AAPL.US"})
+            QVERIFY2(!SecurityCatalog::isFilteredHkDerivative(symbol, "牛熊证"), symbol);
+    }
+
+    void catalogRoundTripAndSearch() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("cache/securities.tsv");
+        QVERIFY(SecurityCatalog::writeCatalogFile(path,
+                                                  {{"600519.SH", "贵州茅台"},
+                                                   {"000002.SZ", "万 科Ａ"},
+                                                   {"000700.SZ", "模塑科技"},
+                                                   {"688700.SH", "东威科技"},
+                                                   {"7000.HK", "Seven\tThousand\n"},
+                                                   {"700.HK", "腾讯控股"},
+                                                   {"1.HK", "长和"},
+                                                   {"000001.SZ", "平安银行"},
+                                                   {"AAPL.US", "Apple Inc."},
+                                                   {".DJI.US", "道琼斯指数"},
+                                                   {"nonsense", "Skipped"}},
+                                                  1000));
+        QVERIFY(read(path).startsWith("# version=1 updated=1000\n600519.SH\t贵州茅台\tgzmt\tSH\n"));
+        QCOMPARE(lines(path), 11);
+
+        SecurityCatalog catalog;
+        QVERIFY(!catalog.isLoaded());
+        QVERIFY(catalog.needsRefresh(1000));
+        QVERIFY(!catalog.loadFromFile(dir.filePath("missing.tsv")));
+        QVERIFY(catalog.search("700", {}).isEmpty());
+        QVERIFY(catalog.loadFromFile(path));
+        QVERIFY(catalog.isLoaded());
+        QCOMPARE(catalog.updatedAt(), 1000);
+        QVERIFY(!catalog.needsRefresh(1000 + 7 * 86400 - 1));
+        QVERIFY(catalog.needsRefresh(1000 + 7 * 86400));
+        QVERIFY(catalog.needsRefresh(999));
+
+        const auto found = [&](const QString &query, const QSet<QString> &watchlist = {}, int limit = 25) {
+            QStringList symbols;
+            for (const SymbolCandidate &candidate : catalog.search(query, watchlist, limit))
+                symbols << candidate.symbol;
+            return symbols;
+        };
+        // Exact, then prefix, then contains; the watchlist's before all but exact.
+        QCOMPARE(found("700"), QStringList({"700.HK", "7000.HK", "000700.SZ", "688700.SH"}));
+        QCOMPARE(found("700", {"688700.SH"}), QStringList({"700.HK", "688700.SH", "7000.HK", "000700.SZ"}));
+        QCOMPARE(found("700", {}, 2), QStringList({"700.HK", "7000.HK"}));
+        QCOMPARE(found("700", {}, 0), QStringList());
+        QCOMPARE(found("00700.hk"), QStringList({"700.HK"}));
+        QCOMPARE(found("00700").first(), QString("700.HK"));
+        QCOMPARE(found("000001"), QStringList({"000001.SZ"}));
+        QCOMPARE(found("600519"), QStringList({"600519.SH"}));
+        QCOMPARE(found("600519.sh"), QStringList({"600519.SH"}));
+        QCOMPARE(found("茅台"), QStringList({"600519.SH"}));
+        QCOMPARE(found("GZMT"), QStringList({"600519.SH"}));
+        QCOMPARE(found("yh"), QStringList({"000001.SZ"}));
+        QCOMPARE(found("万科 Ａ"), QStringList({"000002.SZ"}));
+        QCOMPARE(found("apple inc"), QStringList({"AAPL.US"}));
+        QCOMPARE(found("dji"), QStringList({".DJI.US"}));
+        QCOMPARE(found(".DJI"), QStringList({".DJI.US"}));
+        QCOMPARE(found("  "), QStringList());
+        QCOMPARE(found("zzzz"), QStringList());
+        QCOMPARE(catalog.search("7000", {}).first().name, QString("Seven Thousand"));
+
+        // Neither a failed fetch nor a damaged file loses what is there.
+        const QByteArray before = read(path);
+        QVERIFY(!SecurityCatalog::writeCatalogFile(path, {}, 2000));
+        QCOMPARE(read(path), before);
+        QVERIFY(write(dir.filePath("damaged.tsv"), "<html>\n"));
+        QVERIFY(!catalog.loadFromFile(dir.filePath("damaged.tsv")));
+        QCOMPARE(found("茅台"), QStringList({"600519.SH"}));
+
+        catalog.unload();
+        QVERIFY(!catalog.isLoaded());
+        QCOMPARE(catalog.updatedAt(), 1000);
+        QVERIFY(catalog.search("700", {}).isEmpty());
+    }
+
+    void catalogSearchIsFast() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("securities.tsv");
+        QVector<CatalogEntry> entries;
+        for (int i = 0; i < 40000; ++i)
+            entries.append({QString("%1.SZ").arg(i, 6, 10, QChar('0')), QString("模拟证券科技股份%1").arg(i)});
+        QVERIFY(SecurityCatalog::writeCatalogFile(path, entries, 1000));
+        SecurityCatalog catalog;
+        QVERIFY(catalog.loadFromFile(path));
+        // Many matches, one match at the very end, and none.
+        const QList<std::pair<QString, int>> queries{{"科技", 25}, {"mnzq", 25}, {"039999", 1}, {"mnzqx", 0}};
+        for (const auto &[query, count] : queries) {
+            // The best of five, so a busy machine doesn't fail it.
+            double best = std::numeric_limits<double>::max();
+            for (int run = 0; run < 5; ++run) {
+                QElapsedTimer timer;
+                timer.start();
+                const auto found = catalog.search(query, {"000001.SZ"});
+                best = std::min(best, double(timer.nsecsElapsed()) / 1e6);
+                QCOMPARE(found.size(), count);
+            }
+            qInfo("40000 securities, \"%s\": %.2f ms", qPrintable(query), best);
+            QVERIFY2(best < 10, qPrintable(QString::number(best)));
+        }
+        catalog.unload();
+        QVERIFY(!catalog.isLoaded());
+    }
+
+    void searchLoadsTheCatalogOnlyWhileOpen() {
+        QTemporaryDir dir;
+        FakeQuoteSource source;
+        Backend backend(&source, dir.path());
+        backend.setDebounceInterval(10);
+        backend.start();
+        QTRY_VERIFY(backend.selectedHasQuote());
+        QCOMPARE(source.catalogRequests, 0);
+        const auto found = [&](const QString &query) {
+            backend.querySymbolInput(query);
+            QStringList symbols;
+            for (const QVariant &candidate : backend.searchCandidates())
+                symbols << candidate.toMap()["symbol"].toString();
+            return symbols;
+        };
+
+        // The first time there is none yet. What was typed meanwhile is searched
+        // for again when it comes.
+        backend.openSearch();
+        QVERIFY(!backend.isCatalogLoaded());
+        QCOMPARE(found("长江"), QStringList());
+        QVERIFY(backend.searchHint().contains("loading"));
+        backend.openSearch();
+        QCOMPARE(source.catalogRequests, 1);
+        QTRY_VERIFY(backend.isCatalogLoaded());
+        QCOMPARE(backend.searchCandidates().size(), 1);
+        QCOMPARE(backend.searchCandidates()[0].toMap()["symbol"].toString(), QString("600900.SH"));
+        QVERIFY(backend.searchHint().isEmpty());
+
+        QCOMPARE(found("茅台"), QStringList{"600519.SH"});
+        QVERIFY(backend.searchCandidates()[0].toMap()["listed"].toBool());
+        QCOMPARE(found("payh"), QStringList{"000001.SZ"});
+        QCOMPARE(found("txkg"), QStringList{"700.HK"});
+        QCOMPARE(found("000001"), (QStringList{"000001.SH", "000001.SZ"}));
+        QVERIFY(backend.searchHint().isEmpty());
+        QCOMPARE(found("没有这个"), QStringList());
+        QVERIFY(backend.searchHint().contains("No security"));
+        QCOMPARE(found("920047"), QStringList());
+        QVERIFY(backend.searchHint().contains("Beijing"));
+
+        // What the catalog doesn't know about an index comes with the static info.
+        found("上证");
+        backend.addAndSelectSymbol("000001.SH");
+        QCOMPARE(backend.selectedSymbol(), QString("000001.SH"));
+        QTRY_VERIFY(backend.selectedIsIndex());
+        QTRY_VERIFY(backend.selectedHasChange());
+
+        backend.closeSearch();
+        QVERIFY(!backend.isCatalogLoaded());
+        QVERIFY(backend.searchCandidates().isEmpty());
+        // Fresh, so opening again only reads it.
+        backend.openSearch();
+        QVERIFY(backend.isCatalogLoaded());
+        QCOMPARE(source.catalogRequests, 1);
+        backend.closeSearch();
+    }
+
+    void catalogRefreshNeverLosesTheOldOne() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("catalog.tsv");
+        FakeQuoteSource source;
+        source.setFailCatalog(true);
+        Backend backend(&source, dir.path());
+        backend.setDebounceInterval(10);
+        backend.start();
+        QTRY_VERIFY(backend.selectedHasQuote());
+        QSignalSpy ready(&source, &QuoteSource::securityCatalogReady);
+
+        // Without any catalog an exact code still works.
+        backend.openSearch();
+        QTRY_COMPARE(ready.size(), 1);
+        QVERIFY(!backend.isCatalogLoaded());
+        backend.querySymbolInput("300750");
+        QTRY_COMPARE(backend.searchCandidates().size(), 1);
+        QVERIFY(backend.searchHint().isEmpty());
+        backend.closeSearch();
+
+        // An old one is used and refreshed, and stays when that fails.
+        QVERIFY(SecurityCatalog::writeCatalogFile(path, {{"600900.SH", "长江电力"}}, 1000));
+        const QByteArray old = read(path);
+        backend.openSearch();
+        QVERIFY(backend.isCatalogLoaded());
+        QTRY_COMPARE(ready.size(), 2);
+        QCOMPARE(read(path), old);
+        backend.querySymbolInput("cjdl");
+        QCOMPARE(backend.searchCandidates().size(), 1);
+        // A code it lacks is looked up all the same.
+        backend.querySymbolInput("300750");
+        QTRY_COMPARE(backend.searchCandidates().size(), 1);
+
+        // One that arrives after closing isn't loaded.
+        backend.closeSearch();
+        source.setFailCatalog(false);
+        backend.openSearch();
+        backend.closeSearch();
+        QTRY_COMPARE(ready.size(), 3);
+        QVERIFY(!backend.isCatalogLoaded());
+        QVERIFY(read(path) != old);
+    }
+
+    void theCompanyLeadsWhatIsNamedAfterIt() {
+        QTemporaryDir dir;
+        QVERIFY(SecurityCatalog::writeCatalogFile(dir.filePath("catalog.tsv"),
+                                                  {{"000847.SH", "腾讯济安"}, {"80700.HK", "腾讯控股-R"}, {"700.HK", "腾讯控股"},
+                                                   {"AAPD.US", "苹果每日 1 倍做空 ETF"}, {"AAPL.US", "苹果"},
+                                                   {"510300.SH", "沪深300ETF"}, {"000300.SH", "沪深300"}}, 1000));
+        SecurityCatalog catalog;
+        QVERIFY(catalog.loadFromFile(dir.filePath("catalog.tsv")));
+        const auto first = [&](const QString &query) { return catalog.search(query, {}).value(0).symbol; };
+        QCOMPARE(first("腾讯"), QString("700.HK"));
+        QCOMPARE(first("txkg"), QString("700.HK"));
+        QCOMPARE(first("苹果"), QString("AAPL.US"));
+        QCOMPARE(first("沪深300"), QString("000300.SH"));
+    }
+
+    void exactCodeLeadsTheWatchlist() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.filePath("symbols.json"), "[\"688700.SH\"]"));
+        QVERIFY(SecurityCatalog::writeCatalogFile(dir.filePath("catalog.tsv"),
+                                                  {{"688700.SH", "东威科技"}, {"700.HK", "腾讯控股"}, {"A B-W.US", "Odd"}},
+                                                  QDateTime::currentSecsSinceEpoch()));
+        Backend backend(nullptr, dir.path());
+        backend.openSearch();
+        backend.querySymbolInput("700");
+        QCOMPARE(backend.searchCandidates().size(), 2);
+        QCOMPARE(backend.searchCandidates()[0].toMap()["symbol"].toString(), QString("700.HK"));
+        // Offline too, and even a symbol that can't be typed.
+        backend.querySymbolInput("odd");
+        backend.addAndSelectSymbol("A B-W.US");
+        QCOMPARE(backend.selectedSymbol(), QString("A B-W.US"));
     }
 };
 

@@ -6,21 +6,25 @@
 #include <QLocale>
 #include <QPainter>
 #include <QPainterPath>
+#include <QQuickWindow>
 #include <limits>
 #include <span>
 
 #include "symbolresolver.h"
 
 using omatick::CandleBar;
-using omatick::ChartMode;
+using omatick::ChartPeriod;
 using omatick::IntradayPoint;
 
 namespace {
 
-constexpr double CandleStep = 8;
-constexpr double CandleWidth = 5;
+constexpr double MinimumStep = 3;
+constexpr double MaximumStep = 32;
+constexpr double DefaultStep = 8;
 constexpr double PaneGap = 6;
 constexpr double MinimumPane = 8;
+// Older candles are asked for while this many are still to the left.
+constexpr qsizetype OlderMargin = 20;
 
 QColor faded(QColor color, double alpha) {
     color.setAlphaF(float(color.alphaF() * alpha));
@@ -39,12 +43,19 @@ double largestVolume(const Entries &entries, qsizetype first, qsizetype count) {
     return double(largest);
 }
 
-void paintVolume(QPainter *painter, const QRectF &pane, double left, double width, std::int64_t volume,
-                 double largest, const QColor &color) {
+QRectF volumeBar(const QRectF &pane, double left, double width, std::int64_t volume, double largest, int thinnest) {
     if (volume <= 0)
-        return;
-    const double height = std::max(1.0, std::round(double(volume) / largest * pane.height()));
-    painter->fillRect(QRectF(left, pane.bottom() - height, width, height), color);
+        return {};
+    const double height = std::max(double(thinnest), std::round(double(volume) / largest * pane.height()));
+    return {left, pane.bottom() - height, width, height};
+}
+
+// An outline inside the rectangle, or all of it when there is no room for one.
+// Made of fills, since a pen would straddle the pixels.
+void paintFrame(QPainter *painter, const QRectF &rect, int line, const QColor &color, const QColor &inside) {
+    painter->fillRect(rect, color);
+    if (rect.width() > 2 * line && rect.height() > 2 * line)
+        painter->fillRect(rect.adjusted(line, line, -line, -line), inside);
 }
 
 } // namespace
@@ -60,14 +71,14 @@ void CandleChartItem::setBackend(Backend *backend) {
         return;
     connect(backend, &Backend::selectedSymbolChanged, this, &CandleChartItem::readSecurity);
     connect(backend, &Backend::selectedQuoteChanged, this, &CandleChartItem::readSecurity);
-    connect(backend, &Backend::chartModeChanged, this, &CandleChartItem::readSecurity);
+    connect(backend, &Backend::chartPeriodChanged, this, &CandleChartItem::readSecurity);
     connect(backend, &Backend::chartDataChanged, this, &CandleChartItem::readData);
     readSecurity();
     readData();
 }
 
 void CandleChartItem::readSecurity() {
-    setChartMode(m_backend->chartMode());
+    setPeriod(m_backend->chartPeriod());
     setPrevClose(m_backend->selectedPrevClose());
     setIsIndex(m_backend->selectedIsIndex());
     setPriceDecimals(m_backend->selectedPriceDecimals());
@@ -76,34 +87,105 @@ void CandleChartItem::readSecurity() {
 
 // The vectors are shared with the backend, not copied.
 void CandleChartItem::readData() {
-    setDailyCandles(m_backend->currentCandles());
+    const QString shown = m_backend->selectedSymbol() + ":" + QString::number(m_backend->chartPeriod());
+    if (shown != m_shown) {
+        m_shown = shown;
+        m_bars.clear();
+        m_rightOffset = 0;
+    }
+    setCandles(m_backend->currentCandles());
     setIntradayPoints(m_backend->currentIntraday());
+    viewChanged();
 }
 
-void CandleChartItem::setDailyCandles(const QVector<CandleBar> &bars) {
+void CandleChartItem::setCandles(const QVector<CandleBar> &bars) {
+    const qint64 newest = m_bars.isEmpty() ? std::numeric_limits<qint64>::max() : m_bars.last().timestamp;
     m_bars = bars;
     m_bars.removeIf([](const CandleBar &bar) {
         return !std::isfinite(bar.open) || !std::isfinite(bar.high) || !std::isfinite(bar.low)
             || !std::isfinite(bar.close);
     });
+    if (rightOffset() > 0)
+        for (qsizetype i = m_bars.size(); i > 0 && m_bars[i - 1].timestamp > newest; --i)
+            ++m_rightOffset;
     emit dataChanged();
-    if (daily())
+    if (candles())
         update();
+}
+
+void CandleChartItem::zoomAt(qreal x, qreal steps) {
+    const Layout area = layout();
+    if (!candles() || area.count == 0 || !std::isfinite(x) || !std::isfinite(steps))
+        return;
+    const double fromRight = area.price.right() - std::clamp(x * m_pixelRatio, 0.0, area.price.right());
+    m_barStep = std::clamp(m_barStep * std::pow(1.15, steps), MinimumStep, MaximumStep);
+    // The rounded steps are what is on screen, so the anchor goes by them.
+    m_rightOffset = std::clamp(m_rightOffset, 0.0, double(m_bars.size()));
+    m_rightOffset += fromRight / area.step - fromRight / layout().step;
+    viewChanged();
+}
+
+void CandleChartItem::pan(qreal dx) {
+    const Layout area = layout();
+    if (!candles() || area.count == 0 || !std::isfinite(dx))
+        return;
+    m_rightOffset += dx * m_pixelRatio / area.step;
+    viewChanged();
+}
+
+void CandleChartItem::resetView() {
+    m_barStep = DefaultStep;
+    m_rightOffset = 0;
+    viewChanged();
+}
+
+// Keeps the view on the candles there are, and asks for more near their start.
+void CandleChartItem::viewChanged() {
+    const Layout area = layout();
+    if (candles() && area.count > 0) {
+        const auto fit = qsizetype(area.price.width() / area.step);
+        m_rightOffset = std::clamp(m_rightOffset, 0.0, double(std::max<qsizetype>(0, m_bars.size() - fit)));
+        if (m_backend && area.first < OlderMargin)
+            m_backend->loadOlderCandles();
+    }
+    emit dataChanged();
+    update();
+}
+
+void CandleChartItem::itemChange(ItemChange change, const ItemChangeData &data) {
+    if (change == ItemDevicePixelRatioHasChanged)
+        setPixelRatio(data.realValue);
+    else if (change == ItemSceneChange && data.window)
+        setPixelRatio(data.window->effectiveDevicePixelRatio());
+    QQuickPaintedItem::itemChange(change, data);
+}
+
+void CandleChartItem::geometryChange(const QRectF &now, const QRectF &before) {
+    QQuickPaintedItem::geometryChange(now, before);
+    if (now.size() != before.size())
+        viewChanged();
 }
 
 void CandleChartItem::setIntradayPoints(const QVector<IntradayPoint> &points) {
     m_points = points;
     m_points.removeIf([](const IntradayPoint &point) { return !std::isfinite(point.price) || point.price <= 0; });
     emit dataChanged();
-    if (!daily())
+    if (!candles())
         update();
 }
 
-void CandleChartItem::setChartMode(int mode) {
-    if (mode != int(m_chartMode) && (mode == int(ChartMode::Intraday) || mode == int(ChartMode::Daily))) {
-        assign(m_chartMode, ChartMode(mode), &CandleChartItem::chartModeChanged);
-        emit dataChanged();
-    }
+void CandleChartItem::setPeriod(int period) {
+    if (period < int(ChartPeriod::Intraday) || period > int(ChartPeriod::Month) || period == int(m_period))
+        return;
+    assign(m_period, ChartPeriod(period), &CandleChartItem::periodChanged);
+    emit dataChanged();
+}
+
+void CandleChartItem::setLogScale(bool log) {
+    if (log == m_logScale)
+        return;
+    assign(m_logScale, log, &CandleChartItem::logScaleChanged);
+    emit dataChanged();
 }
 
 void CandleChartItem::setTimeZoneId(const QString &id) {
@@ -121,14 +203,16 @@ bool CandleChartItem::hasAverage(const IntradayPoint &point) const {
 CandleChartItem::Layout CandleChartItem::layout() const {
     Layout result;
     // The margins fit the default 11 px labels and grow with larger ones.
-    const double textScale = std::max(1.0, m_labelPixelSize / 11.0);
-    const double plotWidth = std::floor(width() - 68 * textScale);
-    const double plotHeight = std::floor(height() - 20 * textScale) - PaneGap;
+    const double textScale = std::max(1.0, m_labelPixelSize / 11.0) * m_pixelRatio;
+    const double plotWidth = std::floor(width() * m_pixelRatio + 0.001) - std::round(68 * textScale);
+    const double gap = std::round(PaneGap * m_pixelRatio);
+    const double plotHeight = std::floor(height() * m_pixelRatio + 0.001) - std::round(20 * textScale) - gap;
     const double priceHeight = std::round(plotHeight * 0.81);
     if (!(plotWidth >= MinimumPane) || !(plotHeight - priceHeight >= 1))
         return result;
     result.price = QRectF(0, 0, plotWidth, priceHeight);
-    result.volume = QRectF(0, priceHeight + PaneGap, plotWidth, plotHeight - priceHeight);
+    result.volume = QRectF(0, priceHeight + gap, plotWidth, plotHeight - priceHeight);
+    result.line = std::max(1, qRound(m_pixelRatio));
 
     double low = std::numeric_limits<double>::max();
     double high = std::numeric_limits<double>::lowest();
@@ -137,21 +221,29 @@ CandleChartItem::Layout CandleChartItem::layout() const {
         high = std::max(high, value);
     };
 
-    if (daily()) {
-        result.count = std::min(m_bars.size(), qsizetype(plotWidth / CandleStep));
-        result.first = m_bars.size() - result.count;
-        result.step = CandleStep;
-        // Half a pixel in, so the one pixel wick covers a whole pixel.
-        result.firstX = plotWidth - double(result.count) * CandleStep + 3.5;
-        for (const CandleBar &bar : std::span(m_bars).last(size_t(result.count)))
-            for (double value : {bar.open, bar.high, bar.low, bar.close})
-                include(value);
+    if (candles()) {
+        const int step = std::max(2, qRound(m_barStep * m_pixelRatio));
+        // As odd or even as the wick, or that couldn't be in the middle.
+        int body = std::max(result.line, qRound(step * 0.64));
+        if ((body - result.line) % 2 != 0)
+            body += body + 1 < step ? 1 : -1;
+        const qsizetype fit = qsizetype(plotWidth) / step;
+        const qsizetype offset = std::clamp<qsizetype>(rightOffset(), 0, std::max<qsizetype>(0, m_bars.size() - fit));
+        result.step = step;
+        result.body = body;
+        result.log = m_logScale;
+        result.count = std::min(m_bars.size() - offset, fit);
+        result.first = m_bars.size() - offset - result.count;
+        result.firstX = plotWidth - double(result.count) * step;
+        for (const CandleBar &bar : std::span(m_bars).subspan(size_t(result.first), size_t(result.count)))
+            if (drawable(bar, result.log))
+                for (double value : {bar.open, bar.high, bar.low, bar.close})
+                    include(result.log ? std::log(value) : value);
     } else {
         // shortcut: the points fill the width, so a running session doesn't show
         // how much of it is left; needs the trading hours of each market.
         result.count = m_points.size();
         result.step = plotWidth / double(std::max(result.count, qsizetype(1)));
-        result.firstX = result.step / 2;
         for (const IntradayPoint &point : m_points) {
             include(point.price);
             if (hasAverage(point))
@@ -163,18 +255,32 @@ CandleChartItem::Layout CandleChartItem::layout() const {
             high = m_prevClose + reach;
         }
     }
-    if (result.count == 0)
+    if (low > high) // Nothing visible has a place on the axis.
         return result;
 
     // A flat day still needs a range to divide by.
-    const double padding = high > low ? (high - low) * 0.05 : std::max(std::abs(high) * 0.01, 0.01);
+    const double padding = high > low ? (high - low) * 0.05 : result.log ? 0.01 : std::max(std::abs(high) * 0.01, 0.01);
     result.low = low - padding;
     result.high = high + padding;
     return result;
 }
 
+double CandleChartItem::center(const Layout &area, qsizetype index) const {
+    return candles() ? area.barLeft(index) + area.body / 2.0 : area.firstX + (double(index - area.first) + 0.5) * area.step;
+}
+
 QString CandleChartItem::timeText(qint64 timestamp) const {
-    return QDateTime::fromSecsSinceEpoch(timestamp, m_timeZone).toString(daily() ? "yyyy-MM-dd" : "HH:mm");
+    const QDateTime time = QDateTime::fromSecsSinceEpoch(timestamp, m_timeZone);
+    switch (m_period) {
+    case ChartPeriod::Intraday: return time.toString("HH:mm");
+    case ChartPeriod::Min5:
+    case ChartPeriod::Min15:
+    case ChartPeriod::Min60: return time.toString("MM-dd HH:mm");
+    case ChartPeriod::Day:
+    case ChartPeriod::Week: return time.toString("yyyy-MM-dd");
+    case ChartPeriod::Month: return time.toString("yyyy-MM");
+    }
+    return {};
 }
 
 QVariantMap CandleChartItem::inspectAt(qreal x) const {
@@ -182,12 +288,12 @@ QVariantMap CandleChartItem::inspectAt(qreal x) const {
     if (area.count == 0 || !std::isfinite(x))
         return {{"valid", false}};
 
-    const double offset = std::clamp(std::round((x - area.firstX) / area.step), 0.0, double(area.count - 1));
+    const double offset = std::clamp(std::floor((x * m_pixelRatio - area.firstX) / area.step), 0.0, double(area.count - 1));
     const qsizetype index = area.first + qsizetype(offset);
     CandleBar bar;
     double average = 0;
     double base = 0;
-    if (daily()) {
+    if (candles()) {
         bar = m_bars[index];
         if (index > 0)
             base = m_bars[index - 1].close;
@@ -203,12 +309,12 @@ QVariantMap CandleChartItem::inspectAt(qreal x) const {
     return {
         {"valid", true},
         {"index", int(index)},
-        {"snapX", area.x(index)},
-        {"snapY", area.y(bar.close)},
-        {"plotLeft", area.price.left()},
-        {"plotRight", area.price.right()},
-        {"plotTop", area.price.top()},
-        {"plotBottom", area.price.bottom()},
+        {"snapX", center(area, index) / m_pixelRatio},
+        {"snapY", (drawable(bar, area.log) ? area.y(bar.close) : area.price.bottom()) / m_pixelRatio},
+        {"plotLeft", area.price.left() / m_pixelRatio},
+        {"plotRight", area.price.right() / m_pixelRatio},
+        {"plotTop", area.price.top() / m_pixelRatio},
+        {"plotBottom", area.price.bottom() / m_pixelRatio},
         {"timestamp", qint64(bar.timestamp)},
         {"timeText", timeText(bar.timestamp)},
         {"open", bar.open},
@@ -237,56 +343,64 @@ void CandleChartItem::paint(QPainter *painter) {
     const Layout area = layout();
     if (area.count == 0)
         return;
-    if (daily())
-        paintDaily(painter, area);
+    painter->save();
+    painter->scale(1 / m_pixelRatio, 1 / m_pixelRatio);
+    if (candles())
+        paintCandles(painter, area);
     else
         paintIntraday(painter, area);
+    painter->restore();
     paintLabels(painter, area);
 }
 
-void CandleChartItem::paintDaily(QPainter *painter, const Layout &area) const {
+void CandleChartItem::paintCandles(QPainter *painter, const Layout &area) const {
     painter->setRenderHint(QPainter::Antialiasing, false);
-    painter->setBrush(Qt::NoBrush);
     const double largest = largestVolume(m_bars, area.first, area.count);
+    // The dark falling color needs more of itself to show as volume.
+    const QColor fallenVolume = faded(m_downColor, m_hollowRises ? 0.5 : 0.85);
+    const QColor risenVolume = m_hollowRises ? m_upColor : faded(m_upColor, 0.45);
     for (qsizetype i = area.first; i < area.first + area.count; ++i) {
         const CandleBar &bar = m_bars[i];
         const bool up = bar.close >= bar.open;
-        // Fading the foreground, unlike a theme's muted color, is sure to read
-        // on both light and dark backgrounds.
-        const QColor color = faded(m_foregroundColor, up ? 1.0 : 0.58);
-        const double wick = area.x(i) - 0.5;
-        const double left = wick - (CandleWidth - 1) / 2;
+        const bool hollow = up && m_hollowRises;
+        const double left = area.barLeft(i);
+        const QRectF volume = volumeBar(area.volume, left, area.body, bar.volume, largest, area.line);
+        if (hollow)
+            paintFrame(painter, volume, area.line, risenVolume, m_backgroundColor);
+        else
+            painter->fillRect(volume, up ? risenVolume : fallenVolume);
+        if (!drawable(bar, area.log))
+            continue;
+
+        const QColor color = up ? m_upColor : m_downColor;
+        const double wick = left + (area.body - area.line) / 2;
         const double top = std::round(area.y(std::max(bar.open, bar.close)));
-        const double bottom = std::max(top + 1, std::round(area.y(std::min(bar.open, bar.close))));
+        const double bottom = std::max(top + area.line, std::round(area.y(std::min(bar.open, bar.close))));
         const double high = std::min(top, std::round(area.y(bar.high)));
         const double low = std::max(bottom, std::round(area.y(bar.low)));
-
-        // The wick stops at the body, which may be hollow or translucent.
-        painter->fillRect(QRectF(wick, high, 1, top - high), color);
-        painter->fillRect(QRectF(wick, bottom, 1, low - bottom), color);
-        if (up && bottom - top >= 3) {
-            painter->setPen(QPen(color, 1, Qt::SolidLine, Qt::SquareCap, Qt::MiterJoin));
-            painter->drawRect(QRectF(left + 0.5, top + 0.5, CandleWidth - 1, bottom - top - 1));
-        } else {
-            painter->fillRect(QRectF(left, top, CandleWidth, bottom - top), color);
-        }
-        paintVolume(painter, area.volume, left, CandleWidth, bar.volume, largest, faded(color, 0.4));
+        painter->fillRect(QRectF(wick, high, area.line, low - high), color);
+        const QRectF body(left, top, area.body, bottom - top);
+        if (hollow)
+            paintFrame(painter, body, area.line, color, m_backgroundColor);
+        else
+            painter->fillRect(body, color);
     }
 }
 
 void CandleChartItem::paintIntraday(QPainter *painter, const Layout &area) const {
     painter->setRenderHint(QPainter::Antialiasing, false);
     const double largest = largestVolume(m_points, 0, area.count);
-    const double barWidth = std::clamp(std::floor(area.step) - 1, 1.0, CandleWidth);
-    for (qsizetype i = 0; i < area.count; ++i) {
-        paintVolume(painter, area.volume, std::round(area.x(i) - barWidth / 2), barWidth, m_points[i].volume, largest,
-                    faded(m_foregroundColor, 0.3));
-    }
+    const double barWidth = std::clamp(std::floor(area.step) - area.line, 1.0, std::round(5 * m_pixelRatio));
+    for (qsizetype i = 0; i < area.count; ++i)
+        painter->fillRect(volumeBar(area.volume, std::round(center(area, i) - barWidth / 2), barWidth, m_points[i].volume,
+                                    largest, area.line),
+                          faded(m_foregroundColor, 0.3));
 
     if (m_prevClose > 0) {
-        const double y = std::floor(area.y(m_prevClose)) + 0.5;
-        QPen dashes(faded(m_mutedColor, 0.7), 1);
+        const double y = std::floor(area.y(m_prevClose)) + area.line / 2.0;
+        QPen dashes(faded(m_mutedColor, 0.7), area.line);
         dashes.setDashPattern({4, 4});
+        dashes.setCapStyle(Qt::FlatCap);
         painter->setPen(dashes);
         painter->drawLine(QPointF(area.price.left(), y), QPointF(area.price.right(), y));
     }
@@ -296,7 +410,7 @@ void CandleChartItem::paintIntraday(QPainter *painter, const Layout &area) const
     QPainterPath average;
     bool joined = false;
     for (qsizetype i = 0; i < area.count; ++i) {
-        const QPointF at(area.x(i), area.y(m_points[i].price));
+        const QPointF at(center(area, i), area.y(m_points[i].price));
         if (i == 0)
             line.moveTo(at);
         else
@@ -305,7 +419,7 @@ void CandleChartItem::paintIntraday(QPainter *painter, const Layout &area) const
             joined = false;
             continue;
         }
-        const QPointF averageAt(area.x(i), area.y(m_points[i].avgPrice));
+        const QPointF averageAt(center(area, i), area.y(m_points[i].avgPrice));
         if (joined)
             average.lineTo(averageAt);
         else
@@ -316,13 +430,13 @@ void CandleChartItem::paintIntraday(QPainter *painter, const Layout &area) const
     if (area.count == 1) {
         painter->setPen(Qt::NoPen);
         painter->setBrush(m_foregroundColor);
-        painter->drawEllipse(line.currentPosition(), 2, 2);
+        painter->drawEllipse(line.currentPosition(), 2 * m_pixelRatio, 2 * m_pixelRatio);
         return;
     }
 
     QPainterPath under = line;
-    under.lineTo(area.x(area.count - 1), area.price.bottom());
-    under.lineTo(area.x(0), area.price.bottom());
+    under.lineTo(center(area, area.count - 1), area.price.bottom());
+    under.lineTo(center(area, 0), area.price.bottom());
     under.closeSubpath();
     QLinearGradient shade(area.price.topLeft(), area.price.bottomLeft());
     shade.setColorAt(0, faded(m_foregroundColor, 0.1));
@@ -330,9 +444,9 @@ void CandleChartItem::paintIntraday(QPainter *painter, const Layout &area) const
     painter->fillPath(under, shade);
 
     painter->setBrush(Qt::NoBrush);
-    painter->setPen(QPen(faded(m_accentColor, 0.75), 1));
+    painter->setPen(QPen(faded(m_accentColor, 0.75), m_pixelRatio));
     painter->drawPath(average);
-    painter->setPen(QPen(m_foregroundColor, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter->setPen(QPen(m_foregroundColor, 1.5 * m_pixelRatio, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     painter->drawPath(line);
 }
 
@@ -344,11 +458,14 @@ void CandleChartItem::paintLabels(QPainter *painter, const Layout &area) const {
     painter->setFont(font);
     const QFontMetricsF metrics(font);
     const double labelHeight = std::ceil(metrics.height()) + 4;
-    const double left = area.price.right() + 4;
+    const double plotRight = area.price.right() / m_pixelRatio;
+    const double plotBottom = area.price.bottom() / m_pixelRatio;
+    const double left = plotRight + 4;
     const double labelWidth = width() - left - 2;
 
-    const double last = daily() ? m_bars.last().close : m_points.last().price;
-    const double lastY = std::clamp(area.y(last), labelHeight / 2, std::max(labelHeight / 2, area.price.bottom() - labelHeight / 2));
+    const double last = candles() ? m_bars.last().close : m_points.last().price;
+    const double atLast = area.log && last <= 0 ? plotBottom : area.y(last) / m_pixelRatio;
+    const double lastY = std::clamp(atLast, labelHeight / 2, std::max(labelHeight / 2, plotBottom - labelHeight / 2));
 
     // Five prices, the middle one being prevClose on the intraday chart. Those
     // crowding the last price, or that round to the one before, are left out.
@@ -357,8 +474,8 @@ void CandleChartItem::paintLabels(QPainter *painter, const Layout &area) const {
     QString previous;
     double previousY = -labelHeight;
     for (double at : {0.1, 0.3, 0.5, 0.7, 0.9}) {
-        const double y = area.price.top() + at * area.price.height();
-        const QString text = QLocale().toString(area.high - at * (area.high - area.low), 'f', m_priceDecimals);
+        const double y = at * plotBottom;
+        const QString text = QLocale().toString(area.priceAt(at * area.price.bottom()), 'f', m_priceDecimals);
         if (text == previous || std::abs(y - lastY) < clearance || y - previousY < labelHeight)
             continue;
         painter->drawText(QRectF(left, y - labelHeight / 2, labelWidth, labelHeight), Qt::AlignCenter, text);
@@ -366,15 +483,16 @@ void CandleChartItem::paintLabels(QPainter *painter, const Layout &area) const {
         previousY = y;
     }
 
-    double free = area.price.left();
+    double free = 0;
+    const double volumeBottom = area.volume.bottom() / m_pixelRatio;
     for (int tick = 0; tick < 5; ++tick) {
         const qsizetype index = area.first + std::min(area.count * tick / 4, area.count - 1);
-        const QString text = timeText(daily() ? m_bars[index].timestamp : m_points[index].timestamp);
+        const QString text = timeText(candles() ? m_bars[index].timestamp : m_points[index].timestamp);
         const double textWidth = std::ceil(metrics.horizontalAdvance(text));
-        const double x = std::clamp(area.x(index) - textWidth / 2, 0.0, std::max(0.0, area.price.right() - textWidth));
-        if (x < free || textWidth > area.price.width())
+        const double x = std::clamp(center(area, index) / m_pixelRatio - textWidth / 2, 0.0, std::max(0.0, plotRight - textWidth));
+        if (x < free || textWidth > plotRight)
             continue;
-        painter->drawText(QRectF(x, area.volume.bottom(), textWidth + 1, height() - area.volume.bottom()),
+        painter->drawText(QRectF(x, volumeBottom, textWidth + 1, height() - volumeBottom),
                           Qt::AlignCenter, text);
         free = x + textWidth + 16;
     }

@@ -12,17 +12,27 @@
 #include "backend.h"
 #include "markettypes.h"
 
-// The intraday line or the daily candles of one security, with volume below.
-// It draws no crosshair: QML asks inspectAt() what is under the pointer and
-// draws the lines and the readout itself, so moving the pointer never repaints
-// the chart.
+// The intraday line or the candles of one security, with volume below. It
+// draws no crosshair: QML asks inspectAt() what is under the pointer and draws
+// the lines and the readout itself, so moving the pointer never repaints the
+// chart.
+//
+// Candles are laid out in whole device pixels, so on a fractionally scaled
+// screen they are all equally wide and sharp. That takes an item whose position
+// and size are whole device pixels too, which is up to QML and pixelRatio.
 class CandleChartItem : public QQuickPaintedItem {
     Q_OBJECT
     // When set, it supplies the data and every property about the security; the
     // colors and the font stay QML's.
     Q_PROPERTY(Backend *backend READ backend WRITE setBackend NOTIFY backendChanged)
     Q_PROPERTY(bool empty READ empty NOTIFY dataChanged)
-    Q_PROPERTY(int chartMode READ chartMode WRITE setChartMode NOTIFY chartModeChanged)
+    // An omatick::ChartPeriod.
+    Q_PROPERTY(int period READ period WRITE setPeriod NOTIFY periodChanged)
+    // A logarithmic price axis, for candles only.
+    Q_PROPERTY(bool logScale READ logScale WRITE setLogScale NOTIFY logScaleChanged)
+    // Device pixels in one of QML's. The window's own: on Wayland the screen
+    // reports a whole number for a fractional scale.
+    Q_PROPERTY(qreal pixelRatio READ pixelRatio NOTIFY pixelRatioChanged)
     Q_PROPERTY(double prevClose READ prevClose WRITE setPrevClose NOTIFY prevCloseChanged)
     Q_PROPERTY(bool isIndex READ isIndex WRITE setIsIndex NOTIFY isIndexChanged)
     Q_PROPERTY(QString timeZoneId READ timeZoneId WRITE setTimeZoneId NOTIFY timeZoneIdChanged)
@@ -30,6 +40,10 @@ class CandleChartItem : public QQuickPaintedItem {
     Q_PROPERTY(QColor backgroundColor READ backgroundColor WRITE setBackgroundColor NOTIFY backgroundColorChanged)
     Q_PROPERTY(QColor foregroundColor READ foregroundColor WRITE setForegroundColor NOTIFY foregroundColorChanged)
     Q_PROPERTY(QColor mutedColor READ mutedColor WRITE setMutedColor NOTIFY mutedColorChanged)
+    Q_PROPERTY(QColor upColor READ upColor WRITE setUpColor NOTIFY upColorChanged)
+    Q_PROPERTY(QColor downColor READ downColor WRITE setDownColor NOTIFY downColorChanged)
+    // Outlines a rising candle instead of filling it.
+    Q_PROPERTY(bool hollowRises READ hollowRises WRITE setHollowRises NOTIFY hollowRisesChanged)
     Q_PROPERTY(QColor accentColor READ accentColor WRITE setAccentColor NOTIFY accentColorChanged)
     // What reads on the accent, under the last price.
     Q_PROPERTY(QColor accentForegroundColor READ accentForegroundColor WRITE setAccentForegroundColor NOTIFY accentForegroundColorChanged)
@@ -39,24 +53,38 @@ class CandleChartItem : public QQuickPaintedItem {
     Q_PROPERTY(int paintCount READ paintCount NOTIFY paintCountChanged)
 
 public:
-    explicit CandleChartItem(QQuickItem *parent = nullptr) : QQuickPaintedItem(parent) {}
+    explicit CandleChartItem(QQuickItem *parent = nullptr) : QQuickPaintedItem(parent) { setSmooth(false); }
 
     // Both take oldest first, and drop entries whose prices aren't usable.
-    void setDailyCandles(const QVector<omatick::CandleBar> &bars);
+    // Bars added at the end don't move a view of older ones, nor do bars added
+    // in front.
+    void setCandles(const QVector<omatick::CandleBar> &bars);
     void setIntradayPoints(const QVector<omatick::IntradayPoint> &points);
 
     // The bar or point nearest to x, or only {valid: false} when there is none.
     // `index` counts the entries the chart kept, and changePercent is in percent
-    // (1.5 is 1.5%). A daily change is against the bar before, an intraday one
+    // (1.5 is 1.5%). A candle's change is against the bar before, an intraday one
     // against prevClose; without either hasChange is false and it is 0.
     Q_INVOKABLE QVariantMap inspectAt(qreal x) const;
+
+    // The view of the candles; the intraday chart always shows its whole day.
+    // Zooming keeps what is under x in place.
+    Q_INVOKABLE void zoomAt(qreal x, qreal steps);
+    // Drags the chart by dx, to the right for older candles.
+    Q_INVOKABLE void pan(qreal dx);
+    Q_INVOKABLE void resetView();
+    // How many candles are off the right edge.
+    int rightOffset() const { return int(std::lround(m_rightOffset)); }
+    double barStep() const { return m_barStep; }
 
     void paint(QPainter *painter) override;
 
     Backend *backend() const { return m_backend; }
     // Whether the current mode has nothing to draw.
-    bool empty() const { return daily() ? m_bars.isEmpty() : m_points.isEmpty(); }
-    int chartMode() const { return int(m_chartMode); }
+    bool empty() const { return candles() ? m_bars.isEmpty() : m_points.isEmpty(); }
+    int period() const { return int(m_period); }
+    bool logScale() const { return m_logScale; }
+    qreal pixelRatio() const { return m_pixelRatio; }
     double prevClose() const { return m_prevClose; }
     bool isIndex() const { return m_isIndex; }
     QString timeZoneId() const { return m_timeZoneId; }
@@ -64,6 +92,9 @@ public:
     QColor backgroundColor() const { return m_backgroundColor; }
     QColor foregroundColor() const { return m_foregroundColor; }
     QColor mutedColor() const { return m_mutedColor; }
+    QColor upColor() const { return m_upColor; }
+    QColor downColor() const { return m_downColor; }
+    bool hollowRises() const { return m_hollowRises; }
     QColor accentColor() const { return m_accentColor; }
     QColor accentForegroundColor() const { return m_accentForegroundColor; }
     int cornerRadius() const { return m_cornerRadius; }
@@ -72,7 +103,10 @@ public:
     int paintCount() const { return m_paintCount; }
 
     void setBackend(Backend *backend);
-    void setChartMode(int mode);
+    void setPeriod(int period);
+    void setLogScale(bool log);
+    // Follows the window; for a chart without one.
+    void setPixelRatio(qreal ratio) { assign(m_pixelRatio, ratio > 0 ? ratio : 1.0, &CandleChartItem::pixelRatioChanged); }
     void setPrevClose(double price) { assign(m_prevClose, std::isfinite(price) ? price : 0.0, &CandleChartItem::prevCloseChanged); }
     void setIsIndex(bool index) { assign(m_isIndex, index, &CandleChartItem::isIndexChanged); }
     void setTimeZoneId(const QString &id);
@@ -80,6 +114,9 @@ public:
     void setBackgroundColor(const QColor &color) { assign(m_backgroundColor, color, &CandleChartItem::backgroundColorChanged); }
     void setForegroundColor(const QColor &color) { assign(m_foregroundColor, color, &CandleChartItem::foregroundColorChanged); }
     void setMutedColor(const QColor &color) { assign(m_mutedColor, color, &CandleChartItem::mutedColorChanged); }
+    void setUpColor(const QColor &color) { assign(m_upColor, color, &CandleChartItem::upColorChanged); }
+    void setDownColor(const QColor &color) { assign(m_downColor, color, &CandleChartItem::downColorChanged); }
+    void setHollowRises(bool hollow) { assign(m_hollowRises, hollow, &CandleChartItem::hollowRisesChanged); }
     void setAccentColor(const QColor &color) { assign(m_accentColor, color, &CandleChartItem::accentColorChanged); }
     void setAccentForegroundColor(const QColor &color) { assign(m_accentForegroundColor, color, &CandleChartItem::accentForegroundColorChanged); }
     void setCornerRadius(int radius) { assign(m_cornerRadius, radius, &CandleChartItem::cornerRadiusChanged); }
@@ -90,7 +127,9 @@ signals:
     void backendChanged();
     // What inspectAt() answers may be different now.
     void dataChanged();
-    void chartModeChanged();
+    void periodChanged();
+    void logScaleChanged();
+    void pixelRatioChanged();
     void prevCloseChanged();
     void isIndexChanged();
     void timeZoneIdChanged();
@@ -98,6 +137,9 @@ signals:
     void backgroundColorChanged();
     void foregroundColorChanged();
     void mutedColorChanged();
+    void upColorChanged();
+    void downColorChanged();
+    void hollowRisesChanged();
     void accentColorChanged();
     void accentForegroundColorChanged();
     void cornerRadiusChanged();
@@ -105,21 +147,32 @@ signals:
     void labelPixelSizeChanged();
     void paintCountChanged();
 
+protected:
+    void itemChange(ItemChange change, const ItemChangeData &data) override;
+    void geometryChange(const QRectF &now, const QRectF &before) override;
+
 private:
-    // Where everything goes, shared by paint() and inspectAt() so the crosshair
-    // lands on what was drawn.
+    // Where everything goes, in device pixels, shared by paint() and
+    // inspectAt() so the crosshair lands on what was drawn.
     struct Layout {
         QRectF price;
         QRectF volume;
         qsizetype first = 0; // The first visible entry.
         qsizetype count = 0; // Visible entries; 0 when there is nothing to draw.
-        double firstX = 0;   // The center of the first visible entry.
-        double step = 0;
-        double low = 0;
-        double high = 0;
+        double firstX = 0;   // The left edge of the first entry's slot.
+        double step = 0;     // The width of a slot, a whole number for candles.
+        int line = 1;        // How thick a wick or an outline is.
+        int body = 1;        // How wide a candle is.
+        bool log = false;
+        double low = 0; // On the axis: of the logarithm, when log.
+        double high = 1;
 
-        double x(qsizetype index) const { return firstX + double(index - first) * step; }
-        double y(double value) const { return price.top() + (high - value) / (high - low) * price.height(); }
+        double barLeft(qsizetype index) const { return firstX + double(index - first) * step + std::floor((step - body) / 2); }
+        double y(double value) const { return price.top() + (high - (log ? std::log(value) : value)) / (high - low) * price.height(); }
+        double priceAt(double y) const {
+            const double value = high - (y - price.top()) / price.height() * (high - low);
+            return log ? std::exp(value) : value;
+        }
     };
 
     template <typename T>
@@ -133,18 +186,29 @@ private:
 
     void readSecurity();
     void readData();
-    bool daily() const { return m_chartMode == omatick::ChartMode::Daily; }
+    bool candles() const { return m_period != omatick::ChartPeriod::Intraday; }
+    // A logarithm has no place for the prices of zero and less that adjusting
+    // for dividends gives very old bars. Those keep their slot, empty.
+    static bool drawable(const omatick::CandleBar &bar, bool log) { return !log || std::min({bar.open, bar.high, bar.low, bar.close}) > 0; }
+    void viewChanged();
+    double center(const Layout &layout, qsizetype index) const;
     bool hasAverage(const omatick::IntradayPoint &point) const;
     Layout layout() const;
     QString timeText(qint64 timestamp) const;
-    void paintDaily(QPainter *painter, const Layout &layout) const;
+    void paintCandles(QPainter *painter, const Layout &layout) const;
     void paintIntraday(QPainter *painter, const Layout &layout) const;
     void paintLabels(QPainter *painter, const Layout &layout) const;
 
     QPointer<Backend> m_backend;
     QVector<omatick::CandleBar> m_bars;
     QVector<omatick::IntradayPoint> m_points;
-    omatick::ChartMode m_chartMode = omatick::ChartMode::Intraday;
+    omatick::ChartPeriod m_period = omatick::ChartPeriod::Intraday;
+    QString m_shown; // The symbol and period the candles are of.
+    bool m_logScale = false;
+    qreal m_pixelRatio = 1;
+    // Neither is rounded until it is drawn, so rounding never adds up.
+    double m_barStep = 8; // In QML's pixels.
+    double m_rightOffset = 0;
     double m_prevClose = 0.0;
     bool m_isIndex = false;
     QString m_timeZoneId;
@@ -153,6 +217,9 @@ private:
     QColor m_backgroundColor{"#101010"};
     QColor m_foregroundColor{"#f0f0f0"};
     QColor m_mutedColor{"#8a8a8a"};
+    QColor m_upColor{"#B5B5B5"};
+    QColor m_downColor{"#28579C"};
+    bool m_hollowRises = false;
     QColor m_accentColor{"#FFD60A"};
     QColor m_accentForegroundColor{"#000000"};
     int m_cornerRadius = 0;

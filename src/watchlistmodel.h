@@ -48,6 +48,8 @@ public:
     // False when it is listed already or the list is full.
     bool append(const QString &symbol);
     bool remove(const QString &symbol);
+    // Moves a row up (-1) or down (1). False at the end of the list.
+    bool move(const QString &symbol, int offset);
     void applyInfo(const omatick::StaticSecurityInfo &info);
     void applySnapshot(const omatick::QuoteSnapshot &snapshot);
     void applyPush(const omatick::QuoteSnapshot &push);

@@ -3,12 +3,13 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// Finds a symbol in the watchlist, or adds one by its code.
+// Finds a security by code, name or pinyin initials, and adds it to the watchlist.
 Popup {
     id: popup
     required property bool rightToLeft
     required property color faint
     required property color highlight
+    required property color paper
     required property var tags
 
     // Until the lookup answers, the list may not hold what was typed yet, so
@@ -34,14 +35,14 @@ Popup {
     Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.45) }
 
     background: Rectangle {
-        color: theme.background
+        color: popup.paper
         border.color: popup.highlight
         radius: theme.radius
     }
 
     onAboutToShow: field.clear()
-    onOpened: field.forceActiveFocus()
-    onClosed: backend.querySymbolInput("")
+    onOpened: { backend.openSearch(); field.forceActiveFocus() }
+    onClosed: backend.closeSearch()
 
     Connections {
         target: backend
@@ -80,7 +81,7 @@ Popup {
                 id: placeholder
                 anchors.fill: parent
                 visible: field.text === "" && field.preeditText === ""
-                text: qsTr("Code or name")
+                text: qsTr("Code, name or pinyin initials")
                 color: popup.faint
                 font: field.font
                 elide: Text.ElideRight

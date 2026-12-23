@@ -25,7 +25,7 @@ SymbolResolver::Result SymbolResolver::resolve(const QString &input) {
     const QString text = input.trimmed().toUpper();
     if (text.isEmpty())
         return {};
-    const Result beijing{{}, tr("Beijing Stock Exchange symbols aren't supported yet")};
+    const Result beijing{{}, tr("Beijing Stock Exchange symbols aren't supported yet"), true};
     const Result unknown{{}, tr("Can't read %1 as a symbol. Try 700, 600519 or AAPL").arg(text)};
 
     const qsizetype dot = text.lastIndexOf('.');
@@ -93,6 +93,10 @@ int SymbolResolver::priceDecimals(const QString &symbol, double price) {
     return fund || (where == Market::HK && price > 0 && price < 10) ? 3 : 2;
 }
 
+QDateTime SymbolResolver::exchangeTime(const QString &symbol, std::int64_t timestamp) {
+    return QDateTime::fromSecsSinceEpoch(timestamp, QTimeZone(timeZoneId(symbol)));
+}
+
 QDate SymbolResolver::exchangeDate(const QString &symbol, std::int64_t timestamp) {
-    return QDateTime::fromSecsSinceEpoch(timestamp, QTimeZone(timeZoneId(symbol))).date();
+    return exchangeTime(symbol, timestamp).date();
 }

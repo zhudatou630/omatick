@@ -5,7 +5,11 @@
 #include <QStandardPaths>
 #include <algorithm>
 #include <array>
+#include <malloc.h>
 #include <mutex>
+
+#include "securitycatalog.h"
+#include "symbolresolver.h"
 
 namespace lb = longbridge;
 namespace lq = longbridge::quote;
@@ -19,6 +23,13 @@ struct LongbridgeQuoteSource::DispatchGuard {
 struct LongbridgeQuoteSource::Failure {
     QString message;
     bool auth = false;
+};
+
+// Handed from one market's callback to the next, so never used by two threads.
+struct LongbridgeQuoteSource::CatalogFetch {
+    QString path;
+    QVector<CatalogEntry> entries;
+    std::size_t market = 0;
 };
 
 namespace {
@@ -117,6 +128,24 @@ StaticSecurityInfo info(const lq::SecurityStaticInfo &i) {
             i.lot_size == 0 || std::find(indexes.begin(), indexes.end(), i.board) != indexes.end()};
 }
 
+lq::Period sdkPeriod(ChartPeriod period) {
+    switch (period) {
+    case ChartPeriod::Intraday: return lq::Period::Min1;
+    case ChartPeriod::Min5: return lq::Period::Min5;
+    case ChartPeriod::Min15: return lq::Period::Min15;
+    case ChartPeriod::Min60: return lq::Period::Min60;
+    case ChartPeriod::Day: return lq::Period::Day;
+    case ChartPeriod::Week: return lq::Period::Week;
+    case ChartPeriod::Month: return lq::Period::Month;
+    }
+    return lq::Period::Day;
+}
+
+CandleBar bar(const lq::Candlestick &c) {
+    return {c.timestamp, c.open.to_double(), c.high.to_double(), c.low.to_double(),
+            c.close.to_double(), c.volume, c.turnover.to_double()};
+}
+
 template <typename Out, typename In, typename F> QVector<Out> convert(const std::vector<In> &from, F each) {
     QVector<Out> to;
     to.reserve(qsizetype(from.size()));
@@ -212,6 +241,7 @@ void LongbridgeQuoteSource::close() {
     }
     m_guard.reset();
     m_context.reset();
+    m_fetchingCatalog = false;
 }
 
 void LongbridgeQuoteSource::open() {
@@ -327,17 +357,35 @@ void LongbridgeQuoteSource::fetchStaticInfo(const QStringList &symbols, quint64 
     }));
 }
 
-void LongbridgeQuoteSource::fetchDailyCandles(const QString &symbol, int count) {
+void LongbridgeQuoteSource::fetchCandles(const QString &symbol, ChartPeriod period, int count) {
     if (!m_context)
         return;
     using Bars = std::vector<lq::Candlestick>;
-    m_context->candlesticks(symbol.toStdString(), lq::Period::Day, uintptr_t(count), lq::AdjustType::ForwardAdjust,
-                            lq::TradeSessions::Intraday, reply<Bars>("dailyCandles:" + symbol, [this, symbol](const Bars &bars) {
-        const auto bar = [](const lq::Candlestick &c) {
-            return CandleBar{c.timestamp, c.open.to_double(), c.high.to_double(), c.low.to_double(),
-                             c.close.to_double(), c.volume, c.turnover.to_double()};
+    m_context->candlesticks(symbol.toStdString(), sdkPeriod(period), uintptr_t(count), lq::AdjustType::ForwardAdjust,
+                            lq::TradeSessions::Intraday,
+                            reply<Bars>(candlesContext(symbol, period, count), [this, symbol, period, count](const Bars &bars) {
+        return [this, symbol, period, count, all = convert<CandleBar>(bars, bar)] {
+            emit candlesReceived(symbol, period, count, all);
         };
-        return [this, symbol, all = convert<CandleBar>(bars, bar)] { emit dailyCandlesReceived(symbol, all); };
+    }));
+}
+
+void LongbridgeQuoteSource::fetchHistoryCandlesBefore(const QString &symbol, ChartPeriod period, qint64 oldest, int count) {
+    if (!m_context)
+        return;
+    // The API reads the time on the exchange's own clock, not as UTC.
+    const QDateTime local = SymbolResolver::exchangeTime(symbol, oldest);
+    const QDate date = local.date();
+    const QTime time = local.time();
+    const lb::DateTime from{{date.year(), uint8_t(date.month()), uint8_t(date.day())},
+                            {uint8_t(time.hour()), uint8_t(time.minute()), uint8_t(time.second())}};
+    using Bars = std::vector<lq::Candlestick>;
+    m_context->history_candlesticks_by_offset(symbol.toStdString(), sdkPeriod(period), lq::AdjustType::ForwardAdjust,
+                                              false, from, uintptr_t(count), lq::TradeSessions::Intraday,
+                                              reply<Bars>(historyContext(symbol, period), [this, symbol, period, oldest](const Bars &bars) {
+        return [this, symbol, period, oldest, all = convert<CandleBar>(bars, bar)] {
+            emit historyCandlesReceived(symbol, period, oldest, all);
+        };
     }));
 }
 
@@ -353,4 +401,56 @@ void LongbridgeQuoteSource::fetchIntraday(const QString &symbol) {
         };
         return [this, symbol, all = convert<IntradayPoint>(lines, point)] { emit intradayReceived(symbol, all); };
     }));
+}
+
+void LongbridgeQuoteSource::fetchSecurityCatalog(const QString &cachePath) {
+    if (!m_context || m_fetchingCatalog)
+        return;
+    m_fetchingCatalog = true;
+    const auto fetch = std::make_shared<CatalogFetch>();
+    fetch->path = cachePath;
+    fetchNextMarket(fetch);
+}
+
+// The markets go one after the other: each reply is tens of thousands of names.
+void LongbridgeQuoteSource::fetchNextMarket(const std::shared_ptr<CatalogFetch> &fetch) {
+    static constexpr std::array markets{lb::Market::CN, lb::Market::HK, lb::Market::US};
+    using Securities = std::vector<lq::Security>;
+    m_context->security_list(markets[fetch->market], [this, guard = m_guard, fetch](lb::AsyncResult<lq::QuoteContext, Securities> result) {
+        const auto done = [&](bool ok, int count, const QString &message) {
+            post(guard, [this, ok, count, message] { onCatalogDone(ok, count, message); });
+        };
+        if (result.is_err()) {
+            done(false, 0, QString::fromUtf8(result.status().message().value_or("")));
+            return;
+        }
+        const qsizetype before = fetch->entries.size();
+        for (const lq::Security &security : *result) {
+            const std::string &name = !security.name_cn.empty() ? security.name_cn
+                : fetch->market < 2 && !security.name_hk.empty() ? security.name_hk : security.name_en;
+            CatalogEntry entry{text(security.symbol), text(name)};
+            if (!SecurityCatalog::isFilteredHkDerivative(entry.symbol, entry.name))
+                fetch->entries << entry;
+        }
+        // Without one of its markets the list would be worse than an old one.
+        if (fetch->entries.size() == before) {
+            done(false, 0, "The server sent an empty list");
+            return;
+        }
+        if (++fetch->market < markets.size()) {
+            post(guard, [this, fetch] { fetchNextMarket(fetch); });
+            return;
+        }
+        const int count = int(fetch->entries.size());
+        const bool written = SecurityCatalog::writeCatalogFile(fetch->path, fetch->entries, QDateTime::currentSecsSinceEpoch());
+        fetch->entries = {};
+        malloc_trim(0);
+        done(written, count, written ? QString() : "The list can't be written");
+    });
+}
+
+void LongbridgeQuoteSource::onCatalogDone(bool ok, int entryCount, const QString &message) {
+    m_fetchingCatalog = false;
+    malloc_trim(0); // By now the SDK has let go of its copy too.
+    emit securityCatalogReady(ok, entryCount, redacted(message));
 }

@@ -15,14 +15,22 @@
 //   fields; its regular price, OHLC and volume are unset. A push never has a
 //   previous close.
 // - requestFailed names the request: "quotes", "staticInfo",
-//   "subscribe:<symbols, comma separated>", "dailyCandles:<symbol>" or
-//   "intraday:<symbol>". "staticInfo" ends in ":<request>", the number given to
-//   fetchStaticInfo, which its reply carries too.
+//   "subscribe:<symbols, comma separated>", "intraday:<symbol>", or what
+//   candlesContext() and historyContext() make. "staticInfo" ends in
+//   ":<request>", the number given to fetchStaticInfo, which its reply carries
+//   too.
 class QuoteSource : public QObject {
     Q_OBJECT
 
 public:
     using QObject::QObject;
+
+    static QString candlesContext(const QString &symbol, omatick::ChartPeriod period, int count) {
+        return QString("candles:%1:%2:%3").arg(symbol).arg(int(period)).arg(count);
+    }
+    static QString historyContext(const QString &symbol, omatick::ChartPeriod period) {
+        return QString("history:%1:%2").arg(symbol).arg(int(period));
+    }
 
     virtual void connectSource() = 0;
     virtual void disconnectSource() = 0;
@@ -30,8 +38,16 @@ public:
     virtual void unsubscribeQuotes(const QStringList &symbols) = 0;
     virtual void fetchQuotes(const QStringList &symbols) = 0;
     virtual void fetchStaticInfo(const QStringList &symbols, quint64 request = 0) = 0;
-    virtual void fetchDailyCandles(const QString &symbol, int count = 1000) = 0;
+    // The newest bars, adjusted for splits and dividends.
+    virtual void fetchCandles(const QString &symbol, omatick::ChartPeriod period, int count) = 0;
+    // The bars up to and including the one that starts at `oldest`.
+    virtual void fetchHistoryCandlesBefore(const QString &symbol, omatick::ChartPeriod period, qint64 oldest,
+                                           int count = 1000) = 0;
     virtual void fetchIntraday(const QString &symbol) = 0;
+    // Writes every security there is to a SecurityCatalog file, away from this
+    // thread, and answers with securityCatalogReady. A failure leaves the file as
+    // it was. One at a time: asked again meanwhile, it does nothing.
+    virtual void fetchSecurityCatalog(const QString &cachePath) = 0;
 
 signals:
     void connectionStateChanged(omatick::ConnectionState state, const QString &message);
@@ -42,7 +58,12 @@ signals:
     void quotesReceived(const QVector<omatick::QuoteSnapshot> &quotes);
     void quotePushed(const omatick::QuoteSnapshot &quote);
     void staticInfoReceived(const QVector<omatick::StaticSecurityInfo> &infos, quint64 request);
-    void dailyCandlesReceived(const QString &symbol, const QVector<omatick::CandleBar> &bars);
+    // With the count that was asked for.
+    void candlesReceived(const QString &symbol, omatick::ChartPeriod period, int count,
+                         const QVector<omatick::CandleBar> &bars);
+    void historyCandlesReceived(const QString &symbol, omatick::ChartPeriod period, qint64 oldest,
+                                const QVector<omatick::CandleBar> &bars);
     void intradayReceived(const QString &symbol, const QVector<omatick::IntradayPoint> &points);
+    void securityCatalogReady(bool ok, int entryCount, const QString &message);
     void requestFailed(const QString &context, const QString &message);
 };

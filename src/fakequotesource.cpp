@@ -6,6 +6,7 @@
 #include <cmath>
 #include <iterator>
 
+#include "securitycatalog.h"
 #include "symbolresolver.h"
 
 using namespace omatick;
@@ -30,6 +31,7 @@ const Security securities[] = {
     {"AAPL.US", "苹果", "NASD", "USD", "USMain", 273.81, 270.97, 38450112, false},
     {"NVDA.US", "英伟达", "NASD", "USD", "USMain", 189.21, 183.69, 161022481, false},
     {"600519.SH", "贵州茅台", "SSE", "CNY", "SHMainConnect", 1408.36, 1410.0, 18204, false},
+    {"600900.SH", "长江电力", "SSE", "CNY", "SHMainConnect", 27.36, 27.2, 612004, false},
     {"300750.SZ", "宁德时代", "SZSE", "CNY", "SZGEMConnect", 378.5, 371.02, 201455, false},
     {"000001.SH", "上证指数", "SSE", "CNY", "CNIX", 3588.13, 3603.06, 244192031, true},
     {"000001.SZ", "平安银行", "SZSE", "CNY", "SZMainConnect", 12.03, 11.92, 821571, false},
@@ -72,6 +74,43 @@ double wave(const QString &symbol, int stepsFromEnd, double amount) {
         return std::sin(x / 17 + phase) + 0.5 * std::sin(x / 5.3 + phase * 2) + 0.25 * std::sin(x * 1.7 + phase * 3);
     };
     return 1 + amount * (at(stepsFromEnd) - at(0));
+}
+
+constexpr qsizetype pageSize = 120;
+
+// When the newest bars start, newest first, up to the time of the last quote.
+QVector<std::int64_t> barTimes(const QString &symbol, ChartPeriod period, std::int64_t until) {
+    constexpr int wanted = 400;
+    QVector<std::int64_t> times;
+    QDate day = lastDay(symbol);
+    if (period == ChartPeriod::Week)
+        day = day.addDays(1 - day.dayOfWeek());
+    if (period == ChartPeriod::Month)
+        day = QDate(day.year(), day.month(), 1);
+    const int minutes = period == ChartPeriod::Min5 ? 5 : period == ChartPeriod::Min15 ? 15 : period == ChartPeriod::Min60 ? 60 : 0;
+    const Market market = SymbolResolver::market(symbol);
+    const bool us = market == Market::US;
+    while (times.size() < wanted) {
+        if (minutes == 0)
+            times << at(symbol, day, QTime(0, 0));
+        // Latest first: the afternoon, from 13:00 in Asia, then the morning.
+        for (const auto &[open, length] : {std::pair{QTime(13, 0), us ? 0 : market == Market::HK ? 180 : 120},
+                                           std::pair{QTime(9, 30), us ? 390 : market == Market::HK ? 150 : 120}})
+            for (int start = minutes ? (length - 1) / minutes * minutes : -1; length > 0 && start >= 0; start -= minutes)
+                if (const std::int64_t time = at(symbol, day, open.addSecs(start * 60)); time <= until)
+                    times << time;
+        if (period == ChartPeriod::Month) {
+            day = day.addMonths(-1);
+        } else if (period == ChartPeriod::Week) {
+            day = day.addDays(-7);
+        } else {
+            do
+                day = day.addDays(-1);
+            while (day.dayOfWeek() > 5);
+        }
+    }
+    times.resize(wanted);
+    return times;
 }
 
 } // namespace
@@ -176,30 +215,48 @@ void FakeQuoteSource::fetchStaticInfo(const QStringList &symbols, quint64 reques
         answer("staticInfo:" + QString::number(request), reply);
 }
 
-void FakeQuoteSource::fetchDailyCandles(const QString &symbol, int count) {
-    dailyRequests << symbol;
-    answer("dailyCandles:" + symbol, [this, symbol, count] {
-        QVector<CandleBar> bars;
-        const QuoteSnapshot today = snapshot(symbol);
-        if (today.hasValidQuote) {
-            QDate day = lastDay(symbol);
-            bars << CandleBar{at(symbol, day, QTime(0, 0)), today.openPrice, today.highPrice, today.lowPrice,
-                              today.lastPrice, today.volume, today.turnover};
-            // Backwards from yesterday, each day opening near the close before it.
-            const int wanted = std::min(count, 120);
-            for (int i = 0; bars.size() < wanted; ++i) {
-                do
-                    day = day.addDays(-1);
-                while (day.dayOfWeek() > 5);
-                const double close = today.prevClose * wave(symbol, i, 0.06);
-                const double open = today.prevClose * wave(symbol, i + 1, 0.06) * (i % 3 ? 1.002 : 0.997);
-                const auto volume = std::int64_t(double(today.volume) * (0.7 + 0.5 * std::abs(std::sin(i * 1.3))));
-                bars << CandleBar{at(symbol, day, QTime(0, 0)), open, std::max(open, close) * 1.007,
-                                  std::min(open, close) * 0.993, close, volume, double(volume) * close};
-            }
-            std::reverse(bars.begin(), bars.end());
+QVector<CandleBar> &FakeQuoteSource::candles(const QString &symbol, ChartPeriod period) {
+    QVector<CandleBar> &bars = m_candles[historyContext(symbol, period)];
+    const QuoteSnapshot today = snapshot(symbol);
+    if (!bars.isEmpty() || !today.hasValidQuote)
+        return bars;
+    const bool daily = period == ChartPeriod::Day;
+    const double amount = period == ChartPeriod::Month ? 0.2 : period == ChartPeriod::Week ? 0.12 : daily ? 0.06 : 0.012;
+    const double base = daily ? today.prevClose : today.lastPrice;
+    const QVector<std::int64_t> times = barTimes(symbol, period, today.timestamp);
+    for (int i = 0; i < times.size(); ++i) {
+        if (i == 0 && daily) {
+            bars << CandleBar{times[i], today.openPrice, today.highPrice, today.lowPrice, today.lastPrice, today.volume, today.turnover};
+            continue;
         }
-        emit dailyCandlesReceived(symbol, bars);
+        // Backwards from the newest, each bar opening near the close before it.
+        const int step = daily ? i - 1 : i;
+        const double close = base * wave(symbol, step, amount);
+        const double open = base * wave(symbol, step + 1, amount) * (step % 3 ? 1 + amount / 30 : 1 - amount / 20);
+        const auto volume = std::int64_t(double(today.volume) * (0.7 + 0.5 * std::abs(std::sin(step * 1.3))));
+        bars << CandleBar{times[i], open, std::max(open, close) * (1 + amount / 9), std::min(open, close) * (1 - amount / 9),
+                          close, volume, double(volume) * close};
+    }
+    std::reverse(bars.begin(), bars.end());
+    return bars;
+}
+
+void FakeQuoteSource::fetchCandles(const QString &symbol, ChartPeriod period, int count) {
+    const QString context = candlesContext(symbol, period, count);
+    candleRequests << context;
+    answer(context, [this, symbol, period, count] {
+        const QVector<CandleBar> &all = candles(symbol, period);
+        emit candlesReceived(symbol, period, count, all.last(std::min<qsizetype>({all.size(), count, pageSize})));
+    });
+}
+
+void FakeQuoteSource::fetchHistoryCandlesBefore(const QString &symbol, ChartPeriod period, qint64 oldest, int count) {
+    const QString context = historyContext(symbol, period);
+    historyRequests << context;
+    answer(context, [this, symbol, period, oldest, count] {
+        QVector<CandleBar> older = candles(symbol, period);
+        older.removeIf([&](const CandleBar &bar) { return bar.timestamp > oldest; });
+        emit historyCandlesReceived(symbol, period, oldest, older.last(std::min<qsizetype>({older.size(), count, pageSize})));
     });
 }
 
@@ -223,4 +280,17 @@ void FakeQuoteSource::fetchIntraday(const QString &symbol) {
         }
         emit intradayReceived(symbol, points);
     });
+}
+
+void FakeQuoteSource::fetchSecurityCatalog(const QString &cachePath) {
+    ++catalogRequests;
+    if (m_offline)
+        return;
+    QMetaObject::invokeMethod(this, [this, cachePath] {
+        QVector<CatalogEntry> entries;
+        for (const Security &security : securities)
+            entries << CatalogEntry{security.symbol, security.name};
+        const bool ok = !m_failCatalog && SecurityCatalog::writeCatalogFile(cachePath, entries, QDateTime::currentSecsSinceEpoch());
+        emit securityCatalogReady(ok, ok ? int(entries.size()) : 0, ok ? QString() : "Simulated failure");
+    }, Qt::QueuedConnection);
 }

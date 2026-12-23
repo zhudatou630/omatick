@@ -13,6 +13,7 @@
 
 #include "markettypes.h"
 #include "quotesource.h"
+#include "securitycatalog.h"
 #include "watchlistmodel.h"
 
 // The app's state: the watchlist, the selected symbol with its charts, and the
@@ -39,7 +40,8 @@ class Backend : public QObject {
     Q_PROPERTY(bool selectedSubscribed READ selectedSubscribed NOTIFY selectedQuoteChanged)
     Q_PROPERTY(bool selectedHasQuote READ selectedHasQuote NOTIFY selectedQuoteChanged)
 
-    Q_PROPERTY(int chartMode READ chartMode WRITE setChartMode NOTIFY chartModeChanged)
+    // An omatick::ChartPeriod.
+    Q_PROPERTY(int chartPeriod READ chartPeriod WRITE setChartPeriod NOTIFY chartPeriodChanged)
     Q_PROPERTY(QVector<omatick::CandleBar> currentCandles READ currentCandles NOTIFY chartDataChanged)
     Q_PROPERTY(QVector<omatick::IntradayPoint> currentIntraday READ currentIntraday NOTIFY chartDataChanged)
     Q_PROPERTY(quint64 chartRevision READ chartRevision NOTIFY chartDataChanged)
@@ -78,8 +80,8 @@ public:
     bool selectedSubscribed() const { return selected(WatchlistModel::SubscribedRole).toBool(); }
     bool selectedHasQuote() const { return selected(WatchlistModel::HasValidQuoteRole).toBool(); }
 
-    int chartMode() const { return int(m_chartMode); }
-    QVector<omatick::CandleBar> currentCandles() const { return m_daily.value(m_selected); }
+    int chartPeriod() const { return int(m_period); }
+    QVector<omatick::CandleBar> currentCandles() const { return m_candles.value(seriesKey()).bars; }
     QVector<omatick::IntradayPoint> currentIntraday() const { return m_intraday.value(m_selected); }
     quint64 chartRevision() const { return m_chartRevision; }
 
@@ -95,10 +97,21 @@ public:
     Q_INVOKABLE void selectSymbol(const QString &symbol);
     Q_INVOKABLE void selectNext() { selectOffset(1); }
     Q_INVOKABLE void selectPrevious() { selectOffset(-1); }
-    Q_INVOKABLE void toggleChartMode();
-    Q_INVOKABLE void setChartMode(int mode);
-    // Finds the input in the watchlist by code or name, and looks it up as a
-    // symbol. Looked-up candidates come first; searchHint is empty once the
+    // Moves the selected symbol up (-1) or down (1) in the watchlist.
+    Q_INVOKABLE void moveSelected(int offset);
+    Q_INVOKABLE void setChartPeriod(int period);
+    // Between intraday and the candles shown last.
+    Q_INVOKABLE void toggleIntraday();
+    // Asks for the candles before the oldest loaded one, unless there are none
+    // or they are on their way.
+    void loadOlderCandles();
+    // The catalog of all securities is in memory only between these two.
+    Q_INVOKABLE void openSearch();
+    Q_INVOKABLE void closeSearch();
+    bool isCatalogLoaded() const { return m_catalog.isLoaded(); }
+    // Finds the input in the catalog by code, name or pinyin initials. Without a
+    // catalog, or when it lacks the code, the watchlist is searched and the input
+    // looked up as a symbol. Looked-up candidates come first; searchHint is empty once the
     // candidates are the answer.
     Q_INVOKABLE void querySymbolInput(const QString &input);
     // Adds a symbol once the source confirms it exists, and selects it. Input
@@ -118,11 +131,17 @@ public:
     void setProbeIntervals(int idleMs, int timeoutMs);
     // How long to wait before each further try; the last one repeats.
     void setRetryDelays(const QList<int> &ms) { m_retryDelays = ms; }
+    // How often at most the newest candles are compared with the server's, and
+    // how long a failed request for older ones rests.
+    void setCandleIntervals(int compareMs, int historyRetryMs) {
+        m_compareMs = compareMs;
+        m_olderRetry.setInterval(historyRetryMs);
+    }
 
 signals:
     void selectedSymbolChanged();
     void selectedQuoteChanged();
-    void chartModeChanged();
+    void chartPeriodChanged();
     void chartDataChanged();
     void connectionStateChanged();
     void errorMessageChanged();
@@ -147,12 +166,16 @@ private:
     void selectOffset(int offset);
     void addSymbol(const omatick::SymbolCandidate &found);
     void lookUp();
+    void refreshCatalog();
+    void onCatalogReady(bool ok);
 
     void onSourceState(omatick::ConnectionState state, const QString &message);
     void onQuotes(const QVector<omatick::QuoteSnapshot> &quotes);
     void onPush(const omatick::QuoteSnapshot &push);
     void onStaticInfo(const QVector<omatick::StaticSecurityInfo> &infos, quint64 request);
-    void onDailyCandles(const QString &symbol, const QVector<omatick::CandleBar> &bars);
+    void onCandles(const QString &symbol, omatick::ChartPeriod period, int count, const QVector<omatick::CandleBar> &bars);
+    void onHistoryCandles(const QString &symbol, omatick::ChartPeriod period, qint64 oldest,
+                          const QVector<omatick::CandleBar> &bars);
     void onIntraday(const QString &symbol, const QVector<omatick::IntradayPoint> &points);
     void onRequestFailed(const QString &context, const QString &message);
 
@@ -161,16 +184,22 @@ private:
     void settleSubscriptions();
     void onSubscribed(const QStringList &symbols);
     void refreshStaleCloses();
+    void countQuote(const omatick::QuoteSnapshot &before);
     void heardFromSource();
     void scheduleProbe();
     void probe();
 
+    bool candles() const { return m_period != omatick::ChartPeriod::Intraday; }
+    static QString seriesKey(const QString &symbol, omatick::ChartPeriod period) { return QuoteSource::historyContext(symbol, period); }
+    QString seriesKey() const { return seriesKey(m_selected, m_period); }
     void requestChart();
-    void reloadCharts();
-    bool claim(QHash<QString, qint64> &pending, const QString &symbol);
-    void fetchDaily(const QString &symbol);
+    void reloadChart();
+    // Notes a request as under way, or returns false when it already is.
+    bool claim(const QString &context);
+    bool fetchCandles(const QString &symbol, omatick::ChartPeriod period, int count);
     bool fetchIntraday(const QString &symbol);
-    void updateDailyTail(const QString &symbol);
+    void compareCandles();
+    bool updateCandleTail();
     void updateIntradayTail(std::int64_t timestamp);
     void chartChanged();
     void showChart();
@@ -196,12 +225,25 @@ private:
     QTimer m_refreshCloses;
     int m_closeTries = 0;
 
-    omatick::ChartMode m_chartMode = omatick::ChartMode::Intraday;
-    QHash<QString, QVector<omatick::CandleBar>> m_daily;
+    omatick::ChartPeriod m_period = omatick::ChartPeriod::Intraday;
+    omatick::ChartPeriod m_lastCandles = omatick::ChartPeriod::Day;
+    struct Series {
+        QVector<omatick::CandleBar> bars;
+        bool complete = false; // Nothing older exists.
+        quint64 quote = 0;     // The m_quoteVersions the last bar already reflects.
+    };
+    QHash<QString, Series> m_candles; // By seriesKey().
+    // Counts each symbol's regular session quotes. A reply is newer than those
+    // that came before its request, so only later ones may change it.
+    QHash<QString, quint64> m_quoteVersions;
+    QHash<QString, quint64> m_requestVersions; // At the request, by its context.
     QHash<QString, QVector<omatick::IntradayPoint>> m_intraday;
-    QHash<QString, qint64> m_dailyPending; // Asked when, on m_clock.
-    QHash<QString, qint64> m_intradayPending;
-    QHash<QString, qint64> m_dailyRefetched; // When, on m_clock.
+    QHash<QString, qint64> m_pending; // Chart requests by context: when, on m_clock.
+    QTimer m_compare;                 // Until the newest candles are compared.
+    int m_compareMs = 5000;
+    qint64 m_compared = 0;
+    bool m_compareMissed = false; // Put off because the window was hidden.
+    QTimer m_olderRetry;
     std::int64_t m_intradayMinute = 0;       // The last minute asked for.
     quint64 m_chartRevision = 0;
     bool m_chartDirty = false;
@@ -220,7 +262,12 @@ private:
 
     QVariantList m_candidates;
     QString m_hint;
-    QVariantList m_matches; // The watchlist's own.
+    SecurityCatalog m_catalog;
+    QString m_catalogPath;
+    bool m_searchOpen = false;
+    bool m_refreshingCatalog = false;
+    QString m_lastSearchQuery;
+    QVariantList m_matches; // Known without asking the source.
     QStringList m_lookingUp;
     QString m_adding; // The symbol to add once a lookup confirms it.
     QTimer m_lookUp;

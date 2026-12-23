@@ -118,6 +118,18 @@ bool WatchlistModel::remove(const QString &symbol) {
     return true;
 }
 
+bool WatchlistModel::move(const QString &symbol, int offset) {
+    const int from = indexOf(symbol);
+    const int to = from + offset;
+    if (from < 0 || to < 0 || to >= m_rows.size() || offset == 0)
+        return false;
+    // Qt counts the destination before the row is taken out.
+    beginMoveRows({}, from, from, {}, offset > 0 ? to + 1 : to);
+    m_rows.move(from, to);
+    endMoveRows();
+    return true;
+}
+
 void WatchlistModel::applyInfo(const omatick::StaticSecurityInfo &info) {
     const int row = indexOf(info.symbol);
     if (row < 0)

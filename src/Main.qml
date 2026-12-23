@@ -12,14 +12,17 @@ ApplicationWindow {
     minimumHeight: 420
     visible: true
     title: "Omatick"
-    color: theme.background
+    color: paper
     font.pixelSize: theme.textSize
 
     Material.theme: theme.light ? Material.Light : Material.Dark
     Material.accent: theme.accent
-    Material.background: theme.background
+    Material.background: paper
     Material.foreground: theme.foreground
 
+    // One surface for the whole window. This and the candles are the app's own;
+    // whether it is light or dark, the text and the accent follow the theme.
+    readonly property color paper: theme.light ? "#FFFFFF" : "#131313"
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     // Fading the foreground, unlike a theme's muted color, is sure to read on
     // both light and dark backgrounds.
@@ -29,6 +32,23 @@ ApplicationWindow {
     // A binding `backend: backend` on the chart would refer to itself.
     readonly property QtObject source: backend
     readonly property bool connected: backend.connectionState === 2
+    // Being connected isn't the same as this symbol being live.
+    readonly property bool flowing: connected && (backend.selectedSubscribed || !backend.selectedHasQuote)
+    property bool sidebar: true
+    property bool logScale: false
+
+    // The fewest of QML's pixels that are a whole number of the screen's: 5 at
+    // a scale of 1.6, 8 at 1.875.
+    function pixelGrid(ratio) {
+        for (let k = 1; k <= 20; ++k)
+            if (Math.abs(k * ratio - Math.round(k * ratio)) < 1e-3)
+                return k
+        return 1
+    }
+    function move(offset) {
+        backend.moveSelected(offset)
+        list.positionViewAtIndex(backend.watchlist.indexOf(backend.selectedSymbol), ListView.Contain)
+    }
 
     // The left-to-right mark keeps a sign in front of its number, and a percent
     // sign behind it, in a right-to-left window.
@@ -69,42 +89,41 @@ ApplicationWindow {
     Shortcut { sequence: "?"; enabled: !search.visible; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Up"; enabled: !win.busy; onActivated: backend.selectPrevious() }
     Shortcut { sequence: "Down"; enabled: !win.busy; onActivated: backend.selectNext() }
-    Shortcut { sequence: "Space"; enabled: !win.busy; onActivated: backend.toggleChartMode() }
+    Shortcut { sequence: "Space"; enabled: !win.busy; onActivated: backend.toggleIntraday() }
+    Shortcut { sequence: "Alt+Up"; enabled: !win.busy; onActivated: win.move(-1) }
+    Shortcut { sequence: "Alt+Down"; enabled: !win.busy; onActivated: win.move(1) }
+    Shortcut { sequence: "["; enabled: !win.busy; onActivated: win.sidebar = !win.sidebar }
+    Shortcut { sequence: "L"; enabled: !win.busy; onActivated: win.logScale = !win.logScale }
+    Shortcut { sequence: "0"; enabled: !win.busy; onActivated: chart.resetView() }
+    Shortcut { sequence: "1"; enabled: !win.busy; onActivated: backend.setChartPeriod(0) }
+    Shortcut { sequence: "2"; enabled: !win.busy; onActivated: backend.setChartPeriod(1) }
+    Shortcut { sequence: "3"; enabled: !win.busy; onActivated: backend.setChartPeriod(2) }
+    Shortcut { sequence: "4"; enabled: !win.busy; onActivated: backend.setChartPeriod(3) }
+    Shortcut { sequence: "5"; enabled: !win.busy; onActivated: backend.setChartPeriod(4) }
+    Shortcut { sequence: "6"; enabled: !win.busy; onActivated: backend.setChartPeriod(5) }
+    Shortcut { sequence: "7"; enabled: !win.busy; onActivated: backend.setChartPeriod(6) }
     Shortcut { sequence: "R"; enabled: !win.busy; onActivated: backend.retryConnection() }
     Shortcut { sequence: "Delete"; enabled: !win.busy; onActivated: backend.removeSymbol(backend.selectedSymbol) }
     Shortcut { sequence: "Q"; enabled: !win.busy; onActivated: Qt.quit() }
 
-    // A few words side by side, the current one underlined.
-    component Choice: Row {
-        id: choice
-        required property var options
-        required property int current
-        signal picked(int index)
-        spacing: 16
+    // A word to pick, underlined while it is on.
+    component Pick: Label {
+        id: pick
+        required property bool chosen
+        signal picked()
+        color: chosen ? theme.foreground : win.faint
+        bottomPadding: 4
+        Accessible.role: Accessible.Button
+        Accessible.checked: chosen
+        Accessible.onPressAction: picked()
 
-        Repeater {
-            model: choice.options
-            delegate: Label {
-                id: option
-                required property int index
-                required property string modelData
-                readonly property bool chosen: index === choice.current
-                text: modelData
-                color: chosen ? theme.foreground : win.faint
-                bottomPadding: 4
-                Accessible.role: Accessible.RadioButton
-                Accessible.checked: chosen
-                Accessible.onPressAction: choice.picked(index)
-
-                Rectangle {
-                    anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-                    height: 1
-                    color: theme.accent
-                    visible: option.chosen
-                }
-                TapHandler { margin: 6; onTapped: choice.picked(option.index) }
-            }
+        Rectangle {
+            anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+            height: 1
+            color: theme.accent
+            visible: pick.chosen
         }
+        TapHandler { margin: 5; onTapped: pick.picked() }
     }
 
     Item {
@@ -119,6 +138,8 @@ ApplicationWindow {
 
             // The watchlist.
             Item {
+                objectName: "sidebar"
+                visible: win.sidebar
                 Layout.preferredWidth: 244
                 Layout.fillHeight: true
 
@@ -186,7 +207,6 @@ ApplicationWindow {
                         highlight: win.highlight
                         selected: symbol === backend.selectedSymbol
                         onPicked: backend.selectSymbol(symbol)
-                        onRemoved: backend.removeSymbol(symbol)
                     }
 
                     Connections {
@@ -211,6 +231,7 @@ ApplicationWindow {
             }
 
             Rectangle {
+                visible: win.sidebar
                 Layout.preferredWidth: 1
                 Layout.fillHeight: true
                 color: win.line
@@ -218,6 +239,7 @@ ApplicationWindow {
 
             // The selected security.
             ColumnLayout {
+                id: detail
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.margins: 16
@@ -244,11 +266,27 @@ ApplicationWindow {
                         color: win.faint
                     }
                     Item { Layout.fillWidth: true; Layout.preferredWidth: 0 }
-                    Choice {
-                        objectName: "modeChoice"
-                        options: [qsTr("Intraday"), qsTr("Daily")]
-                        current: backend.chartMode
-                        onPicked: index => backend.setChartMode(index)
+                    Row {
+                        objectName: "periods"
+                        spacing: 13
+                        Repeater {
+                            model: [qsTr("Intraday"), "5m", "15m", "60m", qsTr("Day"), qsTr("Week"), qsTr("Month")]
+                            delegate: Pick {
+                                required property int index
+                                required property string modelData
+                                text: modelData
+                                chosen: index === backend.chartPeriod
+                                onPicked: backend.setChartPeriod(index)
+                            }
+                        }
+                        Pick {
+                            objectName: "logScale"
+                            // The intraday chart has no use for it.
+                            opacity: backend.chartPeriod > 0 ? 1 : 0.5
+                            text: "Log"
+                            chosen: win.logScale && backend.chartPeriod > 0
+                            onPicked: win.logScale = !win.logScale
+                        }
                     }
                 }
 
@@ -287,47 +325,14 @@ ApplicationWindow {
                         horizontalAlignment: Text.AlignLeft
                         font.features: ({ "tnum": 1 })
                     }
-                    Rectangle {
-                        Layout.alignment: Qt.AlignVCenter
-                        implicitWidth: 7
-                        implicitHeight: 7
-                        radius: 3.5
-                        // Filled when quotes come in, and an empty ring otherwise.
-                        color: status.flowing ? theme.accent : "transparent"
-                        border.color: status.flowing ? theme.accent : win.faint
-                    }
+                    // Nothing to say while quotes come in.
                     Label {
-                        id: status
                         objectName: "status"
-                        // Being connected isn't the same as this symbol being live.
-                        readonly property bool flowing: win.connected && (backend.selectedSubscribed || !backend.selectedHasQuote)
+                        visible: !win.flowing
                         // The banner has the long version.
-                        text: win.connected && !flowing ? qsTr("Not live")
-                            : win.connected || backend.connectionState === 1 ? backend.statusMessage : qsTr("Offline")
+                        text: win.connected ? qsTr("Not live")
+                            : backend.connectionState === 1 ? backend.statusMessage : qsTr("Offline")
                         color: win.faint
-                        HoverHandler { id: statusHover }
-
-                        // What the account gets in real time. Material's own
-                        // colors can't be read with a custom window color.
-                        ToolTip {
-                            id: packages
-                            visible: statusHover.hovered && backend.quotePackages.length > 0
-                            text: backend.quotePackages.join("\n")
-                            y: status.height + 8
-                            padding: 10
-                            background: Rectangle {
-                                color: theme.background
-                                border.color: win.line
-                                radius: Math.min(4, theme.radius)
-                            }
-                            contentItem: Label {
-                                width: Math.min(implicitWidth, 420)
-                                text: packages.text
-                                textFormat: Text.PlainText
-                                wrapMode: Text.Wrap
-                                lineHeight: 1.25
-                            }
-                        }
                     }
                 }
 
@@ -396,27 +401,64 @@ ApplicationWindow {
                     // What is under the pointer, from the chart's inspectAt().
                     property var cursor: ({ valid: false })
                     function inspect() {
-                        const found = hover.hovered ? chart.inspectAt(hover.point.position.x) : { valid: false }
-                        if (found.valid || cursor.valid)
+                        const found = hover.hovered && !drag.active ? chart.inspectAt(hover.point.position.x) : { valid: false }
+                        // Most moves stay on the same candle, and rebuild nothing.
+                        if (JSON.stringify(found) !== JSON.stringify(cursor))
                             cursor = found
                     }
+
+                    // Starts and ends on whole pixels of the screen, for which
+                    // it gives up less than one step of the grid on each side.
+                    readonly property int grid: win.pixelGrid(chart.pixelRatio)
+                    readonly property real originX: detail.x + x
+                    readonly property real originY: detail.y + y
 
                     // Registered from C++, where qmllint can't see it.
                     // qmllint disable import unresolved-type
                     CandleChartItem {
                         id: chart
                         objectName: "chart"
-                        anchors.fill: parent
+                        x: Math.ceil(chartArea.originX / chartArea.grid) * chartArea.grid - chartArea.originX
+                        y: Math.ceil(chartArea.originY / chartArea.grid) * chartArea.grid - chartArea.originY
+                        width: Math.floor((chartArea.width - x) / chartArea.grid) * chartArea.grid
+                        height: Math.floor((chartArea.height - y) / chartArea.grid) * chartArea.grid
                         backend: win.source
-                        backgroundColor: theme.background
+                        logScale: win.logScale
+                        backgroundColor: win.paper
                         foregroundColor: theme.foreground
                         mutedColor: win.faint
+                        upColor: theme.light ? "#2F2F2F" : "#B5B5B5"
+                        downColor: theme.light ? "#2F2F2F" : "#28579C"
+                        hollowRises: theme.light
                         accentColor: theme.accent
                         accentForegroundColor: theme.accentForeground
                         cornerRadius: Math.min(4, theme.radius)
                         fontFamily: win.font.family
                         labelPixelSize: theme.textSize - 1
                         onDataChanged: chartArea.inspect()
+
+                        HoverHandler {
+                            id: hover
+                            onPointChanged: chartArea.inspect()
+                            onHoveredChanged: chartArea.inspect()
+                        }
+                        WheelHandler {
+                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                            onWheel: event => chart.zoomAt(event.x, event.angleDelta.y / 120)
+                        }
+                        DragHandler {
+                            id: drag
+                            enabled: backend.chartPeriod > 0
+                            target: null
+                            yAxis.enabled: false
+                            property real moved: 0
+                            onActiveChanged: { moved = 0; chartArea.inspect() }
+                            onActiveTranslationChanged: {
+                                chart.pan(activeTranslation.x - moved)
+                                moved = activeTranslation.x
+                            }
+                        }
+                        TapHandler { onDoubleTapped: chart.resetView() }
                     }
                     // qmllint enable import unresolved-type
                     Connections {
@@ -424,27 +466,23 @@ ApplicationWindow {
                         function onChanged() { chart.update() }
                     }
 
-                    HoverHandler {
-                        id: hover
-                        onPointChanged: chartArea.inspect()
-                        onHoveredChanged: chartArea.inspect()
-                    }
-
                     // The crosshair is its own items, so it never repaints the chart.
                     Rectangle {
                         objectName: "crosshair"
                         visible: chartArea.cursor.valid
-                        x: visible ? Math.floor(chartArea.cursor.snapX) : 0
-                        width: 1
-                        height: visible ? chartArea.height - theme.textSize - 8 : 0
-                        color: Qt.alpha(theme.foreground, 0.35)
+                        x: visible ? chart.x + Math.floor(chartArea.cursor.snapX * chart.pixelRatio) / chart.pixelRatio : 0
+                        y: chart.y
+                        width: 1 / chart.pixelRatio
+                        height: visible ? chart.height - theme.textSize - 8 : 0
+                        color: Qt.alpha(theme.foreground, 0.45)
                     }
                     Rectangle {
                         visible: chartArea.cursor.valid
-                        y: visible ? Math.floor(chartArea.cursor.snapY) : 0
+                        x: chart.x
+                        y: visible ? chart.y + Math.floor(chartArea.cursor.snapY * chart.pixelRatio) / chart.pixelRatio : 0
                         width: visible ? chartArea.cursor.plotRight : 0
-                        height: 1
-                        color: Qt.alpha(theme.foreground, 0.35)
+                        height: 1 / chart.pixelRatio
+                        color: Qt.alpha(theme.foreground, 0.45)
                     }
 
                     Rectangle {
@@ -457,7 +495,7 @@ ApplicationWindow {
                             const price = value => win.number(value, chart.priceDecimals)
                             const change = [qsTr("Change"), at.hasChange ? win.percent(at.changePercent) : "—", win.changeColor(at.changePercent)]
                             const volume = [qsTr("Volume"), win.compact(at.volume)]
-                            if (chart.chartMode === 1)
+                            if (chart.period > 0)
                                 return [[qsTr("Open"), price(at.open)], [qsTr("High"), price(at.high)], [qsTr("Low"), price(at.low)],
                                         [qsTr("Close"), price(at.close)], change, volume]
                             const average = at.avgPrice > 0 ? [[qsTr("Average"), price(at.avgPrice)]] : []
@@ -469,7 +507,7 @@ ApplicationWindow {
                         y: 8
                         width: readout.implicitWidth + 20
                         height: readout.implicitHeight + 16
-                        color: Qt.alpha(theme.background, 0.92)
+                        color: Qt.alpha(win.paper, 0.92)
                         border.color: win.line
                         radius: Math.min(4, theme.radius)
 
@@ -517,6 +555,7 @@ ApplicationWindow {
         rightToLeft: win.rightToLeft
         faint: win.faint
         highlight: win.highlight
+        paper: win.paper
         tags: win.tag
     }
 
@@ -530,7 +569,7 @@ ApplicationWindow {
         // Material dims a dark window with a light gray.
         Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.45) }
         background: Rectangle {
-            color: theme.background
+            color: win.paper
             border.color: win.line
             radius: theme.radius
         }
@@ -546,7 +585,12 @@ ApplicationWindow {
                 model: [
                     { keys: "/  Ctrl+K", action: qsTr("Search or add a symbol") },
                     { keys: "↑  ↓", action: qsTr("Previous or next symbol") },
-                    { keys: "Space", action: qsTr("Switch between intraday and daily") },
+                    { keys: "Space", action: qsTr("Switch between intraday and candles") },
+                    { keys: "1 – 7", action: qsTr("Intraday, 5m, 15m, 60m, day, week, month") },
+                    { keys: "L", action: qsTr("Logarithmic price axis") },
+                    { keys: "0", action: qsTr("Back to the latest candles") },
+                    { keys: "[", action: qsTr("Show or hide the watchlist") },
+                    { keys: "Alt+↑  Alt+↓", action: qsTr("Move the symbol up or down") },
                     { keys: "Delete", action: qsTr("Remove the symbol from the list") },
                     { keys: "R", action: qsTr("Connect again") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
@@ -558,7 +602,7 @@ ApplicationWindow {
                     spacing: 24
 
                     Label {
-                        Layout.preferredWidth: theme.textSize * 6
+                        Layout.preferredWidth: theme.textSize * 8
                         text: shortcutRow.modelData.keys
                         color: theme.accent
                         font.bold: true
@@ -566,6 +610,28 @@ ApplicationWindow {
                     }
                     Label { text: shortcutRow.modelData.action }
                 }
+            }
+
+            // What the account gets in real time, in Longbridge's words.
+            Label {
+                Layout.topMargin: 12
+                visible: backend.quotePackages.length > 0
+                text: qsTr("Realtime quotes")
+                color: win.faint
+                font.bold: true
+                horizontalAlignment: Text.AlignLeft
+            }
+            Label {
+                objectName: "quotePackages"
+                Layout.fillWidth: true
+                Layout.preferredWidth: theme.textSize * 32
+                visible: backend.quotePackages.length > 0
+                text: backend.quotePackages.join("\n")
+                textFormat: Text.PlainText
+                color: win.faint
+                wrapMode: Text.Wrap
+                lineHeight: 1.25
+                horizontalAlignment: Text.AlignLeft
             }
         }
     }

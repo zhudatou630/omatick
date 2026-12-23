@@ -7,7 +7,9 @@
 #include <QJsonObject>
 #include <QSaveFile>
 #include <algorithm>
+#include <tuple>
 
+#include "candleseries.h"
 #include "symbolresolver.h"
 
 using namespace omatick;
@@ -16,9 +18,9 @@ namespace {
 
 constexpr int activeRefreshMs = 200;
 constexpr int inactiveRefreshMs = 500;
-// A daily chart the exchange hasn't started a new bar for is asked for again
-// at most this often.
-constexpr qint64 dailyRefetchMs = 60000;
+constexpr int fullCount = 1000;
+// The last closed bar, to see that ours still join up, and the current one.
+constexpr int compareCount = 2;
 // A chart request unanswered for this long is taken for lost.
 constexpr qint64 lostRequestMs = 15000;
 
@@ -27,10 +29,14 @@ constexpr qint64 lostRequestMs = 15000;
 Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QString &legacyWatchlist, QObject *parent)
     : QObject(parent), m_source(source), m_dataDirectory(dataDirectory) {
     m_clock.start();
-    for (QTimer *timer : {&m_refreshCloses, &m_resubscribe, &m_chartFetch, &m_chartRefresh, &m_idle, &m_probeTimeout, &m_lookUp})
+    for (QTimer *timer : {&m_refreshCloses, &m_resubscribe, &m_chartFetch, &m_chartRefresh, &m_compare, &m_olderRetry, &m_idle, &m_probeTimeout, &m_lookUp})
         timer->setSingleShot(true);
     setDebounceInterval(300);
     setProbeIntervals(30000, 5000);
+    setCandleIntervals(5000, 5000);
+    connect(&m_compare, &QTimer::timeout, this, &Backend::compareCandles);
+    // The chart asks again if it still shows the oldest candles.
+    connect(&m_olderRetry, &QTimer::timeout, this, &Backend::showChart);
     connect(&m_chartFetch, &QTimer::timeout, this, &Backend::requestChart);
     connect(&m_chartRefresh, &QTimer::timeout, this, &Backend::showChart);
     connect(&m_idle, &QTimer::timeout, this, &Backend::probe);
@@ -57,10 +63,14 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
         connect(m_source, &QuoteSource::quotesReceived, this, &Backend::onQuotes);
         connect(m_source, &QuoteSource::quotePushed, this, &Backend::onPush);
         connect(m_source, &QuoteSource::staticInfoReceived, this, &Backend::onStaticInfo);
-        connect(m_source, &QuoteSource::dailyCandlesReceived, this, &Backend::onDailyCandles);
+        connect(m_source, &QuoteSource::candlesReceived, this, &Backend::onCandles);
+        connect(m_source, &QuoteSource::historyCandlesReceived, this, &Backend::onHistoryCandles);
         connect(m_source, &QuoteSource::intradayReceived, this, &Backend::onIntraday);
+        connect(m_source, &QuoteSource::securityCatalogReady, this, &Backend::onCatalogReady);
         connect(m_source, &QuoteSource::requestFailed, this, &Backend::onRequestFailed);
     }
+    if (!m_dataDirectory.isEmpty())
+        m_catalogPath = m_dataDirectory + "/catalog.tsv";
     loadWatchlist(legacyWatchlist.isEmpty() ? m_dataDirectory + "/watchlist.json" : legacyWatchlist);
     m_selected = m_watchlist.symbols().value(0);
 }
@@ -142,8 +152,9 @@ void Backend::onSourceState(ConnectionState state, const QString &message) {
     m_subscribeTries = 0;
     m_resubscribe.stop();
     m_watchlist.setSubscribed(m_watchlist.symbols(), false);
-    m_dailyPending.clear();
-    m_intradayPending.clear();
+    m_pending.clear();
+    m_refreshingCatalog = false;
+    m_compare.stop();
     m_probeTimeout.stop();
     m_idle.stop();
     setState(state);
@@ -159,9 +170,11 @@ void Backend::onSourceState(ConnectionState state, const QString &message) {
     }
     m_lastHeard = m_clock.elapsed();
     scheduleProbe();
-    reloadCharts();
+    reloadChart();
     if (!m_lookingUp.isEmpty())
         lookUp();
+    if (m_searchOpen)
+        refreshCatalog();
 }
 
 void Backend::subscribe(const QStringList &symbols) {
@@ -236,9 +249,8 @@ void Backend::heardFromSource() {
         return;
     setState(ConnectionState::Connected);
     setError({});
-    m_dailyPending.clear();
-    m_intradayPending.clear();
-    reloadCharts();
+    m_pending.clear();
+    reloadChart();
 }
 
 void Backend::onRequestFailed(const QString &context, const QString &message) {
@@ -268,10 +280,15 @@ void Backend::onRequestFailed(const QString &context, const QString &message) {
             symbols = symbols.mid(0, 3) << "…";
         setError(tr("No live prices for %1: %2").arg(symbols.join(", "), message), "subscribe");
         return;
-    } else if (context.startsWith("dailyCandles:")) {
-        m_dailyPending.remove(detail);
-    } else if (context.startsWith("intraday:")) {
-        m_intradayPending.remove(detail);
+    } else if (context.startsWith("history:")) {
+        m_pending.remove(context);
+        m_olderRetry.start();
+        return;
+    } else {
+        m_pending.remove(context);
+        // Comparing goes on with the next push, so one miss isn't worth a word.
+        if (context.startsWith("candles:") && context.endsWith(":" + QString::number(compareCount)))
+            return;
     }
     setError(message, context);
 }
@@ -282,13 +299,28 @@ void Backend::onQuotes(const QVector<QuoteSnapshot> &quotes) {
     heardFromSource();
     clearError("quotes");
     for (const QuoteSnapshot &quote : quotes) {
+        const QuoteSnapshot before = m_watchlist.quote(quote.symbol);
         m_watchlist.applySnapshot(quote);
+        countQuote(before);
         // Still unknown when the snapshot was from the day before.
         if (m_watchlist.quote(quote.symbol).prevClose > 0)
             m_staleClose.remove(quote.symbol);
-        updateDailyTail(quote.symbol);
     }
+    if (updateCandleTail())
+        chartChanged();
     refreshStaleCloses();
+}
+
+// Counts what the row has now if its regular session moved on. Times are whole
+// seconds, so within one it is the content that tells.
+void Backend::countQuote(const QuoteSnapshot &before) {
+    const QuoteSnapshot now = m_watchlist.quote(before.symbol);
+    const auto content = [](const QuoteSnapshot &q) {
+        return std::tuple(q.lastPrice, q.openPrice, q.highPrice, q.lowPrice, q.volume, q.turnover);
+    };
+    if (now.hasValidQuote
+        && (now.timestamp > before.timestamp || (now.timestamp == before.timestamp && content(now) != content(before))))
+        ++m_quoteVersions[now.symbol];
 }
 
 void Backend::refreshStaleCloses() {
@@ -306,16 +338,23 @@ void Backend::onPush(const QuoteSnapshot &push) {
     m_watchlist.applyPush(push);
     if (push.session != TradeSession::Regular || push.timestamp < before.timestamp)
         return;
+    countQuote(before);
 
-    if (before.prevClose > 0 && m_watchlist.quote(push.symbol).prevClose <= 0) {
-        // Every symbol opens at once, so gather them into one request.
+    // Unknown on a new day, or since the first snapshot failed. Every symbol
+    // opens at once, so they are gathered into one request; one that is waiting
+    // already doesn't bring the next try forward.
+    if (m_watchlist.quote(push.symbol).prevClose <= 0 && !m_staleClose.contains(push.symbol)) {
         m_staleClose << push.symbol;
-        if (!m_refreshCloses.isActive())
+        if (!m_refreshCloses.isActive() || m_refreshCloses.remainingTime() > 200)
             m_refreshCloses.start(200);
     }
-    updateDailyTail(push.symbol);
-    if (push.symbol == m_selected)
-        updateIntradayTail(push.timestamp);
+    if (push.symbol != m_selected)
+        return;
+    if (updateCandleTail())
+        chartChanged();
+    if (candles() && !m_compare.isActive())
+        m_compare.start(int(std::clamp<qint64>(m_compared + m_compareMs - m_clock.elapsed(), 0, m_compareMs)));
+    updateIntradayTail(push.timestamp);
 }
 
 void Backend::onStaticInfo(const QVector<StaticSecurityInfo> &infos, quint64 request) {
@@ -418,8 +457,14 @@ void Backend::selectSymbol(const QString &symbol) {
     m_intradayMinute = 0;
     emit selectedSymbolChanged();
     emit selectedQuoteChanged();
+    updateCandleTail();
     showChart();
     m_chartFetch.start();
+}
+
+void Backend::moveSelected(int offset) {
+    if (m_watchlist.move(m_selected, offset))
+        saveWatchlist();
 }
 
 void Backend::selectOffset(int offset) {
@@ -434,7 +479,7 @@ void Backend::removeSymbol(const QString &symbol) {
         return;
     m_watchlist.remove(symbol);
     saveWatchlist();
-    m_daily.remove(symbol);
+    m_candles.removeIf([&](const auto &series) { return series.key().startsWith("history:" + symbol + ":"); });
     m_intraday.remove(symbol);
     m_staleClose.remove(symbol);
     if (m_subscribed.remove(symbol) && online())
@@ -461,6 +506,8 @@ void Backend::addSymbol(const SymbolCandidate &found) {
         saveWatchlist();
         if (online()) {
             m_source->fetchQuotes({found.symbol});
+            if (found.board.isEmpty()) // From the catalog, which has only names.
+                m_source->fetchStaticInfo({found.symbol});
             if (!m_subscribing.contains(found.symbol))
                 subscribe({found.symbol});
         }
@@ -489,22 +536,78 @@ void Backend::showSearch(const QVariantList &found, const QString &hint) {
     setSearch(all, hint);
 }
 
+void Backend::openSearch() {
+    m_searchOpen = true;
+    if (!m_catalogPath.isEmpty())
+        m_catalog.loadFromFile(m_catalogPath);
+    refreshCatalog();
+}
+
+void Backend::closeSearch() {
+    m_searchOpen = false;
+    querySymbolInput({});
+    m_catalog.unload();
+}
+
+void Backend::refreshCatalog() {
+    if (!online() || m_refreshingCatalog || m_catalogPath.isEmpty()
+        || (m_catalog.isLoaded() && !m_catalog.needsRefresh(QDateTime::currentSecsSinceEpoch(), 7 * 86400)))
+        return;
+    m_refreshingCatalog = true;
+    m_source->fetchSecurityCatalog(m_catalogPath);
+}
+
+void Backend::onCatalogReady(bool ok) {
+    m_refreshingCatalog = false;
+    if (!m_searchOpen)
+        return;
+    if (ok)
+        m_catalog.loadFromFile(m_catalogPath);
+    // A symbol that is being added already needs no other answer.
+    if (!m_lastSearchQuery.isEmpty() && m_adding.isEmpty())
+        querySymbolInput(m_lastSearchQuery);
+}
+
 void Backend::querySymbolInput(const QString &input) {
     const SymbolResolver::Result result = SymbolResolver::resolve(input);
     ++m_query;
     m_adding.clear();
     m_lookingUp = result.symbols;
     m_matches.clear();
+    m_lastSearchQuery = input;
     const QString text = input.trimmed();
-    for (const QString &symbol : m_watchlist.symbols()) {
+    const QStringList listed = m_watchlist.symbols();
+    QSet<QString> matched;
+    for (const SymbolCandidate &found : m_catalog.search(text, {listed.begin(), listed.end()}, 25)) {
+        matched << found.symbol;
+        m_matches << QVariantMap{{"symbol", found.symbol}, {"name", found.name}, {"board", found.board},
+                                 {"isIndex", m_watchlist.value(found.symbol, WatchlistModel::IsIndexRole).toBool()},
+                                 {"listed", listed.contains(found.symbol)}};
+    }
+    // Letters are as likely initials as a ticker, so once they found something
+    // that is the answer. A code that isn't there may still exist: a warrant,
+    // which the catalog leaves out, or a listing newer than it.
+    const bool isCode = std::any_of(text.begin(), text.end(), [](QChar c) { return c.isDigit() || c == '.'; });
+    if (!matched.isEmpty())
+        m_lookingUp.removeIf([&](const QString &symbol) { return !isCode || matched.contains(symbol); });
+    for (const QString &symbol : listed) {
         const QString name = m_watchlist.value(symbol, WatchlistModel::NameRole).toString();
-        if (!text.isEmpty() && (symbol.contains(text, Qt::CaseInsensitive) || name.contains(text, Qt::CaseInsensitive)))
+        if (!text.isEmpty() && !matched.contains(symbol) && (symbol.contains(text, Qt::CaseInsensitive) || name.contains(text, Qt::CaseInsensitive)))
             m_matches << QVariantMap{{"symbol", symbol}, {"name", name}, {"board", QString()},
                                      {"isIndex", m_watchlist.value(symbol, WatchlistModel::IsIndexRole)}, {"listed", true}};
     }
     if (m_lookingUp.isEmpty()) {
         m_lookUp.stop();
-        showSearch({}, m_matches.isEmpty() ? result.error : QString());
+        QString hint = result.error;
+        if (!result.beijing && !text.isEmpty()) {
+            if (!m_matches.isEmpty())
+                hint.clear();
+            else if (m_catalog.isLoaded())
+                hint = tr("No security found for %1").arg(text);
+            else if (m_refreshingCatalog)
+                hint = tr("The list of securities is still loading…");
+        }
+        showSearch({}, hint);
         return;
     }
     showSearch({}, online() ? tr("Looking up %1…").arg(m_lookingUp.join(" / ")) : statusMessage());
@@ -517,6 +620,14 @@ void Backend::lookUp() {
 }
 
 void Backend::addAndSelectSymbol(const QString &input) {
+    // A candidate is a symbol as it is, even one nobody could type.
+    for (const QVariant &candidate : std::as_const(m_candidates)) {
+        const QVariantMap found = candidate.toMap();
+        if (found["symbol"] == input) {
+            addSymbol({input, found["name"].toString(), found["board"].toString(), found["isIndex"].toBool()});
+            return;
+        }
+    }
     const QStringList symbols = SymbolResolver::resolve(input).symbols;
     if (symbols.size() == 1) {
         const QString symbol = symbols.first();
@@ -541,76 +652,141 @@ void Backend::addAndSelectSymbol(const QString &input) {
 
 // ---- Charts ----
 
-void Backend::setChartMode(int mode) {
-    const ChartMode next = mode == int(ChartMode::Daily) ? ChartMode::Daily : ChartMode::Intraday;
-    if (m_chartMode == next)
+void Backend::setChartPeriod(int period) {
+    if (period == int(m_period) || period < int(ChartPeriod::Intraday) || period > int(ChartPeriod::Month))
         return;
-    m_chartMode = next;
-    emit chartModeChanged();
+    m_period = ChartPeriod(period);
+    if (candles())
+        m_lastCandles = m_period;
+    emit chartPeriodChanged();
+    updateCandleTail();
     showChart();
     if (!m_chartFetch.isActive())
         requestChart();
 }
 
-void Backend::toggleChartMode() {
-    setChartMode(int(m_chartMode == ChartMode::Daily ? ChartMode::Intraday : ChartMode::Daily));
+void Backend::toggleIntraday() {
+    setChartPeriod(int(candles() ? ChartPeriod::Intraday : m_lastCandles));
 }
 
 void Backend::requestChart() {
     if (!online() || m_selected.isEmpty())
         return;
-    if (m_chartMode == ChartMode::Intraday)
+    if (candles())
+        compareCandles(); // What is loaded may have waited unseen for hours.
+    else
         fetchIntraday(m_selected);
-    else if (!m_daily.contains(m_selected))
-        fetchDaily(m_selected);
 }
 
-// After a gap in the connection no loaded chart is current. The one on screen
-// stays until its replacement arrives.
-void Backend::reloadCharts() {
-    const QVector<CandleBar> shown = m_daily.value(m_selected);
-    m_daily.clear();
-    requestChart();
-    if (m_chartMode == ChartMode::Daily && !shown.isEmpty())
-        m_daily[m_selected] = shown;
+// After a gap in the connection the shown chart may lack more than its end. It
+// stays until the reply is joined to it; the others are compared when shown.
+void Backend::reloadChart() {
+    if (candles() && !m_selected.isEmpty())
+        fetchCandles(m_selected, m_period, fullCount);
+    else
+        requestChart();
 }
 
-// Notes a request as under way, or returns false when one already is.
-bool Backend::claim(QHash<QString, qint64> &pending, const QString &symbol) {
+bool Backend::claim(const QString &context) {
     const qint64 now = m_clock.elapsed();
-    const auto asked = pending.constFind(symbol);
-    if (asked != pending.constEnd() && now - *asked < lostRequestMs)
+    const auto asked = m_pending.constFind(context);
+    if (asked != m_pending.constEnd() && now - *asked < lostRequestMs)
         return false;
-    pending[symbol] = now;
+    m_pending[context] = now;
     return true;
 }
 
-void Backend::fetchDaily(const QString &symbol) {
-    if (claim(m_dailyPending, symbol))
-        m_source->fetchDailyCandles(symbol);
+bool Backend::fetchCandles(const QString &symbol, ChartPeriod period, int count) {
+    const QString context = QuoteSource::candlesContext(symbol, period, count);
+    if (!claim(context))
+        return false;
+    m_requestVersions[context] = m_quoteVersions.value(symbol);
+    if (symbol == m_selected && period == m_period)
+        m_compared = m_clock.elapsed();
+    m_source->fetchCandles(symbol, period, count);
+    return true;
 }
 
 bool Backend::fetchIntraday(const QString &symbol) {
-    if (!claim(m_intradayPending, symbol))
+    if (!claim("intraday:" + symbol))
         return false;
     m_source->fetchIntraday(symbol);
     return true;
 }
 
-void Backend::onDailyCandles(const QString &symbol, const QVector<CandleBar> &bars) {
-    m_dailyPending.remove(symbol);
-    clearError("dailyCandles:" + symbol);
+// Quotes give the current bar its prices, but not its volume or what a
+// skipped push would have said, and never start a new bar.
+void Backend::compareCandles() {
+    m_compareMissed = !m_windowVisible;
+    if (!online() || !candles() || m_selected.isEmpty() || !m_windowVisible || m_chartFetch.isActive())
+        return;
+    fetchCandles(m_selected, m_period, currentCandles().isEmpty() ? fullCount : compareCount);
+}
+
+void Backend::onCandles(const QString &symbol, ChartPeriod period, int count, const QVector<CandleBar> &bars) {
+    const QString context = QuoteSource::candlesContext(symbol, period, count);
+    m_pending.remove(context);
+    clearError(context);
+    const quint64 requested = m_requestVersions.take(context);
     if (m_watchlist.indexOf(symbol) < 0)
         return;
-    m_daily[symbol] = bars;
-    // Pushes may have come in while the request was under way.
-    updateDailyTail(symbol);
-    if (symbol == m_selected && m_chartMode == ChartMode::Daily)
+    Series &series = m_candles[seriesKey(symbol, period)];
+    const QVector<CandleBar> before = series.bars;
+    if (!candles::splice(series.bars, bars)) {
+        if (count == compareCount) {
+            fetchCandles(symbol, period, fullCount);
+            return;
+        }
+        // Even the whole reply doesn't join: a gap, or prices were adjusted,
+        // which makes the older bars wrong. They are loaded again when shown.
+        series = {bars, false};
+    }
+    series.quote = requested;
+    if (symbol != m_selected || period != m_period)
+        return;
+    updateCandleTail(); // For pushes that came in while the request was under way.
+    if (count != compareCount)
+        showChart();
+    else if (series.bars != before)
+        chartChanged();
+}
+
+void Backend::loadOlderCandles() {
+    const auto series = m_candles.constFind(seriesKey());
+    if (!online() || !candles() || series == m_candles.constEnd() || series->bars.isEmpty() || series->complete
+        || m_olderRetry.isActive() || !claim(QuoteSource::historyContext(m_selected, m_period)))
+        return;
+    m_source->fetchHistoryCandlesBefore(m_selected, m_period, series->bars.first().timestamp, fullCount);
+}
+
+void Backend::onHistoryCandles(const QString &symbol, ChartPeriod period, qint64 oldest, const QVector<CandleBar> &bars) {
+    m_pending.remove(QuoteSource::historyContext(symbol, period));
+    const auto series = m_candles.find(seriesKey(symbol, period));
+    if (series == m_candles.end() || series->bars.isEmpty() || series->bars.first().timestamp != oldest)
+        return;
+    const qsizetype before = series->bars.size();
+    if (!candles::prepend(series->bars, bars)) {
+        fetchCandles(symbol, period, fullCount); // Adjusted since; start over.
+        return;
+    }
+    series->complete = series->bars.size() == before;
+    if (!series->complete && symbol == m_selected && period == m_period)
         showChart();
 }
 
+// Moves the shown chart's last candle to the selected symbol's quote.
+bool Backend::updateCandleTail() {
+    const auto series = m_candles.find(seriesKey());
+    const quint64 version = m_quoteVersions.value(m_selected);
+    // A quote the bars already reflect may be older than what the server sent.
+    if (!candles() || series == m_candles.end() || !m_subscribed.contains(m_selected) || version <= series->quote)
+        return false;
+    series->quote = version;
+    return candles::applyQuote(series->bars, m_selected, m_period, m_watchlist.quote(m_selected));
+}
+
 void Backend::onIntraday(const QString &symbol, const QVector<IntradayPoint> &points) {
-    m_intradayPending.remove(symbol);
+    m_pending.remove("intraday:" + symbol);
     clearError("intraday:" + symbol);
     if (m_watchlist.indexOf(symbol) < 0)
         return;
@@ -619,44 +795,8 @@ void Backend::onIntraday(const QString &symbol, const QVector<IntradayPoint> &po
     if (!known.isEmpty() && (points.isEmpty() || points.last().timestamp < known.last().timestamp))
         return;
     m_intraday[symbol] = points;
-    if (symbol == m_selected && m_chartMode == ChartMode::Intraday)
+    if (symbol == m_selected && !candles())
         showChart();
-}
-
-// Keeps a loaded daily chart's last bar equal to the regular session's quote,
-// and loads the chart again when the quote is from a later day.
-void Backend::updateDailyTail(const QString &symbol) {
-    const auto daily = m_daily.find(symbol);
-    const QuoteSnapshot quote = m_watchlist.quote(symbol);
-    // Before the open the exchange already sends quotes, without an open price.
-    if (daily == m_daily.end() || daily->isEmpty() || !quote.hasValidQuote || quote.openPrice <= 0
-        || quote.highPrice <= 0 || quote.lowPrice <= 0)
-        return;
-
-    CandleBar &last = daily->last();
-    const QDate barDay = SymbolResolver::exchangeDate(symbol, last.timestamp);
-    const QDate quoteDay = SymbolResolver::exchangeDate(symbol, quote.timestamp);
-    if (quoteDay == barDay) {
-        const CandleBar next{last.timestamp, quote.openPrice, quote.highPrice, quote.lowPrice,
-                             quote.lastPrice, quote.volume, quote.turnover};
-        if (last == next)
-            return;
-        last = next;
-        if (symbol == m_selected && m_chartMode == ChartMode::Daily)
-            chartChanged();
-    } else if (quoteDay > barDay) {
-        if (symbol != m_selected || m_chartMode != ChartMode::Daily) {
-            m_daily.erase(daily); // Loaded again when it is next shown.
-            return;
-        }
-        const qint64 now = m_clock.elapsed();
-        const auto asked = m_dailyRefetched.constFind(symbol);
-        if (asked != m_dailyRefetched.constEnd() && now - *asked < dailyRefetchMs)
-            return;
-        m_dailyRefetched[symbol] = now;
-        if (online())
-            fetchDaily(symbol);
-    }
 }
 
 // A new minute has its own point, which the server makes. A chart that failed
@@ -664,7 +804,7 @@ void Backend::updateDailyTail(const QString &symbol) {
 void Backend::updateIntradayTail(std::int64_t timestamp) {
     const std::int64_t minute = timestamp / 60;
     const QVector<IntradayPoint> points = currentIntraday();
-    if (m_chartMode != ChartMode::Intraday || !online() || m_chartFetch.isActive() || minute <= m_intradayMinute
+    if (candles() || !online() || m_chartFetch.isActive() || minute <= m_intradayMinute
         || (!points.isEmpty() && minute <= points.last().timestamp / 60))
         return;
     if (fetchIntraday(m_selected))
@@ -679,6 +819,8 @@ void Backend::setWindowState(bool visible, bool active) {
         m_chartRefresh.stop();
     else if (shown && m_chartDirty)
         showChart();
+    if (shown && m_compareMissed)
+        compareCandles();
     scheduleProbe();
 }
 

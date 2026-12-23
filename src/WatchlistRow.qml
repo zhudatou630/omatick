@@ -19,7 +19,6 @@ Rectangle {
     required property bool selected
 
     signal picked()
-    signal removed()
 
     implicitHeight: lines.implicitHeight + 14
     radius: Math.min(4, theme.radius)
@@ -56,27 +55,6 @@ Rectangle {
                 font.pixelSize: theme.textSize + 1
             }
             Label {
-                objectName: "removeButton"
-                // Always there and only seen on hover, so the row never moves.
-                opacity: hover.hovered ? 1 : 0
-                text: "×"
-                color: row.faint
-                font.pixelSize: theme.textSize + 3
-                Layout.preferredHeight: priceLabel.implicitHeight
-                verticalAlignment: Text.AlignVCenter
-                Accessible.role: Accessible.Button
-                Accessible.name: qsTr("Remove from the list")
-                Accessible.onPressAction: row.removed()
-
-                MouseArea {
-                    anchors.fill: parent
-                    anchors.margins: -5
-                    enabled: hover.hovered
-                    onClicked: row.removed()
-                }
-            }
-            Label {
-                id: priceLabel
                 text: row.price
                 font.pixelSize: theme.textSize + 1
                 font.features: ({ "tnum": 1 })

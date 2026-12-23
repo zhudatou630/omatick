@@ -12,6 +12,7 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QUrl>
 
@@ -63,7 +64,7 @@ int main(int argc, char *argv[]) {
     Theme theme;
 
     // A screenshot shows made-up quotes, and with them the watchlist stays in
-    // memory, so neither the network nor the user's own list is touched.
+    // a temporary directory, so neither the network nor the user's own is touched.
     // OMATICK_FAKE_SCENARIO is a FakeQuoteSource::Scenario by number.
     const bool fake = qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT") || app.arguments().contains("--fake");
     std::unique_ptr<QuoteSource> source;
@@ -71,8 +72,9 @@ int main(int argc, char *argv[]) {
         source = std::make_unique<FakeQuoteSource>(FakeQuoteSource::Scenario(qEnvironmentVariableIntValue("OMATICK_FAKE_SCENARIO")));
     else
         source = std::make_unique<LongbridgeQuoteSource>();
+    const QTemporaryDir temporary;
     Backend backend(source.get(),
-                    fake ? QString() : QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/omatick");
+                    fake ? temporary.path() : QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/omatick");
     QObject::connect(&translator, &Translator::changed, &backend, &Backend::retranslate);
 
     QQmlApplicationEngine engine;

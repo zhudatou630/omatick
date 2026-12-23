@@ -1,7 +1,7 @@
 #pragma once
 
 #include <QCoreApplication>
-#include <QDate>
+#include <QDateTime>
 #include <QStringList>
 
 #include "markettypes.h"
@@ -14,6 +14,7 @@ public:
     struct Result {
         QStringList symbols; // Two when the code exists in both Shanghai and Shenzhen.
         QString error;       // Set when the input can't be a supported symbol.
+        bool beijing = false; // It is one, of an exchange Longbridge doesn't have.
     };
     static Result resolve(const QString &input);
 
@@ -24,6 +25,7 @@ public:
     static QByteArray timeZoneId(const QString &symbol);
     // How many decimals the exchange quotes a price with.
     static int priceDecimals(const QString &symbol, double price);
-    // The day a Unix time falls on at the symbol's exchange.
+    // A Unix time on the clock at the symbol's exchange, and the day it falls on.
+    static QDateTime exchangeTime(const QString &symbol, std::int64_t timestamp);
     static QDate exchangeDate(const QString &symbol, std::int64_t timestamp);
 };

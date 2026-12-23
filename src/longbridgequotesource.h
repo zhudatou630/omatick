@@ -33,18 +33,24 @@ public:
     void unsubscribeQuotes(const QStringList &symbols) override;
     void fetchQuotes(const QStringList &symbols) override;
     void fetchStaticInfo(const QStringList &symbols, quint64 request = 0) override;
-    void fetchDailyCandles(const QString &symbol, int count = 1000) override;
+    void fetchCandles(const QString &symbol, omatick::ChartPeriod period, int count) override;
+    void fetchHistoryCandlesBefore(const QString &symbol, omatick::ChartPeriod period, qint64 oldest,
+                                   int count = 1000) override;
     void fetchIntraday(const QString &symbol) override;
+    void fetchSecurityCatalog(const QString &cachePath) override;
 
 private:
     struct DispatchGuard;
     struct Failure;
+    struct CatalogFetch;
     template <typename F> static void post(const std::shared_ptr<DispatchGuard> &guard, F call);
     template <typename T, typename F> auto reply(const QString &context, F deliver);
 
     void open();
     void close();
     void fetchQuotePackages();
+    void fetchNextMarket(const std::shared_ptr<CatalogFetch> &fetch);
+    void onCatalogDone(bool ok, int entryCount, const QString &message);
     void onOpenFailed(const Failure &failure);
     void fail(const QString &context, const QString &message);
     QString redacted(QString message) const;
@@ -56,4 +62,5 @@ private:
     std::optional<longbridge::quote::QuoteContext> m_context;
     QTimer m_retry;
     int m_failures = 0;
+    bool m_fetchingCatalog = false;
 };

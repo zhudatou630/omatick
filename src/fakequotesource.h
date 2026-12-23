@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <functional>
 
 #include "quotesource.h"
@@ -27,15 +28,22 @@ public:
     void unsubscribeQuotes(const QStringList &symbols) override;
     void fetchQuotes(const QStringList &symbols) override;
     void fetchStaticInfo(const QStringList &symbols, quint64 request = 0) override;
-    void fetchDailyCandles(const QString &symbol, int count = 1000) override;
+    void fetchCandles(const QString &symbol, omatick::ChartPeriod period, int count) override;
+    void fetchHistoryCandlesBefore(const QString &symbol, omatick::ChartPeriod period, qint64 oldest,
+                                   int count = 1000) override;
     void fetchIntraday(const QString &symbol) override;
+    void fetchSecurityCatalog(const QString &cachePath) override;
 
     // Takes effect at the next connect.
     void setScenario(Scenario scenario) { m_scenario = scenario; }
     // Offline, requests go unanswered, as when the network drops.
     void setOffline(bool offline) { m_offline = offline; }
     void setFailNextFetch(bool fail) { m_failNextFetch = fail; }
+    void setFailCatalog(bool fail) { m_failCatalog = fail; }
     void emitPush(const omatick::QuoteSnapshot &quote) { emit quotePushed(quote); }
+    // Every bar there is of a symbol, for tests to change. A request gets at
+    // most the newest 120 of those it asks for.
+    QVector<omatick::CandleBar> &candles(const QString &symbol, omatick::ChartPeriod period);
     // What fetchQuotes answers for a symbol.
     omatick::QuoteSnapshot snapshot(const QString &symbol) const;
 
@@ -47,9 +55,11 @@ public:
 
     // Every request so far, for tests to check.
     QList<QStringList> quoteRequests;
-    QStringList dailyRequests;
+    QStringList candleRequests; // By their contexts.
+    QStringList historyRequests;
     QStringList intradayRequests;
     QStringList subscribed;
+    int catalogRequests = 0;
 
 private:
     // Answers from the event loop, as a real source does.
@@ -59,5 +69,7 @@ private:
     bool m_offline = false;
     bool m_failNextFetch = false;
     bool m_holdStaticInfo = false;
+    bool m_failCatalog = false;
     QList<std::function<void()>> m_held;
+    QHash<QString, QVector<omatick::CandleBar>> m_candles;
 };
