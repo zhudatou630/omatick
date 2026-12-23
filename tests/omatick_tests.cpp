@@ -14,15 +14,18 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QRegularExpression>
+#include <QStyleHints>
 #include <QTemporaryDir>
 #include <QtTest>
 #include <cmath>
+#include <functional>
 #include <limits>
 
 #include "backend.h"
 #include "candlechartitem.h"
 #include "candleseries.h"
 #include "fakequotesource.h"
+#include "indicatorengine.h"
 #include "longbridgequotesource.h"
 #include "securitycatalog.h"
 #include "symbolresolver.h"
@@ -804,11 +807,12 @@ private slots:
 
     void closingAuctionDoesNotMoveTheView() {
         FakeQuoteSource source;
-        // 40 days of five bars each, the last one still without its auction. The
-        // newest 120, all a request gets, then start with an auction by itself.
+        // 120 days of five bars each, the last one still without its auction. The
+        // newest 400, all a request gets, then start with an auction by itself.
+        source.setPageSize(400);
         auto &all = source.candles("600519.SH", ChartPeriod::Min60);
         all.clear();
-        for (int day = 0; day < 40; ++day) {
+        for (int day = 0; day < 120; ++day) {
             const auto midnight = QDateTime(QDate(2026, 11, 14).addDays(day), QTime(0, 0), QTimeZone("Asia/Shanghai")).toSecsSinceEpoch();
             for (double hour : {9.5, 10.5, 13.0, 14.0, 15.0}) {
                 const double price = 1400 + 5 * std::sin(double(all.size()));
@@ -824,12 +828,12 @@ private slots:
         backend.setChartPeriod(int(ChartPeriod::Min60));
         backend.selectSymbol("600519.SH");
         CandleChartItem chart;
-        chart.setSize({450, 500}); // Narrow enough not to ask for older bars yet.
+        chart.setSize({290, 500}); // Narrow enough not to ask for older bars yet.
         chart.setBackend(&backend);
         backend.start();
-        QTRY_COMPARE(backend.currentCandles().size(), 120);
+        QTRY_COMPARE(backend.currentCandles().size(), 400);
         QTRY_VERIFY(backend.selectedSubscribed());
-        chart.pan(150);
+        chart.pan(60);
         const int offset = chart.rightOffset();
         QVERIFY(offset > 5);
         const auto seen = [&](double x) {
@@ -845,7 +849,7 @@ private slots:
         push.lastPrice = auction.close;
         QSignalSpy redraws(&backend, &Backend::chartDataChanged);
         source.emitPush(push);
-        QTRY_COMPARE(backend.currentCandles().size(), 121);
+        QTRY_COMPARE(backend.currentCandles().size(), 401);
         QCOMPARE(backend.currentCandles().last(), auction); // The server's own.
         QTRY_VERIFY(!redraws.isEmpty());
         QCOMPARE(chart.rightOffset(), offset);
@@ -853,7 +857,7 @@ private slots:
 
         // Older bars come, and the first auction finds the day it belongs to.
         const qint64 oldest = backend.currentCandles().first().timestamp;
-        QCOMPARE(oldest, all[79].timestamp);
+        QCOMPARE(oldest, all[199].timestamp);
         QSignalSpy history(&source, &QuoteSource::historyCandlesReceived);
         backend.loadOlderCandles();
         QTRY_COMPARE(backend.currentCandles(), all);
@@ -864,8 +868,8 @@ private slots:
         // What is read out is what is drawn: four bars a day, the auction in the last.
         chart.resetView();
         const QVariantMap last = chart.inspectAt(450);
-        QCOMPARE(last["index"].toInt(), 159);
-        QCOMPARE(last["timestamp"].toLongLong(), all[198].timestamp);
+        QCOMPARE(last["index"].toInt(), 479);
+        QCOMPARE(last["timestamp"].toLongLong(), all[598].timestamp);
         QCOMPARE(last["high"].toDouble(), 1500.0);
         QCOMPARE(last["close"].toDouble(), 1450.0);
         QCOMPARE(last["volume"].toLongLong(), 200);
@@ -954,12 +958,599 @@ private slots:
             backend.toggleAppearance(true);
             QCOMPARE(backend.appearanceMode(), 2);
         }
-        QCOMPARE(QJsonDocument::fromJson(read(path)).object(), (QJsonObject{{"other", true}, {"appearanceMode", 2}}));
+        QCOMPARE(QJsonDocument::fromJson(read(path)).object(),
+                 (QJsonObject{{"other", true}, {"appearanceMode", 2}}));
         QCOMPARE(Backend(nullptr, dir.path()).appearanceMode(), 2);
         for (const char *broken : {"nonsense", "{\"appearanceMode\": 7}", "[1]"}) {
             QVERIFY(write(path, broken));
             QCOMPARE(Backend(nullptr, dir.path()).appearanceMode(), 0);
         }
+    }
+
+    void drawingsSurviveARestart() {
+        QTemporaryDir dir;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const auto line = [](const Backend &backend, int at) { return backend.currentDrawings().value(at).toMap(); };
+        {
+            Backend backend(nullptr, dir.path());
+            backend.addHorizontalLine(1); // Not on the intraday chart.
+            QVERIFY(!QFile::exists(dir.filePath("drawings.json")));
+            backend.setChartPeriod(int(ChartPeriod::Day));
+            QSignalSpy changes(&backend, &Backend::drawingsChanged);
+            backend.addHorizontalLine(nan);
+            backend.addTrendLine(100, 1, 100, 2);
+            backend.addTrendLine(100, 1, 200, nan);
+            QCOMPARE(changes.size(), 0);
+
+            backend.addTrendLine(200, 2.5, 100, 1.5); // Later end first.
+            backend.addHorizontalLine(410.5);
+            QCOMPARE(changes.size(), 2);
+            QCOMPARE(line(backend, 0), (QVariantMap{{"index", 0}, {"horizontal", false}, {"period", 4}, {"price1", 1.5},
+                                                    {"time1", 100LL}, {"price2", 2.5}, {"time2", 200LL}}));
+
+            // A trendline is its own period's; a horizontal line is on them all,
+            // and is still known by its place among all of the symbol's.
+            backend.setChartPeriod(int(ChartPeriod::Week));
+            QCOMPARE(changes.size(), 3);
+            QCOMPARE(backend.currentDrawings().size(), 1);
+            QCOMPARE(line(backend, 0)["index"].toInt(), 1);
+            QCOMPARE(line(backend, 0)["price1"].toDouble(), 410.5);
+            backend.setChartPeriod(int(ChartPeriod::Intraday));
+            QVERIFY(backend.currentDrawings().isEmpty());
+            backend.setChartPeriod(int(ChartPeriod::Day));
+
+            changes.clear();
+            backend.updateHorizontalLine(0, 9); // That one is a trendline.
+            backend.updateHorizontalLine(1, nan);
+            backend.updateHorizontalLine(2, 9);
+            backend.updateTrendLine(1, 1, 1, 2, 2);
+            backend.updateTrendLine(0, 5, 1, 5, 2);
+            backend.removeDrawing(-1);
+            backend.removeDrawing(2);
+            QCOMPARE(changes.size(), 0);
+            backend.updateHorizontalLine(1, 420);
+            backend.updateTrendLine(0, 300, 3, 150, 1);
+            QCOMPARE(changes.size(), 2);
+
+            backend.selectSymbol("AAPL.US");
+            QCOMPARE(changes.size(), 3);
+            QVERIFY(backend.currentDrawings().isEmpty());
+            backend.addHorizontalLine(200);
+            backend.removeDrawing(0);
+            QVERIFY(backend.currentDrawings().isEmpty());
+            backend.removeSymbol("700.HK");
+        }
+        const QJsonObject trend{{"period", 4}, {"t1", 150}, {"p1", 1}, {"t2", 300}, {"p2", 3}};
+        QCOMPARE(QJsonDocument::fromJson(read(dir.filePath("drawings.json"))).object(),
+                 (QJsonObject{{"700.HK", QJsonArray{trend, QJsonObject{{"period", 0}, {"p1", 420}}}}}));
+
+        // Added again, the symbol has its lines back.
+        FakeQuoteSource source;
+        Backend backend(&source, dir.path());
+        backend.setChartPeriod(int(ChartPeriod::Day));
+        backend.start();
+        QTRY_COMPARE(backend.connectionState(), int(ConnectionState::Connected));
+        backend.addAndSelectSymbol("700.HK");
+        QTRY_COMPARE(backend.selectedSymbol(), QString("700.HK"));
+        QCOMPARE(backend.currentDrawings().size(), 2);
+        QCOMPARE(line(backend, 0)["time1"].toLongLong(), 150);
+        QCOMPARE(line(backend, 1)["price1"].toDouble(), 420.0);
+    }
+
+    void storageErrorsAreKeptApart() {
+        QTemporaryDir dir;
+        FakeQuoteSource source;
+        Backend backend(&source, dir.path());
+        backend.setChartPeriod(4);
+        // A directory in its place is something no save can replace.
+        QVERIFY(QDir(dir.path()).mkdir("drawings.json"));
+        backend.addHorizontalLine(1);
+        const QString error = backend.errorMessage();
+        QVERIFY(error.contains("drawings"));
+        // Neither other files that are saved nor a new connection solve it.
+        backend.moveSelected(1);
+        QVERIFY(QFile::exists(dir.filePath("symbols.json")));
+        backend.indicators()->toggle("ma");
+        QVERIFY(QFile::exists(dir.filePath("indicators.json")));
+        QCOMPARE(backend.errorMessage(), error);
+        backend.retryConnection();
+        QTRY_COMPARE(backend.connectionState(), int(ConnectionState::Connected));
+        QCOMPARE(backend.errorMessage(), error);
+        // The watchlist's comes first, and gives way again.
+        QVERIFY(QFile::remove(dir.filePath("symbols.json")) && QDir(dir.path()).mkdir("symbols.json"));
+        backend.moveSelected(1);
+        QVERIFY(backend.errorMessage().contains("watchlist"));
+        QVERIFY(QDir(dir.path()).rmdir("symbols.json"));
+        backend.moveSelected(-1);
+        QCOMPARE(backend.errorMessage(), error);
+
+        QVERIFY(QDir(dir.path()).rmdir("drawings.json"));
+        backend.addHorizontalLine(2);
+        QVERIFY(backend.errorMessage().isEmpty());
+
+        // The indicators' is one of them, and there from the start.
+        QVERIFY(write(dir.filePath("indicators.json"), "[1]"));
+        Backend reloaded(nullptr, dir.path());
+        QVERIFY(reloaded.errorMessage().contains("indicator"));
+        QVERIFY(QDir(dir.path()).mkdir("prefs.json"));
+        reloaded.indicators()->toggle("ma");
+        QVERIFY(reloaded.errorMessage().isEmpty());
+        reloaded.toggleAppearance(false);
+        QVERIFY(reloaded.errorMessage().contains("settings"));
+        QVERIFY(QDir(dir.path()).rmdir("prefs.json"));
+        reloaded.toggleAppearance(false);
+        QVERIFY(reloaded.errorMessage().isEmpty());
+    }
+
+    void taComputes() {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const auto same = [](const QList<double> &a, const QList<double> &b) {
+            if (a.size() != b.size())
+                return false;
+            for (qsizetype i = 0; i < a.size(); ++i)
+                if (std::isnan(a[i]) != std::isnan(b[i]) || std::abs(a[i] - b[i]) > 1e-12)
+                    return false;
+            return true;
+        };
+        TaLibrary ta;
+        QVERIFY(same(ta.sma({1, 2, 3, 4, 5}, 3), {nan, nan, 2, 3, 4}));
+        QVERIFY(same(ta.sma({1, 2}, 1), {1, 2}));
+        QVERIFY(same(ta.ema({1, 2, 3, 6, 5}, 3), {nan, nan, 2, 4, 4.5}));
+        QVERIFY(same(ta.stdev({2, 4, 4, 4, 5, 5, 7, 9}, 8), {nan, nan, nan, nan, nan, nan, nan, 2}));
+        QVERIFY(same(ta.stdev({1e9 + 1, 1e9 + 1, 1e9 + 3}, 2), {nan, 0, 1}));
+        // A gap starts them over, and goes no further than that.
+        QVERIFY(same(ta.sma({nan, nan, 1, 3, 5, inf, 7, 9}, 2), {nan, nan, nan, 2, 4, nan, nan, 8}));
+        QVERIFY(same(ta.ema({nan, 1, 3, 5, nan, 7, 9}, 2), {nan, nan, 2, 4, nan, nan, 8}));
+        QVERIFY(same(ta.stdev({nan, 1, 3, nan, 7, 9}, 2), {nan, nan, 1, nan, nan, 1}));
+        QVERIFY(same(ta.sma(ta.ema({1, 2, 3, 6, 5}, 3), 2), {nan, nan, nan, 3, 4.25}));
+        for (const auto &all : {ta.sma({1, 2}, 3), ta.ema({1, 2}, 3), ta.stdev({1, 2}, 3), ta.sma({1, 2}, std::numeric_limits<int>::max())})
+            QVERIFY(same(all, {nan, nan}));
+        QVERIFY(ta.sma({}, 3).isEmpty());
+
+        QJSEngine engine;
+        QJSEngine::setObjectOwnership(&ta, QJSEngine::CppOwnership);
+        ta.setEngine(&engine);
+        engine.globalObject().setProperty("ta", engine.newQObject(&ta));
+        for (const char *name : {"sma", "ema", "stdev"}) {
+            const QJSValue error = engine.evaluate(QString("ta.%1([1, 2], 0)").arg(name));
+            QVERIFY(error.isError());
+            QCOMPARE(error.errorType(), QJSValue::RangeError);
+        }
+    }
+
+    void builtInIndicators() {
+        const auto bars = dailyBars(100);
+        IndicatorEngine engine({}, {});
+        const auto evaluate = [&] { return engine.evaluate(bars, ChartPeriod::Day); };
+        const auto labels = [](const IndicatorOutput &output) {
+            QStringList all;
+            for (const auto &plot : output.plots)
+                all << plot.label;
+            return all;
+        };
+        // With all of them off there isn't even an engine.
+        QVERIFY(!engine.anyEnabled());
+        QVERIFY(evaluate().isEmpty());
+        QVERIFY(!engine.isLoaded());
+        engine.toggle("nothing");
+        QVERIFY(!engine.anyEnabled());
+
+        engine.toggle("ma");
+        QVERIFY(engine.anyEnabled());
+        QVERIFY(engine.evaluate(bars, ChartPeriod::Intraday).isEmpty());
+        QVERIFY(engine.evaluate({}, ChartPeriod::Day).isEmpty());
+        QVERIFY(!engine.isLoaded());
+        auto outputs = evaluate();
+        QVERIFY(engine.isLoaded());
+        QCOMPARE(outputs.size(), 1);
+        QCOMPARE(outputs[0].id, QString("ma"));
+        QCOMPARE(outputs[0].name, QString("MA"));
+        QVERIFY2(outputs[0].error.isEmpty(), qPrintable(outputs[0].error));
+        QCOMPARE(labels(outputs[0]), (QStringList{"5", "10", "20", "60"}));
+        const std::array periods{5, 10, 20, 60};
+        for (int i = 0; i < 4; ++i) {
+            const IndicatorPlot &plot = outputs[0].plots[i];
+            QCOMPARE(plot.kind, IndicatorPlot::Kind::Line);
+            QCOMPARE(plot.colorIndex, i);
+            QVERIFY(!plot.color.isValid());
+            QCOMPARE(plot.width, 1.0);
+            QCOMPARE(plot.values.size(), bars.size());
+            for (int bar = 0; bar < bars.size(); ++bar) {
+                if (bar < periods[i] - 1) {
+                    QVERIFY(std::isnan(plot.values[bar]));
+                    continue;
+                }
+                double sum = 0;
+                for (int each = bar - periods[i] + 1; each <= bar; ++each)
+                    sum += bars[each].close;
+                QVERIFY(std::abs(plot.values[bar] - sum / periods[i]) < 1e-9);
+            }
+        }
+        engine.setParam("ma", "method", "EMA");
+        for (const char *wrong : {"-5,20", "1e2", "9, x", "0", "1.5", "501", "5;10"}) {
+            engine.setParam("ma", "periods", wrong);
+            outputs = evaluate();
+            QVERIFY2(outputs[0].error.contains("between 1 and 500"), wrong);
+            QVERIFY(outputs[0].plots.isEmpty());
+        }
+        for (const char *none : {"", " , "}) {
+            engine.setParam("ma", "periods", none);
+            QVERIFY(evaluate()[0].error.contains("Enter periods"));
+        }
+        engine.setParam("ma", "periods", " 9，21, ");
+        engine.setParam("ma", "colors", QJsonArray{5, "#102030"});
+        engine.setParam("ma", "width", 2.5);
+        outputs = evaluate();
+        QCOMPARE(labels(outputs[0]), (QStringList{"E9", "E21"}));
+        QCOMPARE(outputs[0].plots[0].colorIndex, 5);
+        QCOMPARE(outputs[0].plots[1].color, QColor("#102030"));
+        QCOMPARE(outputs[0].plots[1].width, 2.5);
+        QList<double> closes;
+        for (const auto &bar : bars)
+            closes << bar.close;
+        TaLibrary ta;
+        QCOMPARE(outputs[0].plots[0].values.mid(8), ta.ema(closes, 9).mid(8));
+
+        engine.toggle("ma");
+        engine.toggle("boll");
+        outputs = evaluate();
+        QCOMPARE(outputs.size(), 1);
+        QVERIFY2(outputs[0].error.isEmpty(), qPrintable(outputs[0].error));
+        QCOMPARE(labels(outputs[0]), (QStringList{"", "UP", "MB", "DN"}));
+        const auto &band = outputs[0].plots[0];
+        QCOMPARE(band.kind, IndicatorPlot::Kind::Band);
+        QCOMPARE(band.colorIndex, 1);
+        const auto mid = ta.sma(closes, 20), sd = ta.stdev(closes, 20);
+        for (int bar = 0; bar < bars.size(); ++bar) {
+            QCOMPARE(std::isnan(band.values[bar]), bar < 19);
+            if (bar < 19)
+                continue;
+            QVERIFY(std::abs(band.values[bar] - (mid[bar] + 2 * sd[bar])) < 1e-9);
+            QVERIFY(std::abs(band.values2[bar] - (mid[bar] - 2 * sd[bar])) < 1e-9);
+            QCOMPARE(outputs[0].plots[1].values[bar], band.values[bar]);
+            QCOMPARE(outputs[0].plots[2].values[bar], mid[bar]);
+            QCOMPARE(outputs[0].plots[3].values[bar], band.values2[bar]);
+        }
+
+        // Each is on the timeframes it is wanted on.
+        engine.toggleTimeframe("boll", int(ChartPeriod::Day));
+        engine.toggleTimeframe("boll", 0);
+        engine.toggleTimeframe("boll", 7);
+        QVERIFY(evaluate().isEmpty());
+        QCOMPARE(engine.evaluate(bars, ChartPeriod::Week).size(), 1);
+        engine.toggleTimeframe("boll", int(ChartPeriod::Day));
+        QCOMPARE(evaluate().size(), 1);
+
+        engine.toggle("ma");
+        engine.resetParams("ma");
+        const auto year = dailyBars(1000);
+        QElapsedTimer clock;
+        constexpr int rounds = 50;
+        engine.evaluate(year, ChartPeriod::Day);
+        clock.start();
+        for (int i = 0; i < rounds; ++i)
+            QCOMPARE(engine.evaluate(year, ChartPeriod::Day).size(), 2);
+        qInfo("MA and BOLL over 1000 bars: %.3f ms", double(clock.nsecsElapsed()) / rounds / 1e6);
+    }
+
+    void brokenScriptsOnlyFailThemselves() {
+        QTemporaryDir dir;
+        const auto bars = dailyBars(10);
+        const auto plots = [](const QByteArray &result) {
+            return "defineIndicator({\n compute(bars, p, ta) {\n  return " + result + "\n }\n}) // The end";
+        };
+        const QList<std::pair<QByteArray, QString>> scripts{
+            {"let a = 1\nlet b = = 2\n", "a.js:2)"},
+            {"\n\nnothing()", "a.js:3)"},
+            {"let b = 1", "defineIndicator()"},
+            {"defineIndicator({ name: 'X' })", "defineIndicator()"},
+            {"defineIndicator({ params: [{ key: 'n', type: 'integer', default: 1 }], compute() { return [] } })", "\"n\""},
+            {"defineIndicator({ params: [{ key: 'n', type: 'number', max: 3, default: 4 }], compute() { return [] } })", "\"n\""},
+            {plots("bars.nothing.length"), "a.js:3)"},
+            {plots("ta.sma(bars.close, 0)"), "RangeError"},
+            {plots("7"), "array"},
+            {plots("undefined"), "array"},
+            {plots("[{ type: 'dots', values: bars.close }]"), "type"},
+            {plots("[{ type: 'line' }]"), "values"},
+            {plots("[{ type: 'line', values: [1, 2] }]"), "values"},
+            {plots("[{ type: 'line', values: bars.close.concat([1]) }]"), "values"},
+            {plots("[{ type: 'line', values: { length: 1e12 } }]"), "values"},
+            {plots("[{ type: 'line', values: { length: bars.close.length } }]"), "values"},
+            {plots("[{ type: 'band', values: bars.close, values2: { length: bars.close.length } }]"), "values2"},
+            {plots("[{ type: 'line', values: '0123456789' }]"), "values"},
+            {plots("[{ type: 'line', values: bars.close }, { type: 'band', values: bars.close, values2: [1] }]"), "values2"},
+            {plots("[{ type: 'band', values: bars.close }]"), "values2"},
+        };
+        for (const auto &[script, expected] : scripts) {
+            QVERIFY(write(dir.filePath("a.js"), script));
+            IndicatorEngine engine({}, dir.path());
+            engine.toggle("ma");
+            engine.toggle("a");
+            const auto outputs = engine.evaluate(bars, ChartPeriod::Day);
+            QCOMPARE(outputs.size(), 2);
+            QVERIFY(outputs[0].error.isEmpty() && outputs[0].plots.size() == 4);
+            QVERIFY2(outputs[1].error.contains(expected), script + ": " + outputs[1].error.toUtf8());
+            QVERIFY(outputs[1].plots.isEmpty());
+        }
+
+        // What can be made sense of is, and a script can't spoil another's bars.
+        QVERIFY(write(dir.filePath("a.js"), plots("(bars.close[0] = 5, bars.close = 1, [{ type: 'line', values: bars.open.map((x, i) => i ? x : null), color: -1, width: 99 },"
+                                                  " { type: 'line', values: bars.open, color: 'red', width: 0 }, { type: 'line', values: bars.time, color: '#00ff00' }])")));
+        QVERIFY(write(dir.filePath("b.js"), plots("[{ type: 'line', values: bars.close }]")));
+        IndicatorEngine engine({}, dir.path());
+        engine.toggle("a");
+        engine.toggle("b");
+        const auto outputs = engine.evaluate(bars, ChartPeriod::Day);
+        QVERIFY2(outputs[0].error.isEmpty(), qPrintable(outputs[0].error));
+        QCOMPARE(outputs[0].name, QString("a"));
+        const auto &made = outputs[0].plots;
+        QVERIFY(std::isnan(made[0].values[0]));
+        QCOMPARE(made[0].values[1], bars[1].open);
+        QCOMPARE(made[0].colorIndex, 5);
+        QCOMPARE(made[0].width, 4.0);
+        QCOMPARE(made[1].colorIndex, 1);
+        QVERIFY(!made[1].color.isValid());
+        QCOMPARE(made[1].width, 0.5);
+        QCOMPARE(made[2].color, QColor("#00ff00"));
+        QCOMPARE(made[2].values[0], double(bars[0].timestamp));
+        QCOMPARE(outputs[1].plots[0].values[0], bars[0].close);
+    }
+
+    void indicatorSettingsSurviveARestart() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("indicators.json");
+        const auto saved = [&] { return QJsonDocument::fromJson(read(path)).object(); };
+        // Those of a script that isn't there, a parameter it doesn't have now
+        // and one that doesn't fit are kept, and not used.
+        QVERIFY(write(path, R"({"gone": {"enabled": true, "params": {"n": 3}}, "ma": {"params": {"old": 1, "width": 9}}})"));
+        {
+            IndicatorEngine engine(path, {});
+            QSignalSpy changes(&engine, &IndicatorEngine::changed);
+            QVERIFY(!engine.anyEnabled());
+            const auto width = [&] { return engine.items()[0].toMap()["params"].toList()[2].toMap()["value"].toDouble(); };
+            QCOMPARE(width(), 1.0);
+            engine.setParam("ma", "width", 7);
+            engine.setParam("ma", "width", "2");
+            engine.setParam("ma", "method", "WMA");
+            engine.setParam("ma", "colors", QJsonArray{});
+            engine.setParam("ma", "colors", QJsonArray{6});
+            engine.setParam("ma", "nothing", 1);
+            engine.setParam("ma", "periods", "5,10,20,60"); // As it is.
+            QCOMPARE(changes.size(), 0);
+            engine.toggle("ma");
+            engine.setParam("ma", "width", 2);
+            engine.setParam("ma", "periods", "7");
+            engine.toggleTimeframe("ma", 1);
+            QCOMPARE(changes.size(), 4);
+            QCOMPARE(width(), 2.0);
+            engine.setParam("ma", "width", 1); // The default isn't saved.
+        }
+        const QJsonObject gone{{"enabled", true}, {"params", QJsonObject{{"n", 3}}}};
+        QCOMPARE(saved(), (QJsonObject{{"gone", gone}, {"ma", QJsonObject{{"enabled", true}, {"timeframes", QJsonArray{2, 3, 4, 5, 6}},
+                                                                         {"params", QJsonObject{{"old", 1}, {"periods", "7"}}}}}}));
+        IndicatorEngine engine(path, {});
+        QVERIFY(engine.anyEnabled());
+        QVERIFY(engine.storageError().isEmpty());
+        QCOMPARE(engine.evaluate(dailyBars(10), ChartPeriod::Day)[0].plots[0].label, QString("7"));
+        QVERIFY(engine.evaluate(dailyBars(10), ChartPeriod::Min5).isEmpty());
+        engine.resetParams("ma");
+        QCOMPARE(saved(), (QJsonObject{{"gone", gone}, {"ma", QJsonObject{{"enabled", true}}}}));
+        QCOMPARE(engine.evaluate(dailyBars(10), ChartPeriod::Min5)[0].plots.size(), 4);
+
+        // Kept aside when broken; the next change starts a new one.
+        QVERIFY(write(path, "{\"ma\": "));
+        IndicatorEngine broken(path, {});
+        QVERIFY(broken.storageError().contains("read"));
+        const QStringList aside = QDir(dir.path()).entryList({"indicators.json.broken-*"});
+        QCOMPARE(aside.size(), 1);
+        QCOMPARE(read(dir.filePath(aside.first())), QByteArray("{\"ma\": "));
+        QSignalSpy errors(&broken, &IndicatorEngine::storageErrorChanged);
+        broken.toggle("boll");
+        QCOMPARE(errors.size(), 1);
+        QVERIFY(broken.storageError().isEmpty());
+        QCOMPARE(saved(), (QJsonObject{{"boll", QJsonObject{{"enabled", true}}}}));
+        QVERIFY(QFile::remove(path) && QDir(dir.path()).mkdir("indicators.json"));
+        broken.toggle("boll");
+        QVERIFY(broken.storageError().contains("saved"));
+    }
+
+    void wholeParametersStayWhole() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("indicators.json");
+        QVERIFY(write(path, R"({"boll": {"enabled": true, "params": {"period": 20.5, "multiplier": 2.5}}})"));
+        IndicatorEngine engine(path, {});
+        const auto param = [&](int i) { return engine.items()[1].toMap()["params"].toList()[i].toMap()["value"].toDouble(); };
+        const auto mid = [&] { return engine.evaluate(dailyBars(60), ChartPeriod::Day)[0].plots[2].values; };
+        const auto firstValue = [&] {
+            const auto values = mid();
+            return std::find_if(values.begin(), values.end(), [](double v) { return std::isfinite(v); }) - values.begin();
+        };
+        QCOMPARE(param(0), 20.0);
+        QCOMPARE(param(1), 2.5); // Goes in halves.
+        QCOMPARE(firstValue(), 19);
+        engine.setParam("boll", "period", 30);
+        engine.setParam("boll", "period", 20.5);
+        QCOMPARE(param(0), 20.0);
+        engine.setParam("boll", "period", 24.7);
+        QCOMPARE(param(0), 25.0);
+        QCOMPARE(firstValue(), 24);
+        engine.setParam("boll", "period", 1.2);
+        QCOMPARE(param(0), 2.0);
+        engine.setParam("boll", "period", 1e9);
+        QCOMPARE(param(0), 200.0);
+        engine.setParam("boll", "period", "30");
+        QCOMPARE(param(0), 200.0);
+    }
+
+    void scriptErrorsAreKeptFromTheSettings() {
+        QTemporaryDir dir;
+        const QByteArray data = qgetenv("XDG_DATA_HOME");
+        const auto restore = qScopeGuard([&] { data.isNull() ? qunsetenv("XDG_DATA_HOME") : qputenv("XDG_DATA_HOME", data); });
+        qputenv("XDG_DATA_HOME", dir.filePath("data").toUtf8()); // For the trash.
+        QVERIFY(QDir(dir.path()).mkpath("data"));
+        const QString folder = dir.filePath("indicators");
+        Backend backend(nullptr, dir.path(), {}, folder);
+        IndicatorEngine &engine = *backend.indicators();
+        bool starts = false;
+        engine.setEditorLauncher([&](const QString &) { return starts; });
+        const auto lock = [&](bool locked) {
+            return QFile::setPermissions(folder, locked ? QFile::ReadOwner | QFile::ExeOwner : QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        };
+        const auto unlock = qScopeGuard([&] { lock(false); }); // Or it can't be removed.
+        // Saving the settings solves nothing about a script.
+        const auto stays = [&](const char *what) {
+            const QString error = backend.errorMessage();
+            engine.toggle("boll");
+            return error.contains(what) && backend.errorMessage() == error;
+        };
+
+        QVERIFY(!engine.editScript("ma"));
+        QVERIFY(stays("editor"));
+        starts = true;
+        QVERIFY(engine.editScript("ma"));
+        QVERIFY(backend.errorMessage().isEmpty());
+        starts = false;
+        QCOMPARE(engine.newScript(), QString("custom")); // It is there all the same.
+        QVERIFY(stays("editor"));
+        starts = true;
+        QCOMPARE(engine.newScript(), QString("custom-2"));
+        QVERIFY(backend.errorMessage().isEmpty());
+
+        QVERIFY(lock(true));
+        if (QFileInfo(folder).isWritable())
+            QSKIP("Nothing is read-only to root");
+        engine.resetScript("ma");
+        QVERIFY(QFile::exists(folder + "/ma.js"));
+        QVERIFY(stays("trash"));
+        QVERIFY(!engine.editScript("boll"));
+        QVERIFY(stays("saved"));
+        QVERIFY(engine.newScript().isEmpty());
+        QVERIFY(stays("saved"));
+
+        // Nor does a script solve anything about the settings, whose error is first.
+        QVERIFY(QFile::remove(dir.filePath("indicators.json")) && QDir(dir.path()).mkdir("indicators.json"));
+        engine.toggle("boll");
+        QVERIFY(backend.errorMessage().contains("settings"));
+        QVERIFY(lock(false));
+        QVERIFY(engine.editScript("boll"));
+        QVERIFY(backend.errorMessage().contains("settings"));
+        QVERIFY(QDir(dir.path()).rmdir("indicators.json"));
+        engine.toggle("boll");
+        QVERIFY(backend.errorMessage().isEmpty());
+    }
+
+    void scriptsReloadAsTheyChange() {
+        QTemporaryDir dir;
+        const QString folder = dir.filePath("made/indicators");
+        const QString path = folder + "/x.js";
+        const auto script = [](const char *label) {
+            return QByteArray("defineIndicator({ params: [{ key: 'n', type: 'number', default: 1 }],"
+                              " compute(bars, p) { return [{ type: 'line', label: '") + label + "' + p.n, values: bars.close }] } })";
+        };
+        IndicatorEngine engine({}, folder);
+        QVERIFY(QDir(folder).exists());
+        const auto label = [&] {
+            const auto outputs = engine.evaluate(dailyBars(5), ChartPeriod::Day);
+            return outputs.isEmpty() ? QString() : outputs[0].plots.isEmpty() ? outputs[0].error : outputs[0].plots[0].label;
+        };
+        QVERIFY(write(path, script("a")));
+        QTRY_COMPARE(engine.items().size(), 3);
+        engine.toggle("x");
+        engine.setParam("x", "n", 4);
+        QCOMPARE(label(), QString("a4"));
+        // Saved in place, twice, and replaced, as editors do.
+        QVERIFY(write(path, script("b")));
+        QTRY_COMPARE(label(), QString("b4"));
+        QVERIFY(write(path, script("c")));
+        QTRY_COMPARE(label(), QString("c4"));
+        for (const char *next : {"d", "e"}) {
+            QVERIFY(write(folder + "/x.tmp", script(next)));
+            QCOMPARE(std::rename(qPrintable(folder + "/x.tmp"), qPrintable(path)), 0);
+            QTRY_COMPARE(label(), QString(next) + "4");
+        }
+        QVERIFY(write(path, script("f")));
+        QTRY_COMPARE(label(), QString("f4"));
+        // Broken for a while, it comes back as it was.
+        QVERIFY(write(path, "("));
+        QTRY_VERIFY(label().contains("SyntaxError"));
+        QVERIFY(engine.anyEnabled());
+        QVERIFY(QFile::remove(path));
+        QTRY_VERIFY(!engine.anyEnabled());
+        QVERIFY(write(path, script("g")));
+        QTRY_COMPARE(label(), QString("g4"));
+    }
+
+    void scriptsAreEditedInTheUsersFolder() {
+        QTemporaryDir dir;
+        const QByteArray data = qgetenv("XDG_DATA_HOME");
+        const auto restore = qScopeGuard([&] { data.isNull() ? qunsetenv("XDG_DATA_HOME") : qputenv("XDG_DATA_HOME", data); });
+        qputenv("XDG_DATA_HOME", dir.filePath("data").toUtf8()); // For the trash.
+        QVERIFY(QDir(dir.path()).mkpath("data"));
+        const QString folder = dir.filePath("indicators");
+        IndicatorEngine engine({}, folder);
+        QStringList opened;
+        engine.setEditorLauncher([&](const QString &path) { opened << path; return true; });
+        const auto entry = [&](int i) { return engine.items().value(i).toMap(); };
+
+        QVERIFY(!entry(0)["custom"].toBool());
+        QVERIFY(engine.editScript("ma"));
+        QCOMPARE(opened, QStringList{folder + "/ma.js"});
+        QCOMPARE(read(folder + "/ma.js"), read(":/indicators/ma.js"));
+        QVERIFY(QFileInfo(folder + "/ma.js").isWritable());
+        QVERIFY(entry(0)["overridden"].toBool());
+        QCOMPARE(engine.items().size(), 2);
+        const QByteArray mine = read(folder + "/ma.js").replace("name: \"MA\"", "name: \"Mine\"");
+        QVERIFY(write(folder + "/ma.js", mine));
+        QTRY_COMPARE(entry(0)["name"].toString(), QString("Mine"));
+        QVERIFY(engine.editScript("ma")); // Not copied over it.
+        QCOMPARE(opened.size(), 2);
+        QCOMPARE(read(folder + "/ma.js"), mine);
+        QVERIFY(!engine.editScript("../nothing"));
+        QCOMPARE(opened.size(), 2);
+
+        engine.resetScript("ma");
+        QVERIFY(!QFile::exists(folder + "/ma.js"));
+        QCOMPARE(entry(0)["name"].toString(), QString("MA"));
+        QCOMPARE(read(dir.filePath("data/Trash/files/ma.js")), mine);
+
+        QCOMPARE(engine.newScript(), QString("custom"));
+        QCOMPARE(engine.newScript(), QString("custom-2"));
+        QCOMPARE(opened.last(), folder + "/custom-2.js");
+        QCOMPARE(engine.items().size(), 4);
+        QVERIFY(entry(2)["error"].toString().isEmpty());
+        engine.toggle("custom");
+        const auto outputs = engine.evaluate(dailyBars(30), ChartPeriod::Day);
+        QVERIFY2(outputs[0].error.isEmpty(), qPrintable(outputs[0].error));
+        QCOMPARE(outputs[0].plots[0].label, QString("C20"));
+        engine.resetScript("custom"); // Has nothing to go back to.
+        QVERIFY(QFile::exists(folder + "/custom.js"));
+    }
+
+    void unusableDrawingsAreLeftOut() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("drawings.json");
+        QVERIFY(write(path, R"({"700.HK": [{"period": 0, "p1": "x"}, {"p1": 1}, {"period": -1, "p1": 1}, {"period": 7, "t1": 1, "p1": 1, "t2": 2, "p2": 2},
+            {"period": 4, "t1": 5, "p1": 1, "t2": 5, "p2": 2}, {"period": 4, "t1": 1, "p1": 1, "t2": 2}, 3, {"period": 0, "p1": 7}], "AAPL.US": 1})"));
+        {
+            Backend backend(nullptr, dir.path());
+            backend.setChartPeriod(4);
+            QVERIFY(backend.errorMessage().isEmpty());
+            QCOMPARE(backend.currentDrawings().size(), 1);
+            QCOMPARE(backend.currentDrawings().first().toMap()["price1"].toDouble(), 7.0);
+        }
+        // A broken file is kept aside, and the next line starts a new one, also
+        // when an old watchlist is imported and saved at the same start.
+        QVERIFY(write(path, "[1]"));
+        QVERIFY(write(dir.filePath("watchlist.json"), "[{\"code\":\"sh600519\"}]"));
+        Backend backend(nullptr, dir.path());
+        QVERIFY(backend.errorMessage().contains("drawings"));
+        const QStringList aside = QDir(dir.path()).entryList({"drawings.json.broken-*"});
+        QCOMPARE(aside.size(), 1);
+        QCOMPARE(read(dir.filePath(aside.first())), QByteArray("[1]"));
+        backend.setChartPeriod(4);
+        backend.addHorizontalLine(3);
+        QVERIFY(QJsonDocument::fromJson(read(path)).isObject());
     }
 
     void watchlistOrderIsKept() {
@@ -1330,6 +1921,13 @@ private slots:
         cut.removeSymbol("600000.SH");
         QCOMPARE(read(over.filePath("watchlist.json")), codes(kMaxWatchlistSize + 1));
         QVERIFY(!QFile::exists(over.filePath("symbols.json")));
+        // Only the watchlist is held back: lines are still saved.
+        cut.setChartPeriod(4);
+        cut.addHorizontalLine(5);
+        Backend again(nullptr, over.path());
+        again.selectSymbol(cut.selectedSymbol());
+        again.setChartPeriod(4);
+        QCOMPARE(again.currentDrawings().size(), 1);
     }
 
     void missingCredentialsAreExplained() {
@@ -1933,6 +2531,236 @@ private slots:
         QVERIFY(std::isfinite(chart.inspectAt(900)["snapY"].toDouble()));
     }
 
+    void indicatorsAreDrawnAndReadOut() {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        chart.setPalette({"#ff0000", "#00ff00"});
+        const auto bars = dailyBars(116); // As many as fit.
+        chart.setCandles(bars);
+        QCOMPARE(chart.inspectAt(0)["index"].toInt(), 0);
+        QVERIFY(chart.indicatorLegend().isEmpty());
+        QVERIFY(chart.inspectAt(100)["indicatorValues"].toList().isEmpty());
+        const double price = chart.pointAt(0, 0)["price"].toDouble();
+        const QImage without = render(chart);
+
+        // Two lines with a gap in one, and a band that is only there for a while.
+        IndicatorPlot red{IndicatorPlot::Kind::Line, "R", QVector<double>(116, 104), {}, 0, {}, 3};
+        for (int i = 40; i < 60; ++i)
+            red.values[i] = nan;
+        const IndicatorPlot magenta{IndicatorPlot::Kind::Line, "M", QVector<double>(116, 96), {}, 0, "#ff00ff", 3};
+        IndicatorPlot band{IndicatorPlot::Kind::Band, {}, QVector<double>(116, 108), QVector<double>(116, 92), 1, {}, 1};
+        for (int i = 0; i < 80; ++i)
+            (i % 2 ? band.values : band.values2)[i] = nan;
+        const IndicatorPlot unfit{IndicatorPlot::Kind::Line, "U", {1, 2}, {}, 0, {}, 1};
+        chart.setIndicators({{"a", "A", {}, {red, band}}, {"b", "B", "broken", {}}, {"c", "C", {}, {unfit, magenta}}});
+        QCOMPARE(chart.pointAt(0, 0)["price"].toDouble(), price); // The axis stays.
+        const QVariantList legend = chart.indicatorLegend();
+        QCOMPARE(legend.size(), 3);
+        QCOMPARE(legend[0].toMap()["series"].toList(), (QVariantList{QVariantMap{{"label", "R"}, {"colorIndex", 0}, {"color", QVariant()}}}));
+        QCOMPARE(legend[1].toMap()["error"].toString(), QString("broken"));
+        QCOMPARE(legend[2].toMap()["series"].toList()[0].toMap()["color"].value<QColor>(), QColor("#ff00ff"));
+        QCOMPARE(chart.inspectAt(4)["indicatorValues"].toList(), (QVariantList{104.0, 96.0}));
+        QCOMPARE(chart.inspectAt(45 * 8)["indicatorValues"].toList(), (QVariantList{QVariant(), 96.0}));
+
+        const auto pixel = [&](const QImage &image, int bar, double at) {
+            return image.pixelColor(QPointF(chart.inspectAt(0)["snapX"].toDouble() + bar * 8 + 4, chart.mapHorizontal(at)["y"].toDouble()).toPoint());
+        };
+        const auto isRed = [](const QColor &c) { return c.red() > 200 && c.green() < 60 && c.blue() < 60; };
+        const QImage with = render(chart);
+        QVERIFY(isRed(pixel(with, 10, 104)));
+        QVERIFY(!isRed(pixel(with, 50, 104)));
+        QVERIFY(isRed(pixel(with, 70, 104)));
+        const QColor other = pixel(with, 50, 96);
+        QVERIFY(other.red() > 200 && other.green() < 60 && other.blue() > 200);
+        // Green over the paper from the 80th bar on, where both edges are.
+        const auto tinted = [&](const QImage &image, int bar) {
+            const int x = int(chart.inspectAt(0)["snapX"].toDouble() + bar * 8 + 4);
+            for (int y = 0; y < 400; ++y)
+                if (const QColor c = image.pixelColor(x, y); c.green() > c.red() + 15 && c.green() > c.blue() + 15)
+                    return true;
+            return false;
+        };
+        QVERIFY(!tinted(with, 30));
+        QVERIFY(tinted(with, 100));
+
+        // Other colors change no value, only the picture.
+        QSignalSpy data(&chart, &CandleChartItem::dataChanged);
+        chart.setPalette({"#0000ff", "#00ff00"});
+        QCOMPARE(data.size(), 0);
+        QVERIFY(pixel(render(chart), 10, 104).blue() > 200);
+
+        // On a logarithm there is no place for zero or less.
+        for (int i = 0; i < 116; ++i) {
+            if (i >= 20 && i < 30)
+                red.values[i] = i % 2 ? 0 : -5;
+            band.values[i] = 108;
+            band.values2[i] = i < 60 ? -1 : 92;
+        }
+        chart.setPalette({"#ff0000", "#00ff00"});
+        chart.setLogScale(true);
+        chart.setIndicators({{"a", "A", {}, {red, band}}});
+        const QImage log = render(chart);
+        QVERIFY(isRed(pixel(log, 10, 104)));
+        QVERIFY(!isRed(pixel(log, 25, 104)));
+        QVERIFY(isRed(pixel(log, 34, 104)));
+        QVERIFY(!tinted(log, 30));
+        QVERIFY(tinted(log, 100));
+        QCOMPARE(chart.inspectAt(24 * 8 + 8)["indicatorValues"].toList()[0].toDouble(), -5.0);
+
+        // They are of the bars there were.
+        chart.setLogScale(false);
+        chart.setCandles(bars);
+        QVERIFY(chart.indicatorLegend().isEmpty());
+        QCOMPARE(render(chart), without);
+        chart.setPeriod(0);
+        chart.setIntradayPoints(intradayPoints(10, 100, 100));
+        QVERIFY(!chart.inspectAt(100).contains("indicatorValues"));
+    }
+
+    void longestAverageReachesTheLeftEdge() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setChartPeriod(4);
+        backend.indicators()->toggle("ma");
+        backend.indicators()->setParam("ma", "periods", "250");
+        CandleChartItem chart;
+        chart.setSize({600, 400});
+        chart.setBackend(&backend);
+        backend.start();
+        // 120 are loaded at first, 66 of them visible.
+        QTRY_VERIFY(!chart.empty());
+        QTRY_VERIFY(chart.inspectAt(0)["index"].toInt() >= 250);
+        QVERIFY(chart.inspectAt(0)["indicatorValues"].toList()[0].isValid());
+
+        // The chart follows its own backend's indicators, and no other's.
+        backend.indicators()->toggle("ma");
+        QVERIFY(chart.indicatorLegend().isEmpty());
+        Backend another(&source);
+        chart.setBackend(&another);
+        backend.indicators()->toggle("ma");
+        QVERIFY(chart.indicatorLegend().isEmpty());
+    }
+
+    void logScaleWithoutAnAxisHasNoPrices() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        auto bars = dailyBars(400);
+        for (int i = 0; i < 200; ++i)
+            bars[i] = {bars[i].timestamp, -2, 3, -3, 2, 100, 1}; // Averages of 2, but no candle to draw.
+        chart.setCandles(bars);
+        chart.setLogScale(true);
+        const auto valid = [&] {
+            return QList<bool>{chart.pointAt(300, 100)["valid"].toBool(), chart.mapHorizontal(2)["valid"].toBool(),
+                               chart.mapTrend(bars[10].timestamp, 1.5, bars[50].timestamp, 2)["valid"].toBool()};
+        };
+        QCOMPARE(valid(), QList<bool>({true, true, true}));
+        chart.pan(1e6);
+        QCOMPARE(chart.inspectAt(0)["index"].toInt(), 0);
+        QCOMPARE(valid(), QList<bool>({false, false, false}));
+        const QImage without = render(chart);
+        chart.setIndicators({{"a", "A", {}, {{IndicatorPlot::Kind::Line, "L", QVector<double>(400, 2), {}, 0, {}, 1},
+                                             {IndicatorPlot::Kind::Band, {}, QVector<double>(400, 3), QVector<double>(400, 2), 0, {}, 1}}}});
+        QCOMPARE(render(chart), without);
+        // It can still be zoomed, and panned back to where there are prices.
+        const double step = chart.barStep();
+        chart.zoomAt(300, 1);
+        QVERIFY(chart.barStep() > step);
+        chart.pan(-1e6);
+        QCOMPARE(chart.rightOffset(), 0);
+        QCOMPARE(valid(), QList<bool>({true, true, true}));
+    }
+
+    void drawingsMapToTheCandlesAndBack() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        QVERIFY(!chart.pointAt(10, 10)["valid"].toBool());
+        QVERIFY(!chart.mapHorizontal(100)["valid"].toBool());
+        const auto all = dailyBars(900);
+        const auto bars = all.mid(300);
+        chart.setCandles(bars);
+        const QVariantMap plot = chart.plotGeometry();
+        QVERIFY(plot["valid"].toBool());
+        QCOMPARE(plot["right"].toDouble(), chart.inspectAt(0)["plotRight"].toDouble());
+        QCOMPARE(plot["height"].toDouble(), chart.inspectAt(0)["plotBottom"].toDouble());
+
+        for (double ratio : {1.0, 1.6}) {
+            chart.setPixelRatio(ratio);
+            for (bool log : {false, true}) {
+                chart.setLogScale(log);
+                const QVariantMap a = chart.pointAt(203, 120);
+                const QVariantMap b = chart.pointAt(611, 301);
+                QVERIFY(a["valid"].toBool() && a["inPlot"].toBool());
+                QCOMPARE(a["snapX"], chart.inspectAt(203)["snapX"]);
+                QCOMPARE(a["timestamp"], chart.inspectAt(203)["timestamp"]);
+                // A horizontal line is on a whole device pixel, as the candles are.
+                const double y = chart.mapHorizontal(a["price"].toDouble())["y"].toDouble();
+                QVERIFY(std::abs(y - 120) <= 0.5 / ratio + 1e-6);
+                QVERIFY(std::abs(y * ratio - std::round(y * ratio)) < 1e-6);
+                const auto trend = [&] {
+                    return chart.mapTrend(b["timestamp"].toLongLong(), b["price"].toDouble(), a["timestamp"].toLongLong(), a["price"].toDouble());
+                };
+                const QVariantMap line = trend(); // The later end first.
+                QVERIFY(line["valid"].toBool());
+                QVERIFY(std::abs(line["x1"].toDouble() - a["snapX"].toDouble()) < 1e-6);
+                QVERIFY(std::abs(line["y1"].toDouble() - 120) < 1e-6);
+                QVERIFY(std::abs(line["x2"].toDouble() - b["snapX"].toDouble()) < 1e-6);
+                QVERIFY(std::abs(line["y2"].toDouble() - 301) < 1e-6);
+                // On to the right edge, as steep as before.
+                QCOMPARE(line["endX"].toDouble(), chart.plotGeometry()["right"].toDouble());
+                const auto slope = [&](const char *x, const char *y) {
+                    return (line[y].toDouble() - line["y1"].toDouble()) / (line["x1"].toDouble() - line[x].toDouble());
+                };
+                QVERIFY(std::abs(slope("endX", "endY") - slope("x2", "y2")) < 1e-9);
+
+                // Older candles in front don't move it.
+                chart.setCandles(all);
+                QCOMPARE(trend(), line);
+                chart.setCandles(bars);
+            }
+        }
+        chart.setPixelRatio(1);
+        const auto at = [&](int i) { return qint64(bars[i].timestamp); };
+        // Logarithms of nothing.
+        QVERIFY(!chart.mapHorizontal(0)["valid"].toBool());
+        QVERIFY(!chart.mapTrend(at(1), -1, at(9), 5)["valid"].toBool());
+        chart.setLogScale(false);
+        QVERIFY(chart.mapTrend(at(1), -1, at(9), 5)["valid"].toBool());
+        QVERIFY(!chart.mapHorizontal(std::numeric_limits<double>::quiet_NaN())["valid"].toBool());
+        // Outside of what is loaded, or both on one candle.
+        QVERIFY(!chart.mapTrend(at(0) - 1, 100, at(9), 100)["valid"].toBool());
+        QVERIFY(!chart.mapTrend(at(9), 100, bars.last().timestamp + 1, 100)["valid"].toBool());
+        QVERIFY(!chart.mapTrend(at(9), 100, at(9) + 5, 100)["valid"].toBool());
+        // Between two candles is the first of them.
+        QCOMPARE(chart.mapTrend(at(5) + 5, 100, at(9) + 5, 100), chart.mapTrend(at(5), 100, at(9), 100));
+        QVERIFY(!chart.pointAt(990, 100)["inPlot"].toBool());
+        QVERIFY(!chart.pointAt(100, 495)["inPlot"].toBool());
+
+        // Whatever moves things says so.
+        quint64 revision = chart.layoutRevision();
+        const auto moved = [&] { return std::exchange(revision, chart.layoutRevision()) != chart.layoutRevision(); };
+        chart.pan(80);
+        QVERIFY(moved());
+        chart.setLogScale(true);
+        QVERIFY(moved());
+        chart.setPixelRatio(2);
+        QVERIFY(moved());
+        chart.setLabelPixelSize(20);
+        QVERIFY(moved());
+        chart.setSize({800, 500});
+        QVERIFY(moved());
+        chart.setPalette({"#ff0000"});
+        QVERIFY(!moved());
+        chart.setPeriod(0);
+        QVERIFY(moved());
+        QVERIFY(!chart.pointAt(10, 10)["valid"].toBool());
+        QVERIFY(!chart.mapHorizontal(100)["valid"].toBool());
+        QVERIFY(!chart.mapTrend(at(1), 1, at(9), 5)["valid"].toBool());
+    }
+
     void chartInspectsTheIntradayPoints() {
         CandleChartItem chart;
         chart.setSize({1000, 500});
@@ -2089,6 +2917,480 @@ private slots:
                 QVERIFY2(blur.isEmpty(), qPrintable(QString("%1 %2: %3").arg(mode).arg(size.width()).arg(blur)));
             }
         }
+    }
+
+    void windowDrawsOnTheCandles() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        Theme theme(dir.path());
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setDebounceInterval(10);
+        backend.setChartPeriod(4);
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        backend.start();
+        QQuickItem *root = window->contentItem();
+        auto *chart = qobject_cast<CandleChartItem *>(item(root, "chart"));
+        QTRY_VERIFY(!chart->empty());
+        QTRY_VERIFY(chart->inspectAt(0)["index"].toInt() >= 250); // Has loaded all it wants.
+        QTest::qWait(300);
+
+        const auto on = [&](double x, double y) { return chart->mapToScene(QPointF(x, y)).toPoint(); };
+        const auto click = [&](double x, double y, Qt::MouseButton button = Qt::LeftButton) {
+            // Past the double click interval of the click before.
+            QTest::mouseClick(window, button, {}, on(x, y), QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+        };
+        const auto press = [&](double x, double y) { QTest::mousePress(window, Qt::LeftButton, {}, on(x, y), 500); };
+        const auto line = [&](int i) { return backend.currentDrawings().value(i).toMap(); };
+        const auto selected = [&] { return window->property("selectedDrawing").toInt(); };
+        const auto tool = [&] { return window->property("drawTool").toString(); };
+        const auto dragging = [&] { return window->property("dragged").toMap(); };
+
+        // The averages and what they are now.
+        auto *legend = item(root, "legend");
+        QVERIFY(item(root, "tools")->isVisible());
+        QVERIFY(legend->isVisible() && !item(root, "legend-ma"));
+        int painted = chart->paintCount();
+        const double height = chart->height();
+        QTest::keyClick(window, Qt::Key_M);
+        QVERIFY(backend.indicators()->anyEnabled());
+        auto *averages = item(root, "legend-ma");
+        QVERIFY(averages && averages->isVisible());
+        QCOMPARE(legend->property("values").toList(), chart->inspectAt(chart->width())["indicatorValues"].toList());
+        QCOMPARE(legend->property("values").toList().size(), 4);
+        QTRY_VERIFY(chart->paintCount() > painted);
+        QTest::mouseMove(window, on(200, 100));
+        QTRY_COMPARE(legend->property("values").toList(), chart->inspectAt(200)["indicatorValues"].toList());
+        QCOMPARE(item(root, "legend-ma"), averages); // The same item, with other numbers.
+        QVERIFY(item(root, "readout")->isVisible());
+        QTest::qWait(200);
+
+        // From here on nothing repaints the chart.
+        painted = chart->paintCount();
+        const int rightOffset = chart->rightOffset();
+        QTest::keyClick(window, Qt::Key_H);
+        QCOMPARE(tool(), QString("hline"));
+        QVERIFY(!legend->isVisible());
+        QVERIFY(!item(root, "readout")->isVisible());
+        QVERIFY(!item(root, "closeLine")->isVisible());
+        QTest::mouseMove(window, on(300, 150));
+        QTRY_VERIFY(item(root, "preview")->isVisible());
+        const double price = chart->pointAt(300, 150)["price"].toDouble();
+        QTRY_VERIFY(item(root, "drawPrompt")->property("text").toString().contains(QString::number(price, 'f', 2)));
+        // A drag doesn't pan now; the line goes where it ends.
+        press(300, 150);
+        for (int x = 0; x <= 100; x += 20)
+            QTest::mouseMove(window, on(300 + x, 150));
+        QCOMPARE(chart->rightOffset(), rightOffset);
+        QVERIFY(backend.currentDrawings().isEmpty());
+        QTest::mouseRelease(window, Qt::LeftButton, {}, on(400, 150));
+        QCOMPARE(backend.currentDrawings().size(), 1);
+        QCOMPARE(line(0)["price1"].toDouble(), price);
+        QCOMPARE(tool(), QString());
+        QCOMPARE(selected(), -1);
+        // The axis isn't a place for a line, and a right click gives up.
+        QTest::keyClick(window, Qt::Key_H);
+        click(chart->width() - 10, 150);
+        QCOMPARE(backend.currentDrawings().size(), 1);
+        click(300, 150, Qt::RightButton);
+        QCOMPARE(tool(), QString());
+        QTest::keyClick(window, Qt::Key_H);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(tool(), QString());
+
+        // A trendline takes two clicks on two candles, in either order.
+        QTest::keyClick(window, Qt::Key_D);
+        click(500, 250);
+        QVERIFY(!window->property("trendAnchor").isNull());
+        click(500, 200);
+        QCOMPARE(backend.currentDrawings().size(), 1);
+        QTest::mouseMove(window, on(300, 300));
+        QTRY_VERIFY(item(root, "preview")->isVisible());
+        click(300, 300);
+        QCOMPARE(backend.currentDrawings().size(), 2);
+        QCOMPARE(line(1)["period"].toInt(), 4);
+        QCOMPARE(line(1)["time1"].toLongLong(), chart->pointAt(300, 300)["timestamp"].toLongLong());
+        QCOMPARE(line(1)["time2"].toLongLong(), chart->pointAt(500, 250)["timestamp"].toLongLong());
+        QCOMPARE(tool(), QString());
+
+        // Selecting: beside a line, on its extension, on nothing.
+        const auto trend = [&] {
+            const auto l = line(1);
+            return chart->mapTrend(l["time1"].toLongLong(), l["price1"].toDouble(), l["time2"].toLongLong(), l["price2"].toDouble());
+        };
+        QTRY_VERIFY(item(root, "drawing1"));
+        QTest::qWait(50);
+        click(100, 154);
+        QCOMPARE(selected(), 0);
+        QVERIFY(item(root, "deletePick")->isVisible());
+        QCOMPARE(chart->height(), height);
+        const auto at = trend();
+        const double beyond = 600;
+        click(beyond, at["y1"].toDouble() + (at["y2"].toDouble() - at["y1"].toDouble()) * (beyond - at["x1"].toDouble()) / (at["x2"].toDouble() - at["x1"].toDouble()) + 3);
+        QCOMPARE(selected(), 1);
+        click(200, 50);
+        QCOMPARE(selected(), -1);
+
+        // A selected horizontal line goes along, wherever the pointer goes, and
+        // the chart stays. Sideways first is what would pan it.
+        click(100, 151);
+        QCOMPARE(selected(), 0);
+        const auto before = line(0);
+        press(100, 150);
+        for (int i = 1; i <= 20; ++i) {
+            QTest::mouseMove(window, on(100 + i * 10, 150 + i * 3));
+            QCOMPARE(line(0), before); // Saved only at the end.
+        }
+        QCOMPARE(dragging()["price1"].toDouble(), chart->pointAt(300, 210)["price"].toDouble());
+        QVERIFY(!item(root, "readout")->isVisible());
+        QTest::mouseRelease(window, Qt::LeftButton, {}, on(300, 210));
+        QCOMPARE(line(0)["price1"].toDouble(), chart->pointAt(300, 210)["price"].toDouble());
+        QVERIFY(window->property("dragged").isNull());
+        QCOMPARE(chart->rightOffset(), rightOffset);
+        QCOMPARE(selected(), 0);
+        // Straight sideways, and up and out of the plot.
+        press(300, 210);
+        for (int i = 1; i <= 10; ++i)
+            QTest::mouseMove(window, on(300 + i * 12, 210));
+        for (int i = 1; i <= 10; ++i)
+            QTest::mouseMove(window, on(420, 210 - i * 23));
+        QTest::mouseRelease(window, Qt::LeftButton, {}, on(420, -20));
+        QCOMPARE(chart->rightOffset(), rightOffset);
+        QCOMPARE(line(0)["price1"].toDouble(), chart->pointAt(420, 0)["price"].toDouble());
+        // Escape gives a drag up.
+        const auto kept = line(0);
+        press(300, 1);
+        for (int i = 1; i <= 10; ++i)
+            QTest::mouseMove(window, on(300, 1 + i * 10));
+        QVERIFY(!dragging().isEmpty());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTest::mouseMove(window, on(300, 140));
+        QTest::mouseRelease(window, Qt::LeftButton, {}, on(300, 140));
+        QCOMPARE(line(0), kept);
+        QCOMPARE(selected(), -1);
+
+        // An end of the trendline, past the other one, which stays.
+        click(400, (at["y1"].toDouble() + at["y2"].toDouble()) / 2);
+        QCOMPARE(selected(), 1);
+        const auto was = line(1);
+        press(at["x1"].toDouble(), at["y1"].toDouble());
+        for (int i = 1; i <= 30; ++i) {
+            QTest::mouseMove(window, on(at["x1"].toDouble() + i * 8, at["y1"].toDouble() + i));
+            QCOMPARE(line(1), was);
+        }
+        const double endX = at["x1"].toDouble() + 240; // 30 candles on.
+        const double endY = at["y1"].toDouble() + 30;
+        QTest::mouseRelease(window, Qt::LeftButton, {}, on(endX, endY));
+        QCOMPARE(line(1)["time1"], was["time2"]);
+        QCOMPARE(line(1)["price1"], was["price2"]);
+        QCOMPARE(line(1)["time2"].toLongLong(), chart->pointAt(endX, endY)["timestamp"].toLongLong());
+        QVERIFY(std::abs(line(1)["price2"].toDouble() - chart->pointAt(endX, endY)["price"].toDouble()) < 1e-9);
+        QCOMPARE(chart->rightOffset(), rightOffset);
+        QCOMPARE(selected(), 1);
+
+        QTest::qWait(300);
+        QCOMPARE(chart->paintCount(), painted);
+
+        // The keys take the drawing first, and the symbol only without one.
+        QTest::keyClick(window, Qt::Key_Delete);
+        QCOMPARE(backend.currentDrawings().size(), 1);
+        QCOMPARE(selected(), -1);
+        QTest::keyClick(window, Qt::Key_Backspace);
+        QCOMPARE(backend.currentDrawings().size(), 1);
+        click(100, 2);
+        QCOMPARE(selected(), 0);
+        QTest::keyClick(window, Qt::Key_Backspace);
+        QVERIFY(backend.currentDrawings().isEmpty());
+        QCOMPARE(backend.watchlist()->rowCount(), 3);
+        QTest::keyClick(window, Qt::Key_H);
+        QTest::keyClick(window, Qt::Key_Delete);
+        QCOMPARE(backend.watchlist()->rowCount(), 3);
+        QTest::keyClick(window, Qt::Key_Escape);
+
+        // Over a line that isn't selected the chart is panned, zoomed and read.
+        backend.addHorizontalLine(chart->pointAt(300, 150)["price"].toDouble());
+        QTest::qWait(50);
+        QTest::mouseMove(window, on(299, 150));
+        QTRY_VERIFY(item(root, "readout")->isVisible());
+        const auto unmoved = line(0);
+        press(300, 150);
+        for (int x = 0; x <= 200; x += 20)
+            QTest::mouseMove(window, on(300 + x, 150));
+        QTest::mouseRelease(window, Qt::LeftButton, {}, on(500, 150));
+        QVERIFY(chart->rightOffset() > rightOffset + 10);
+        QCOMPARE(line(0), unmoved);
+        QTest::keyClick(window, Qt::Key_0);
+        const double step = chart->barStep();
+        QTest::wheelEvent(window, on(300, chart->mapHorizontal(unmoved["price1"].toDouble())["y"].toDouble()), QPoint(0, 240));
+        QTRY_VERIFY(chart->barStep() > step);
+        QTest::keyClick(window, Qt::Key_0);
+
+        // Another period or symbol ends what was going on.
+        QTest::keyClick(window, Qt::Key_D);
+        click(300, 250);
+        QVERIFY(!window->property("trendAnchor").isNull());
+        QTest::keyClick(window, Qt::Key_6);
+        QCOMPARE(tool(), QString());
+        QVERIFY(window->property("trendAnchor").isNull());
+        QTRY_VERIFY(!chart->empty());
+        window->setProperty("selectedDrawing", 0);
+        QTest::keyClick(window, Qt::Key_Down);
+        QCOMPARE(selected(), -1);
+        QTest::keyClick(window, Qt::Key_H);
+        QTest::keyClick(window, Qt::Key_1);
+        QCOMPARE(tool(), QString());
+        QVERIFY(!item(root, "tools")->isVisible());
+        for (int key : {Qt::Key_H, Qt::Key_D, Qt::Key_M})
+            QTest::keyClick(window, Qt::Key(key));
+        QCOMPARE(tool(), QString());
+        QVERIFY(backend.indicators()->anyEnabled());
+
+        QCOMPARE(backend.selectedSymbol(), QString("AAPL.US"));
+        QTest::keyClick(window, Qt::Key_Delete);
+        QCOMPARE(backend.watchlist()->indexOf("AAPL.US"), -1);
+
+        // The shortcuts fit the smallest window, and can all be scrolled to.
+        window->resize(640, 420);
+        QTest::keyClick(window, Qt::Key_5);
+        QTRY_COMPARE(window->height(), 420);
+        const auto right = [&](QQuickItem *of) { return of->mapToScene(QPointF(of->width(), 0)).x(); };
+        QTRY_VERIFY(right(chart) <= 640 - 16);
+        QVERIFY(item(root, "tools")->isVisible());
+        QTRY_VERIFY(right(item(root, "trendPick")) <= 640 - 16);
+        QTest::keyClick(window, '?');
+        auto *help = window->findChild<QObject *>("help");
+        QTRY_VERIFY(help->property("opened").toBool());
+        QTRY_COMPARE(window->height(), 420);
+        QTRY_VERIFY(help->property("height").toDouble() <= 420);
+        QVERIFY(help->property("width").toDouble() <= 640);
+        QTRY_VERIFY(help->property("y").toDouble() >= 0);
+        QVERIFY(help->property("x").toDouble() >= 0);
+        auto *content = help->property("contentItem").value<QQuickItem *>();
+        QVERIFY(content->property("contentHeight").toDouble() > content->height());
+        QVERIFY(content->clip());
+        int rows = 0;
+        const std::function<void(QQuickItem *)> check = [&](QQuickItem *from) {
+            for (auto *child : from->childItems()) {
+                if (auto *keys = child->objectName() == "shortcutKeys" ? child : nullptr) {
+                    ++rows;
+                    auto *action = item(keys->parentItem(), "shortcutAction");
+                    const QByteArray text = keys->property("text").toByteArray();
+                    QVERIFY2(keys->property("contentWidth").toDouble() <= keys->width(), text + " " + QByteArray::number(keys->property("contentWidth").toDouble()) + " > " + QByteArray::number(keys->width()));
+                    QVERIFY2(keys->x() + keys->width() <= action->x(), text);
+                    QVERIFY2(action->x() + action->width() <= keys->parentItem()->width() + 0.5, text);
+                }
+                check(child);
+            }
+        };
+        check(content);
+        QCOMPARE(rows, 20);
+        QTest::keyClick(window, '?');
+        QTRY_VERIFY(!help->property("visible").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
+    void windowSetsTheIndicators() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        Theme theme(dir.path());
+        FakeQuoteSource source;
+        // Says how often it has run, and fails on demand.
+        QVERIFY(QDir(dir.path()).mkpath("indicators"));
+        QVERIFY(write(dir.filePath("indicators/runs.js"), "let runs = 0\ndefineIndicator({ name: 'Runs',\n params: [{ key: 'fail', label: 'Fail', type: 'enum', options: ['no', 'yes'], default: 'no' }],\n"
+                      " compute(bars, p) { ++runs\n if (p.fail === 'yes') throw new Error('as asked')\n return [{ type: 'line', label: 'N' + runs, values: bars.close }] } })"));
+        Backend backend(&source, {}, {}, dir.filePath("indicators"));
+        backend.setDebounceInterval(10);
+        backend.setChartPeriod(4);
+        QStringList edited;
+        backend.indicators()->setEditorLauncher([&](const QString &path) { edited << path; return true; });
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        backend.start();
+        QQuickItem *root = window->contentItem();
+        auto *chart = qobject_cast<CandleChartItem *>(item(root, "chart"));
+        QTRY_VERIFY(!chart->empty());
+        QTRY_VERIFY(chart->inspectAt(0)["index"].toInt() >= 250);
+        QTest::qWait(300);
+        QVERIFY(!backend.indicators()->isLoaded()); // Not until they are wanted.
+
+        auto *popup = window->findChild<QObject *>("indicators");
+        auto *content = popup->property("contentItem").value<QQuickItem *>();
+        const auto press = [&](QQuickItem *on) {
+            // Past the double click interval of the click before.
+            QTest::mouseClick(window, Qt::LeftButton, {}, on->mapToScene(QPointF(on->width() / 2, on->height() / 2)).toPoint(),
+                              QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+        };
+        const auto part = [&](const char *indicator, const char *name) {
+            auto *of = item(content, QString("indicator-") + indicator);
+            return of ? item(of, name) : nullptr;
+        };
+        const auto labels = [&](int indicator) {
+            QStringList all;
+            for (const QVariant &series : chart->indicatorLegend().value(indicator).toMap()["series"].toList())
+                all << series.toMap()["label"].toString();
+            return all;
+        };
+
+        press(item(root, "indicatorsPick"));
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QTRY_VERIFY(part("runs", "toggle"));
+        QVERIFY(window->property("busy").toBool());
+        // The keys of the window are off, or Delete would take the symbol.
+        const int symbols = backend.watchlist()->rowCount();
+        for (int key : {Qt::Key_Delete, Qt::Key_M, Qt::Key_H, Qt::Key_1, Qt::Key_Down})
+            QTest::keyClick(window, Qt::Key(key));
+        QTest::keyClick(window, '?');
+        QCOMPARE(backend.watchlist()->rowCount(), symbols);
+        QCOMPARE(backend.chartPeriod(), 4);
+        QCOMPARE(backend.selectedSymbol(), QString("700.HK"));
+        QCOMPARE(window->property("drawTool").toString(), QString());
+        QVERIFY(!window->findChild<QObject *>("help")->property("visible").toBool());
+        QVERIFY(!backend.indicators()->anyEnabled());
+
+        // A change shows on the chart at once, and leaves what was pressed in place.
+        press(part("ma", "toggle"));
+        QCOMPARE(labels(0), (QStringList{"5", "10", "20", "60"}));
+        press(part("ma", "expand"));
+        QTRY_VERIFY(part("ma", "param-method"));
+        QTest::qWait(50);
+        auto *method = item(part("ma", "param-method"), "option1");
+        press(method);
+        QCOMPARE(labels(0), (QStringList{"E5", "E10", "E20", "E60"}));
+        QCOMPARE(item(part("ma", "param-method"), "option1"), method);
+        auto *periods = item(part("ma", "param-periods"), "text");
+        press(periods);
+        QVERIFY(periods->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        for (char c : {'9', ',', 'i'}) // The I is the field's as well.
+            QTest::keyClick(window, c);
+        QCOMPARE(periods->property("text").toString(), QString("9,i"));
+        QTest::keyClick(window, Qt::Key_Backspace);
+        for (char c : {'3', '0'})
+            QTest::keyClick(window, c);
+        QCOMPARE(labels(0).size(), 4);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(labels(0), (QStringList{"E9", "E30"}));
+        QVERIFY(!periods->hasActiveFocus());
+        QVERIFY(popup->property("visible").toBool());
+        auto *width = part("ma", "param-width");
+        for (int i = 0; i < 6; ++i)
+            press(item(width, "more"));
+        QCOMPARE(item(width, "number")->property("text").toString(), QString("3")); // Its most.
+        press(item(width, "less"));
+        QCOMPARE(item(width, "number")->property("text").toString(), QString("2.5"));
+        auto *number = item(width, "number");
+        press(number);
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(window, 'x');
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(number->property("text").toString(), QString("2.5"));
+        const auto color = [&](int i) { return chart->indicatorLegend()[0].toMap()["series"].toList()[i].toMap()["colorIndex"].toInt(); };
+        press(item(part("ma", "param-colors"), "color1"));
+        QCOMPARE(color(0), 0);
+        QCOMPARE(color(1), 2);
+        press(part("ma", "timeframe4"));
+        QVERIFY(chart->indicatorLegend().isEmpty());
+        press(part("ma", "reset"));
+        QCOMPARE(labels(0), (QStringList{"5", "10", "20", "60"}));
+
+        // Light or dark, no script runs again.
+        press(part("runs", "toggle"));
+        QTest::qWait(50);
+        const QStringList runs = labels(1);
+        QCOMPARE(runs.size(), 1);
+        int painted = chart->paintCount();
+        const QVariantList palette = chart->palette();
+        backend.toggleAppearance(theme.light());
+        QVERIFY(chart->palette() != palette);
+        QTRY_VERIFY(chart->paintCount() > painted);
+        QCOMPARE(labels(1), runs);
+
+        // What is wrong is said in both places.
+        press(part("runs", "expand"));
+        QTRY_VERIFY(part("runs", "param-fail"));
+        QTest::qWait(50);
+        press(item(part("runs", "param-fail"), "option1"));
+        QVERIFY(part("runs", "error")->isVisible());
+        QVERIFY(part("runs", "error")->property("text").toString().contains("as asked (runs.js:5)"));
+        QVERIFY(item(root, "error-runs")->isVisible());
+        QVERIFY(item(root, "legend-ma")->isVisible());
+        press(part("ma", "edit"));
+        QCOMPARE(edited, QStringList{dir.filePath("indicators/ma.js")});
+        QTRY_VERIFY(part("ma", "restore")->isVisible());
+
+        // By the same key it closes, and in the smallest window it scrolls.
+        QTest::keyClick(window, Qt::Key_I);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+
+        // New prices and another view change the legend's numbers, not its items.
+        QTest::mouseMove(window, QPoint(5, 300));
+        QTRY_VERIFY(!item(root, "crosshair")->isVisible());
+        QTRY_VERIFY(backend.selectedSubscribed());
+        const QPointer<QQuickItem> averages = item(root, "legend-ma");
+        const QPointer<QQuickItem> value = item(averages, "value");
+        const QPointer<QQuickItem> failure = item(root, "error-runs");
+        QVERIFY(averages && value && failure);
+        QSignalSpy legends(chart, &CandleChartItem::indicatorLegendChanged);
+        const auto shown = [&] { return value ? value->property("text").toString() : QString("gone"); };
+        QString before = shown();
+        QuoteSnapshot push = source.snapshot("700.HK");
+        push.timestamp += 1;
+        push.lastPrice *= 1.05;
+        source.emitPush(push);
+        QTRY_VERIFY(shown() != before);
+        before = shown();
+        chart->pan(200);
+        QTRY_VERIFY(shown() != before);
+        before = shown();
+        chart->zoomAt(100, 3);
+        chart->resetView();
+        QTRY_VERIFY(shown() != before);
+        QCOMPARE(legends.size(), 0);
+        QVERIFY(averages && averages == item(root, "legend-ma"));
+        QVERIFY(value && value == item(averages, "value"));
+        QVERIFY(failure && failure == item(root, "error-runs"));
+        backend.indicators()->setParam("ma", "periods", "5,10");
+        QCOMPARE(legends.size(), 1);
+        window->resize(640, 420);
+        QTRY_COMPARE(window->height(), 420);
+        QTest::keyClick(window, Qt::Key_I);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QVERIFY(popup->property("x").toDouble() >= 0);
+        QVERIFY(popup->property("x").toDouble() + popup->property("width").toDouble() <= 640);
+        QVERIFY(popup->property("y").toDouble() + popup->property("height").toDouble() <= 420);
+        QTRY_VERIFY(content->property("contentHeight").toDouble() > content->height());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 
     void windowFollowsTheBackend() {

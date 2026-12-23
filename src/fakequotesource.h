@@ -42,8 +42,9 @@ public:
     void setFailCatalog(bool fail) { m_failCatalog = fail; }
     void emitPush(const omatick::QuoteSnapshot &quote) { emit quotePushed(quote); }
     // Every bar there is of a symbol, for tests to change. A request gets at
-    // most the newest 120 of those it asks for.
+    // most the newest 120 of those it asks for, or as many as setPageSize() says.
     QVector<omatick::CandleBar> &candles(const QString &symbol, omatick::ChartPeriod period);
+    void setPageSize(qsizetype bars) { m_pageSize = bars; }
     // What fetchQuotes answers for a symbol.
     omatick::QuoteSnapshot snapshot(const QString &symbol) const;
 
@@ -67,6 +68,7 @@ private:
 
     Scenario m_scenario;
     bool m_offline = false;
+    qsizetype m_pageSize = 120;
     bool m_failNextFetch = false;
     bool m_holdStaticInfo = false;
     bool m_failCatalog = false;

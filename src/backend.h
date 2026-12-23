@@ -2,6 +2,7 @@
 
 #include <QElapsedTimer>
 #include <QHash>
+#include <QJsonValue>
 #include <QObject>
 #include <QPointer>
 #include <QSet>
@@ -11,6 +12,7 @@
 #include <QWindow>
 #include <algorithm>
 
+#include "indicatorengine.h"
 #include "markettypes.h"
 #include "quotesource.h"
 #include "securitycatalog.h"
@@ -48,6 +50,10 @@ class Backend : public QObject {
 
     // 0 follows the system, 1 is light and 2 is dark.
     Q_PROPERTY(int appearanceMode READ appearanceMode NOTIFY appearanceModeChanged)
+    Q_PROPERTY(IndicatorEngine *indicators READ indicators CONSTANT)
+    // The selected symbol's lines that belong on the current period, each with
+    // the index the functions below know it by.
+    Q_PROPERTY(QVariantList currentDrawings READ currentDrawings NOTIFY drawingsChanged)
 
     Q_PROPERTY(int connectionState READ connectionState NOTIFY connectionStateChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY connectionStateChanged)
@@ -62,10 +68,12 @@ public:
     // The source must outlive the backend. Without a data directory the
     // watchlist lives in memory only. The old omatick's watchlist is only ever
     // read, from the data directory's watchlist.json unless told otherwise.
+    // Without an indicators directory there are only the built-in indicators.
     explicit Backend(QuoteSource *source = nullptr, const QString &dataDirectory = {},
-                     const QString &legacyWatchlist = {}, QObject *parent = nullptr);
+                     const QString &legacyWatchlist = {}, const QString &indicatorsDirectory = {}, QObject *parent = nullptr);
 
     WatchlistModel *watchlist() { return &m_watchlist; }
+    IndicatorEngine *indicators() { return &m_indicators; }
 
     QString selectedSymbol() const { return m_selected; }
     QString selectedName() const { return selected(WatchlistModel::NameRole).toString(); }
@@ -89,10 +97,11 @@ public:
     quint64 chartRevision() const { return m_chartRevision; }
 
     int appearanceMode() const { return m_appearance; }
+    QVariantList currentDrawings() const;
     int connectionState() const { return int(m_state); }
     QString statusMessage() const;
     QStringList quotePackages() const { return m_quotePackages; }
-    QString errorMessage() const { return m_storageError.isEmpty() ? m_error : m_storageError; }
+    QString errorMessage() const { return storageError().isEmpty() ? m_error : storageError(); }
 
     QVariantList searchCandidates() const { return m_candidates; }
     QString searchHint() const { return m_hint; }
@@ -117,6 +126,14 @@ public:
     // the system's.
     Q_INVOKABLE void toggleAppearance(bool systemIsLight);
     Q_INVOKABLE void resetAppearanceToAuto() { setAppearance(0); }
+    // Lines go on the selected symbol's candles. A trendline's ends may come in
+    // either order; one that is all in one moment, or a price that isn't a
+    // number, is ignored.
+    Q_INVOKABLE void addHorizontalLine(double price);
+    Q_INVOKABLE void addTrendLine(qint64 time1, double price1, qint64 time2, double price2);
+    Q_INVOKABLE void updateHorizontalLine(int index, double price);
+    Q_INVOKABLE void updateTrendLine(int index, qint64 time1, double price1, qint64 time2, double price2);
+    Q_INVOKABLE void removeDrawing(int index);
     // Finds the input in the catalog by code, name or pinyin initials. Without a
     // catalog, or when it lacks the code, the watchlist is searched and the input
     // looked up as a symbol. Looked-up candidates come first; searchHint is empty once the
@@ -153,6 +170,7 @@ signals:
     void chartDataChanged();
     void connectionStateChanged();
     void appearanceModeChanged();
+    void drawingsChanged();
     void errorMessageChanged();
     void quotePackagesChanged();
     void searchChanged();
@@ -165,7 +183,10 @@ private:
     // The context is what failed, so the same thing succeeding clears it.
     void setError(const QString &error, const QString &context = {});
     void clearError(const QString &context);
-    void setStorageError(const QString &error);
+    // The source is the file: "watchlist", "drawings", "indicators", "prefs", or
+    // "indicatorScript" for any script. Only the same one working again clears it.
+    void setStorageError(const QString &source, const QString &error);
+    QString storageError() const;
     int retryDelay(int tries) const { return m_retryDelays.at(std::min<qsizetype>(tries, m_retryDelays.size() - 1)); }
     void showSearch(const QVariantList &found, const QString &hint);
     void setSearch(const QVariantList &candidates, const QString &hint);
@@ -173,6 +194,11 @@ private:
     void loadWatchlist(const QString &legacyPath);
     void saveWatchlist();
     void setAppearance(int mode);
+    void savePreferences();
+    void loadDrawings();
+    void saveDrawings();
+    void addDrawing(omatick::ChartDrawing drawing);
+    void updateDrawing(int index, omatick::ChartDrawing drawing);
     void selectOffset(int offset);
     void addSymbol(const omatick::SymbolCandidate &found);
     void lookUp();
@@ -218,12 +244,15 @@ private:
     QString m_dataDirectory;
     QString m_preferencesPath; // Empty to keep them in memory only.
     int m_appearance = 0;
+    QString m_drawingsPath; // Empty to keep them in memory only.
+    QHash<QString, QVector<omatick::ChartDrawing>> m_drawings; // By symbol, listed or not.
+    IndicatorEngine m_indicators;
     WatchlistModel m_watchlist;
     QString m_selected;
     omatick::ConnectionState m_state = omatick::ConnectionState::Disconnected;
     QString m_error;
     QString m_errorContext;
-    QString m_storageError; // About the watchlist file, which no reply clears.
+    QHash<QString, QString> m_storageErrors; // By source; no reply clears them.
     QStringList m_quotePackages;
     QList<int> m_retryDelays{2000, 5000, 15000, 30000};
 

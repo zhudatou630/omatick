@@ -74,7 +74,9 @@ int main(int argc, char *argv[]) {
         source = std::make_unique<LongbridgeQuoteSource>();
     const QTemporaryDir temporary;
     Backend backend(source.get(),
-                    fake ? temporary.path() : QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/omatick");
+                    fake ? temporary.path() : QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/omatick", {},
+                    fake ? temporary.path() + "/indicators"
+                         : QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/omatick/indicators");
     QObject::connect(&translator, &Translator::changed, &backend, &Backend::retranslate);
 
     QQmlApplicationEngine engine;

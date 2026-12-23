@@ -7,9 +7,12 @@
 #include <QJsonObject>
 #include <QSaveFile>
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <tuple>
 
 #include "candleseries.h"
+#include "jsonfile.h"
 #include "symbolresolver.h"
 
 using namespace omatick;
@@ -29,10 +32,27 @@ QJsonObject readPreferences(const QString &path) {
     return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
 }
 
+// Whether a line can be drawn. Puts a trendline's earlier end first.
+bool settle(ChartDrawing &drawing) {
+    if (!std::isfinite(drawing.price1) || drawing.period < 0 || drawing.period > int(ChartPeriod::Month))
+        return false;
+    if (drawing.isHorizontal())
+        return true;
+    if (!std::isfinite(drawing.price2) || drawing.time1 == drawing.time2)
+        return false;
+    if (drawing.time1 > drawing.time2) {
+        std::swap(drawing.time1, drawing.time2);
+        std::swap(drawing.price1, drawing.price2);
+    }
+    return true;
+}
+
 } // namespace
 
-Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QString &legacyWatchlist, QObject *parent)
-    : QObject(parent), m_source(source), m_dataDirectory(dataDirectory) {
+Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QString &legacyWatchlist,
+                 const QString &indicatorsDirectory, QObject *parent)
+    : QObject(parent), m_source(source), m_dataDirectory(dataDirectory),
+      m_indicators(dataDirectory.isEmpty() ? QString() : dataDirectory + "/indicators.json", indicatorsDirectory) {
     m_clock.start();
     for (QTimer *timer : {&m_refreshCloses, &m_resubscribe, &m_chartFetch, &m_chartRefresh, &m_compare, &m_olderRetry, &m_idle, &m_probeTimeout, &m_lookUp})
         timer->setSingleShot(true);
@@ -77,10 +97,15 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
     if (!m_dataDirectory.isEmpty()) {
         m_catalogPath = m_dataDirectory + "/catalog.tsv";
         m_preferencesPath = m_dataDirectory + "/prefs.json";
-        const int saved = readPreferences(m_preferencesPath)["appearanceMode"].toInt();
+        m_drawingsPath = m_dataDirectory + "/drawings.json";
+        const QJsonObject preferences = readPreferences(m_preferencesPath);
+        const int saved = preferences["appearanceMode"].toInt();
         m_appearance = saved == 1 || saved == 2 ? saved : 0;
     }
     loadWatchlist(legacyWatchlist.isEmpty() ? m_dataDirectory + "/watchlist.json" : legacyWatchlist);
+    loadDrawings();
+    setStorageError("indicators", m_indicators.storageError());
+    connect(&m_indicators, &IndicatorEngine::storageErrorChanged, this, &Backend::setStorageError);
     m_selected = m_watchlist.symbols().value(0);
 }
 
@@ -109,7 +134,6 @@ void Backend::retryConnection() {
     if (!m_source)
         return;
     setError({});
-    setStorageError({});
     m_source->disconnectSource();
     m_source->connectSource();
 }
@@ -147,9 +171,20 @@ void Backend::clearError(const QString &context) {
         setError({});
 }
 
-void Backend::setStorageError(const QString &error) {
+// The one that matters most.
+QString Backend::storageError() const {
+    for (const char *source : {"watchlist", "drawings", "indicators", "indicatorScript", "prefs"})
+        if (const QString error = m_storageErrors.value(source); !error.isEmpty())
+            return error;
+    return {};
+}
+
+void Backend::setStorageError(const QString &source, const QString &error) {
     const QString before = errorMessage();
-    m_storageError = error;
+    if (error.isEmpty())
+        m_storageErrors.remove(source);
+    else
+        m_storageErrors[source] = error;
     if (errorMessage() != before)
         emit errorMessageChanged();
 }
@@ -400,7 +435,7 @@ void Backend::loadWatchlist(const QString &legacyPath) {
                 continue;
             // Saving now would drop the rest from the user's file.
             m_dataDirectory.clear();
-            setStorageError(tr("The saved watchlist has more than %1 symbols. Only the first are shown, and changes aren't saved until it is shorter")
+            setStorageError("watchlist", tr("The saved watchlist has more than %1 symbols. Only the first are shown, and changes aren't saved until it is shorter")
                                 .arg(kMaxWatchlistSize));
             return;
         }
@@ -427,7 +462,7 @@ void Backend::loadWatchlist(const QString &legacyPath) {
         const QString aside = file.fileName() + ".broken-" + QString::number(QDateTime::currentSecsSinceEpoch());
         if (!file.rename(aside))
             m_dataDirectory.clear();
-        setStorageError(tr("The saved watchlist can't be read"));
+        setStorageError("watchlist", tr("The saved watchlist can't be read"));
         fill(defaults);
         return;
     }
@@ -454,9 +489,9 @@ void Backend::saveWatchlist() {
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly)
         || file.write(QJsonDocument(QJsonArray::fromStringList(m_watchlist.symbols())).toJson()) < 0 || !file.commit())
-        setStorageError(tr("The watchlist can't be saved: %1").arg(file.errorString()));
+        setStorageError("watchlist", tr("The watchlist can't be saved: %1").arg(file.errorString()));
     else
-        setStorageError({});
+        setStorageError("watchlist", {});
 }
 
 void Backend::toggleAppearance(bool systemIsLight) {
@@ -469,16 +504,128 @@ void Backend::setAppearance(int mode) {
         return;
     m_appearance = mode;
     emit appearanceModeChanged();
+    savePreferences();
+}
+
+// Keeps any unknown keys in the file.
+void Backend::savePreferences() {
     if (m_preferencesPath.isEmpty())
         return;
     QJsonObject preferences = readPreferences(m_preferencesPath);
-    preferences["appearanceMode"] = mode;
-    QDir().mkpath(QFileInfo(m_preferencesPath).path());
+    preferences["appearanceMode"] = m_appearance;
     QSaveFile file(m_preferencesPath);
-    file.setDirectWriteFallback(false);
-    if (!file.open(QIODevice::WriteOnly) || file.write(QJsonDocument(preferences).toJson()) < 0 || !file.commit())
-        setStorageError(tr("The settings can't be saved: %1").arg(file.errorString()));
+    setStorageError("prefs", saveJson(file, preferences) ? QString() : tr("The settings can't be saved: %1").arg(file.errorString()));
 }
+
+// ---- Drawings ----
+
+void Backend::loadDrawings() {
+    QFile file(m_drawingsPath);
+    if (m_drawingsPath.isEmpty() || !file.exists())
+        return;
+    const bool opened = file.open(QIODevice::ReadOnly);
+    const QJsonDocument saved = QJsonDocument::fromJson(opened ? file.readAll() : QByteArray());
+    file.close();
+    if (!saved.isObject()) {
+        // Set aside like a broken watchlist.
+        if (!file.rename(m_drawingsPath + ".broken-" + QString::number(QDateTime::currentSecsSinceEpoch())))
+            m_drawingsPath.clear();
+        setStorageError("drawings", tr("The saved drawings can't be read"));
+        return;
+    }
+    const QJsonObject symbols = saved.object();
+    constexpr double none = std::numeric_limits<double>::quiet_NaN();
+    for (auto symbol = symbols.begin(); symbol != symbols.end(); ++symbol)
+        for (const QJsonValue &entry : symbol.value().toArray()) {
+            ChartDrawing drawing{entry["period"].toInt(-1), entry["p1"].toDouble(none), entry["t1"].toInteger(),
+                                 entry["p2"].toDouble(none), entry["t2"].toInteger()};
+            if (settle(drawing))
+                m_drawings[symbol.key()] << drawing;
+        }
+}
+
+void Backend::saveDrawings() {
+    if (m_drawingsPath.isEmpty())
+        return;
+    QJsonObject symbols;
+    for (auto of = m_drawings.cbegin(); of != m_drawings.cend(); ++of) {
+        QJsonArray entries;
+        for (const ChartDrawing &drawing : of.value()) {
+            QJsonObject entry{{"period", drawing.period}, {"p1", drawing.price1}};
+            if (!drawing.isHorizontal()) {
+                entry["t1"] = qint64(drawing.time1);
+                entry["t2"] = qint64(drawing.time2);
+                entry["p2"] = drawing.price2;
+            }
+            entries << entry;
+        }
+        if (!entries.isEmpty())
+            symbols[of.key()] = entries;
+    }
+    QSaveFile file(m_drawingsPath);
+    setStorageError("drawings", saveJson(file, symbols) ? QString() : tr("The drawings can't be saved: %1").arg(file.errorString()));
+}
+
+QVariantList Backend::currentDrawings() const {
+    QVariantList shown;
+    if (!candles())
+        return shown;
+    const QVector<ChartDrawing> all = m_drawings.value(m_selected);
+    for (qsizetype i = 0; i < all.size(); ++i)
+        if (const ChartDrawing &drawing = all[i]; drawing.isHorizontal() || drawing.period == int(m_period))
+            shown << QVariantMap{{"index", int(i)}, {"horizontal", drawing.isHorizontal()}, {"period", drawing.period},
+                                 {"price1", drawing.price1}, {"time1", qint64(drawing.time1)},
+                                 {"price2", drawing.price2}, {"time2", qint64(drawing.time2)}};
+    return shown;
+}
+
+void Backend::addDrawing(ChartDrawing drawing) {
+    if (!candles() || m_selected.isEmpty() || !settle(drawing))
+        return;
+    m_drawings[m_selected] << drawing;
+    saveDrawings();
+    emit drawingsChanged();
+}
+
+void Backend::updateDrawing(int index, ChartDrawing drawing) {
+    const auto all = m_drawings.find(m_selected);
+    if (all == m_drawings.end() || index < 0 || index >= all->size() || all->at(index).isHorizontal() != drawing.isHorizontal())
+        return;
+    drawing.period = all->at(index).period;
+    if (!settle(drawing))
+        return;
+    (*all)[index] = drawing;
+    saveDrawings();
+    emit drawingsChanged();
+}
+
+void Backend::addHorizontalLine(double price) {
+    addDrawing({0, price});
+}
+
+void Backend::addTrendLine(qint64 time1, double price1, qint64 time2, double price2) {
+    addDrawing({int(m_period), price1, time1, price2, time2});
+}
+
+void Backend::updateHorizontalLine(int index, double price) {
+    updateDrawing(index, {0, price});
+}
+
+void Backend::updateTrendLine(int index, qint64 time1, double price1, qint64 time2, double price2) {
+    // Any candle period will do: the line keeps its own.
+    updateDrawing(index, {int(ChartPeriod::Day), price1, time1, price2, time2});
+}
+
+void Backend::removeDrawing(int index) {
+    const auto all = m_drawings.find(m_selected);
+    if (all == m_drawings.end() || index < 0 || index >= all->size())
+        return;
+    all->removeAt(index);
+    saveDrawings();
+    emit drawingsChanged();
+}
+
+// ---- Selection ----
 
 void Backend::selectSymbol(const QString &symbol) {
     if (symbol == m_selected || (!symbol.isEmpty() && m_watchlist.indexOf(symbol) < 0))
@@ -487,6 +634,7 @@ void Backend::selectSymbol(const QString &symbol) {
     m_intradayMinute = 0;
     emit selectedSymbolChanged();
     emit selectedQuoteChanged();
+    emit drawingsChanged();
     updateCandleTail();
     showChart();
     m_chartFetch.start();
@@ -509,6 +657,7 @@ void Backend::removeSymbol(const QString &symbol) {
         return;
     m_watchlist.remove(symbol);
     saveWatchlist();
+    // Its drawings stay, for when it is added again.
     m_candles.removeIf([&](const auto &series) { return series.key().startsWith("history:" + symbol + ":"); });
     m_intraday.remove(symbol);
     m_staleClose.remove(symbol);
@@ -689,6 +838,7 @@ void Backend::setChartPeriod(int period) {
     if (candles())
         m_lastCandles = m_period;
     emit chartPeriodChanged();
+    emit drawingsChanged();
     updateCandleTail();
     showChart();
     if (!m_chartFetch.isActive())

@@ -76,8 +76,6 @@ double wave(const QString &symbol, int stepsFromEnd, double amount) {
     return 1 + amount * (at(stepsFromEnd) - at(0));
 }
 
-constexpr qsizetype pageSize = 120;
-
 // When the newest bars start, newest first, up to the time of the last quote.
 QVector<std::int64_t> barTimes(const QString &symbol, ChartPeriod period, std::int64_t until) {
     constexpr int wanted = 400;
@@ -246,7 +244,7 @@ void FakeQuoteSource::fetchCandles(const QString &symbol, ChartPeriod period, in
     candleRequests << context;
     answer(context, [this, symbol, period, count] {
         const QVector<CandleBar> &all = candles(symbol, period);
-        emit candlesReceived(symbol, period, count, all.last(std::min<qsizetype>({all.size(), count, pageSize})));
+        emit candlesReceived(symbol, period, count, all.last(std::min<qsizetype>({all.size(), count, m_pageSize})));
     });
 }
 
@@ -256,7 +254,7 @@ void FakeQuoteSource::fetchHistoryCandlesBefore(const QString &symbol, ChartPeri
     answer(context, [this, symbol, period, oldest, count] {
         QVector<CandleBar> older = candles(symbol, period);
         older.removeIf([&](const CandleBar &bar) { return bar.timestamp > oldest; });
-        emit historyCandlesReceived(symbol, period, oldest, older.last(std::min<qsizetype>({older.size(), count, pageSize})));
+        emit historyCandlesReceived(symbol, period, oldest, older.last(std::min<qsizetype>({older.size(), count, m_pageSize})));
     });
 }
 

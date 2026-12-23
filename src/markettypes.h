@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QColor>
 #include <QMetaType>
 #include <QString>
 #include <QVector>
@@ -94,6 +95,36 @@ struct IntradayPoint {
     double avgPrice = 0.0;
     std::int64_t volume = 0;
     double turnover = 0.0;
+};
+
+// A line the user drew on the candles.
+struct ChartDrawing {
+    int period = 0; // 0 for a horizontal line, on every period; else a trendline on that ChartPeriod only.
+    double price1 = 0.0;
+    std::int64_t time1 = 0; // Unix seconds, the earlier end; the times are a trendline's only.
+    double price2 = 0.0;
+    std::int64_t time2 = 0;
+
+    bool isHorizontal() const { return period == 0; }
+};
+
+// Something an indicator draws over the candles.
+struct IndicatorPlot {
+    enum class Kind { Line, Band };
+    Kind kind = Kind::Line;
+    QString label;           // In the legend; without one it isn't there.
+    QVector<double> values;  // One for each bar, NaN where there is none.
+    QVector<double> values2; // A band's lower edge; the values are its upper one.
+    int colorIndex = 0;      // Into the chart's palette, unless the color is valid.
+    QColor color;
+    double width = 1.0; // In QML's pixels, 0.5 to 4.
+};
+
+struct IndicatorOutput {
+    QString id;
+    QString name;
+    QString error; // What is wrong with the script, or nothing.
+    QVector<IndicatorPlot> plots;
 };
 
 struct SymbolCandidate {

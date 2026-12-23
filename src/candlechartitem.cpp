@@ -16,6 +16,8 @@
 
 using omatick::CandleBar;
 using omatick::ChartPeriod;
+using omatick::IndicatorOutput;
+using omatick::IndicatorPlot;
 using omatick::IntradayPoint;
 
 namespace {
@@ -29,8 +31,10 @@ constexpr double VolumeShare = 0.21;
 constexpr double RoomAbove = 0.055;
 constexpr double RoomBelow = 0.17;
 constexpr double MinimumPane = 8;
-// Older candles are asked for while this many are still to the left.
-constexpr qsizetype OlderMargin = 20;
+// Older candles are asked for while this many are still to the left, enough for
+// a yearly average (MA250) to reach the left edge. Longer ones may start inside
+// the view; loading ever more for them isn't worth it.
+constexpr qsizetype OlderMargin = 250;
 
 QColor faded(QColor color, double alpha) {
     color.setAlphaF(float(color.alphaF() * alpha));
@@ -71,11 +75,25 @@ void paintFrame(QPainter *painter, const QRectF &rect, int line, const QColor &c
 
 } // namespace
 
+CandleChartItem::CandleChartItem(QQuickItem *parent) : QQuickPaintedItem(parent) {
+    setSmooth(false);
+    const auto moved = [this] {
+        ++m_layoutRevision;
+        emit layoutChanged();
+    };
+    // A new size, period, scale or view is a dataChanged() too.
+    connect(this, &CandleChartItem::dataChanged, this, moved);
+    connect(this, &CandleChartItem::pixelRatioChanged, this, moved);
+    connect(this, &CandleChartItem::labelPixelSizeChanged, this, moved);
+}
+
 void CandleChartItem::setBackend(Backend *backend) {
     if (m_backend == backend)
         return;
-    if (m_backend)
+    if (m_backend) {
         disconnect(m_backend, nullptr, this, nullptr);
+        disconnect(m_backend->indicators(), nullptr, this, nullptr);
+    }
     m_backend = backend;
     emit backendChanged();
     if (!backend)
@@ -84,6 +102,11 @@ void CandleChartItem::setBackend(Backend *backend) {
     connect(backend, &Backend::selectedQuoteChanged, this, &CandleChartItem::readSecurity);
     connect(backend, &Backend::chartPeriodChanged, this, &CandleChartItem::readSecurity);
     connect(backend, &Backend::chartDataChanged, this, &CandleChartItem::readData);
+    connect(backend->indicators(), &IndicatorEngine::changed, this, [this] {
+        evaluateIndicators();
+        emit dataChanged();
+        update();
+    });
     readSecurity();
     readData();
 }
@@ -120,9 +143,42 @@ void CandleChartItem::setCandles(const QVector<CandleBar> &bars) {
     if (rightOffset() > 0)
         for (qsizetype i = m_bars.size(); i > 0 && m_bars[i - 1].timestamp > newest; --i)
             ++m_rightOffset;
+    evaluateIndicators();
     emit dataChanged();
     if (candles())
         update();
+}
+
+void CandleChartItem::evaluateIndicators() {
+    assignIndicators(m_backend ? m_backend->indicators()->evaluate(m_bars, m_period) : QVector<IndicatorOutput>());
+}
+
+void CandleChartItem::setIndicators(const QVector<IndicatorOutput> &indicators) {
+    QVector<IndicatorOutput> fitting = indicators;
+    for (IndicatorOutput &indicator : fitting)
+        indicator.plots.removeIf([this](const IndicatorPlot &plot) {
+            return plot.values.size() != m_bars.size() || (plot.kind == IndicatorPlot::Kind::Band && plot.values2.size() != m_bars.size());
+        });
+    assignIndicators(fitting);
+    emit dataChanged();
+    update();
+}
+
+void CandleChartItem::assignIndicators(const QVector<IndicatorOutput> &indicators) {
+    m_indicators = indicators;
+    QVariantList legend;
+    for (const IndicatorOutput &indicator : m_indicators) {
+        QVariantList series;
+        for (const IndicatorPlot &plot : indicator.plots)
+            if (!plot.label.isEmpty())
+                series << QVariantMap{{"label", plot.label}, {"colorIndex", plot.colorIndex},
+                                      {"color", plot.color.isValid() ? QVariant(plot.color) : QVariant()}};
+        legend << QVariantMap{{"id", indicator.id}, {"name", indicator.name}, {"error", indicator.error}, {"series", series}};
+    }
+    if (legend == m_indicatorLegend)
+        return;
+    m_indicatorLegend = legend;
+    emit indicatorLegendChanged();
 }
 
 void CandleChartItem::zoomAt(qreal x, qreal steps) {
@@ -192,6 +248,7 @@ void CandleChartItem::setPeriod(int period) {
     if (period < int(ChartPeriod::Intraday) || period > int(ChartPeriod::Month) || period == int(m_period))
         return;
     assign(m_period, ChartPeriod(period), &CandleChartItem::periodChanged);
+    evaluateIndicators();
     emit dataChanged();
 }
 
@@ -291,6 +348,7 @@ CandleChartItem::Layout CandleChartItem::layout() const {
     const double range = (high - low) / (1 - RoomAbove - RoomBelow);
     result.low = low - range * RoomBelow;
     result.high = high + range * RoomAbove;
+    result.hasAxis = true;
     return result;
 }
 
@@ -491,7 +549,7 @@ QVariantMap CandleChartItem::inspectAt(qreal x) const {
     }
     const double change = base != 0 ? bar.close - base : 0.0;
 
-    return {
+    QVariantMap found{
         {"valid", true},
         {"index", int(index)},
         {"snapX", center(area, index) / m_pixelRatio},
@@ -513,6 +571,89 @@ QVariantMap CandleChartItem::inspectAt(qreal x) const {
         {"hasChange", base != 0},
         {"change", change},
         {"changePercent", base != 0 ? change / std::abs(base) * 100 : 0.0},
+    };
+    if (candles()) {
+        QVariantList values;
+        for (const IndicatorOutput &indicator : m_indicators)
+            for (const IndicatorPlot &plot : indicator.plots)
+                if (!plot.label.isEmpty())
+                    values << (std::isfinite(plot.values[index]) ? QVariant(plot.values[index]) : QVariant());
+        found["indicatorValues"] = values;
+    }
+    return found;
+}
+
+QVariantMap CandleChartItem::plotGeometry() const {
+    const QRectF plot = layout().price;
+    return {
+        {"valid", !plot.isEmpty()},
+        {"left", plot.left() / m_pixelRatio},
+        {"top", plot.top() / m_pixelRatio},
+        {"width", plot.width() / m_pixelRatio},
+        {"height", plot.height() / m_pixelRatio},
+        {"right", plot.right() / m_pixelRatio},
+        {"bottom", plot.bottom() / m_pixelRatio},
+    };
+}
+
+QVariantMap CandleChartItem::pointAt(qreal x, qreal y) const {
+    const Layout area = layout();
+    if (!candles() || !area.hasAxis || !std::isfinite(x) || !std::isfinite(y))
+        return {{"valid", false}};
+    const double price = area.priceAt(y * m_pixelRatio);
+    if (!std::isfinite(price) || (area.log && price <= 0))
+        return {{"valid", false}};
+    const double offset = std::clamp(std::floor((x * m_pixelRatio - area.firstX) / area.step), 0.0, double(area.count - 1));
+    const qsizetype index = area.first + qsizetype(offset);
+    return {
+        {"valid", true},
+        {"inPlot", area.price.contains(QPointF(x, y) * m_pixelRatio)},
+        {"timestamp", qint64(m_bars[index].timestamp)},
+        {"price", price},
+        {"snapX", center(area, index) / m_pixelRatio},
+        {"y", y},
+    };
+}
+
+QVariantMap CandleChartItem::mapHorizontal(double price) const {
+    const Layout area = layout();
+    if (!candles() || !area.hasAxis || !std::isfinite(price) || (area.log && price <= 0))
+        return {{"valid", false}};
+    return {{"valid", true}, {"y", std::round(area.y(price)) / m_pixelRatio}};
+}
+
+QVariantMap CandleChartItem::mapTrend(qint64 time1, double price1, qint64 time2, double price2) const {
+    const Layout area = layout();
+    if (time1 > time2) {
+        std::swap(time1, time2);
+        std::swap(price1, price2);
+    }
+    if (!candles() || !area.hasAxis || m_bars.size() < 2 || !std::isfinite(price1) || !std::isfinite(price2)
+        || (area.log && std::min(price1, price2) <= 0) || time1 < m_bars.first().timestamp || time2 > m_bars.last().timestamp)
+        return {{"valid", false}};
+    // The bar of that time, or else the one before it.
+    const auto indexOf = [this](qint64 time) {
+        const auto bar = std::lower_bound(m_bars.cbegin(), m_bars.cend(), time,
+                                          [](const CandleBar &b, qint64 t) { return b.timestamp < t; });
+        return bar - m_bars.cbegin() - (bar->timestamp == time ? 0 : 1);
+    };
+    const qsizetype index1 = indexOf(time1);
+    const qsizetype index2 = indexOf(time2);
+    if (index1 == index2)
+        return {{"valid", false}};
+    const double x1 = center(area, index1) / m_pixelRatio;
+    const double x2 = center(area, index2) / m_pixelRatio;
+    const double y1 = area.y(price1) / m_pixelRatio;
+    const double y2 = area.y(price2) / m_pixelRatio;
+    const double endX = std::max(x2, area.price.right() / m_pixelRatio);
+    return {
+        {"valid", true},
+        {"x1", x1},
+        {"y1", y1},
+        {"x2", x2},
+        {"y2", y2},
+        {"endX", endX},
+        {"endY", y1 + (y2 - y1) * (endX - x1) / (x2 - x1)},
     };
 }
 
@@ -576,6 +717,63 @@ void CandleChartItem::paintCandles(QPainter *painter, const Layout &area) const 
         else
             painter->fillRect(body, color);
     }
+    if (area.hasAxis)
+        paintIndicators(painter, area);
+}
+
+// They don't count for the price axis, so the pane may cut them off.
+void CandleChartItem::paintIndicators(QPainter *painter, const Layout &area) const {
+    // The runs of bars that have a place, from the one before the first visible
+    // one, to reach the left edge.
+    const auto eachRun = [&](const auto &has, const auto &draw) {
+        const qsizetype end = area.first + area.count;
+        for (qsizetype from = std::max<qsizetype>(0, area.first - 1), to; from < end; from = to + 1) {
+            to = from;
+            while (to < end && has(to))
+                ++to;
+            if (to > from)
+                draw(from, to);
+        }
+    };
+    const auto has = [&](double value) { return std::isfinite(value) && (!area.log || value > 0); };
+    const auto eachPlot = [&](IndicatorPlot::Kind kind, const auto &draw) {
+        for (const IndicatorOutput &indicator : m_indicators)
+            for (const IndicatorPlot &plot : indicator.plots)
+                if (plot.kind == kind)
+                    draw(plot, plot.color.isValid() ? plot.color : m_palette.value(plot.colorIndex).value<QColor>());
+    };
+
+    painter->save();
+    painter->setClipRect(area.price);
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setBrush(Qt::NoBrush);
+    // The bands first, so that no line is ever behind one.
+    eachPlot(IndicatorPlot::Kind::Band, [&](const IndicatorPlot &plot, const QColor &color) {
+        eachRun([&](qsizetype bar) { return has(plot.values[bar]) && has(plot.values2[bar]); },
+                [&](qsizetype from, qsizetype to) {
+                    QPolygonF band;
+                    for (qsizetype bar = from; bar < to; ++bar)
+                        band << QPointF(center(area, bar), area.y(plot.values[bar]));
+                    for (qsizetype bar = to - 1; bar >= from; --bar)
+                        band << QPointF(center(area, bar), area.y(plot.values2[bar]));
+                    QPainterPath path;
+                    path.addPolygon(band);
+                    path.closeSubpath();
+                    painter->fillPath(path, faded(color, 0.10));
+                });
+    });
+    eachPlot(IndicatorPlot::Kind::Line, [&](const IndicatorPlot &plot, const QColor &color) {
+        QPainterPath line;
+        eachRun([&](qsizetype bar) { return has(plot.values[bar]); },
+                [&](qsizetype from, qsizetype to) {
+                    line.moveTo(center(area, from), area.y(plot.values[from]));
+                    for (qsizetype bar = from + 1; bar < to; ++bar)
+                        line.lineTo(center(area, bar), area.y(plot.values[bar]));
+                });
+        painter->setPen(QPen(faded(color, 0.85), plot.width * m_pixelRatio));
+        painter->drawPath(line);
+    });
+    painter->restore();
 }
 
 void CandleChartItem::paintIntraday(QPainter *painter, const Layout &area) const {
@@ -667,7 +865,7 @@ void CandleChartItem::paintLabels(QPainter *painter, const Layout &area) const {
         const double y = at * plotBottom;
         const double price = area.priceAt(at * area.price.bottom());
         const QString text = QLocale().toString(price, 'f', m_priceDecimals);
-        if ((positive && !area.log && price <= 0) || text == previous || std::abs(y - lastY) < clearance || y - previousY < labelHeight)
+        if (!area.hasAxis || (positive && !area.log && price <= 0) || text == previous || std::abs(y - lastY) < clearance || y - previousY < labelHeight)
             continue;
         painter->drawText(QRectF(left, y - labelHeight / 2, labelWidth, labelHeight), Qt::AlignCenter, text);
         previous = text;

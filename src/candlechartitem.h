@@ -53,22 +53,48 @@ class CandleChartItem : public QQuickPaintedItem {
     Q_PROPERTY(int cornerRadius READ cornerRadius WRITE setCornerRadius NOTIFY cornerRadiusChanged)
     Q_PROPERTY(QString fontFamily READ fontFamily WRITE setFontFamily NOTIFY fontFamilyChanged)
     Q_PROPERTY(int labelPixelSize READ labelPixelSize WRITE setLabelPixelSize NOTIFY labelPixelSizeChanged)
+    // The colors indicators name by number. New ones only repaint; no script
+    // runs. Final, as it takes the place of an Item's own palette.
+    Q_PROPERTY(QVariantList palette READ palette WRITE setPalette NOTIFY paletteChanged FINAL)
+    // What the indicators draw, but not its values, which are inspectAt()'s: a
+    // list of {id, name, error, series: [{label, colorIndex, color}]}. A color
+    // that is undefined is the palette's. Neither new prices nor moving the view
+    // change it.
+    Q_PROPERTY(QVariantList indicatorLegend READ indicatorLegend NOTIFY indicatorLegendChanged)
+    // For bindings on what plotGeometry(), pointAt() and the map functions
+    // answer: it changes whenever that may.
+    Q_PROPERTY(quint64 layoutRevision READ layoutRevision NOTIFY layoutChanged)
     Q_PROPERTY(int paintCount READ paintCount NOTIFY paintCountChanged)
 
 public:
-    explicit CandleChartItem(QQuickItem *parent = nullptr) : QQuickPaintedItem(parent) { setSmooth(false); }
+    explicit CandleChartItem(QQuickItem *parent = nullptr);
 
     // Both take oldest first, and drop entries whose prices aren't usable.
     // Bars added at the end don't move a view of older ones, nor do bars added
     // in front.
     void setCandles(const QVector<omatick::CandleBar> &bars);
     void setIntradayPoints(const QVector<omatick::IntradayPoint> &points);
+    // The backend's do this by themselves. For a chart without one, which
+    // forgets them with every setCandles(); what doesn't fit the bars is dropped.
+    void setIndicators(const QVector<omatick::IndicatorOutput> &indicators);
 
     // The bar or point nearest to x, or only {valid: false} when there is none.
     // `index` counts the entries the chart kept, and changePercent is in percent
     // (1.5 is 1.5%). A candle's change is against the bar before, an intraday one
-    // against prevClose; without either hasChange is false and it is 0.
+    // against prevClose; without either hasChange is false and it is 0. A candle
+    // also has `indicatorValues`, one for each series of indicatorLegend in turn,
+    // undefined where there is none.
     Q_INVOKABLE QVariantMap inspectAt(qreal x) const;
+
+    // Between prices and places on the candles, for lines drawn over them, all in
+    // QML's pixels. The answers are {valid: false} where there is no such place.
+    Q_INVOKABLE QVariantMap plotGeometry() const;
+    // The price at y and the visible candle nearest to x.
+    Q_INVOKABLE QVariantMap pointAt(qreal x, qreal y) const;
+    Q_INVOKABLE QVariantMap mapHorizontal(double price) const;
+    // The two points, the earlier first, and where the line through them leaves
+    // on the right. Both have to be within the loaded candles.
+    Q_INVOKABLE QVariantMap mapTrend(qint64 time1, double price1, qint64 time2, double price2) const;
 
     // The view of the candles; the intraday chart always shows its whole day.
     // Zooming keeps what is under x in place.
@@ -114,6 +140,9 @@ public:
     int cornerRadius() const { return m_cornerRadius; }
     QString fontFamily() const { return m_fontFamily; }
     int labelPixelSize() const { return m_labelPixelSize; }
+    QVariantList palette() const { return m_palette; }
+    QVariantList indicatorLegend() const { return m_indicatorLegend; }
+    quint64 layoutRevision() const { return m_layoutRevision; }
     int paintCount() const { return m_paintCount; }
 
     void setBackend(Backend *backend);
@@ -136,6 +165,7 @@ public:
     void setCornerRadius(int radius) { assign(m_cornerRadius, radius, &CandleChartItem::cornerRadiusChanged); }
     void setFontFamily(const QString &family) { assign(m_fontFamily, family, &CandleChartItem::fontFamilyChanged); }
     void setLabelPixelSize(int size) { assign(m_labelPixelSize, std::max(size, 1), &CandleChartItem::labelPixelSizeChanged); }
+    void setPalette(const QVariantList &colors) { assign(m_palette, colors, &CandleChartItem::paletteChanged); }
 
 signals:
     void backendChanged();
@@ -159,6 +189,9 @@ signals:
     void cornerRadiusChanged();
     void fontFamilyChanged();
     void labelPixelSizeChanged();
+    void paletteChanged();
+    void indicatorLegendChanged();
+    void layoutChanged();
     void paintCountChanged();
 
 protected:
@@ -178,6 +211,7 @@ private:
         int line = 1;        // How thick a wick or an outline is.
         int body = 1;        // How wide a candle is.
         bool log = false;
+        bool hasAxis = false; // Without one no price has a place: nothing visible can be drawn.
         double low = 0; // On the axis: of the logarithm, when log.
         double high = 1;
 
@@ -200,6 +234,8 @@ private:
 
     void readSecurity();
     void readData();
+    void evaluateIndicators();
+    void assignIndicators(const QVector<omatick::IndicatorOutput> &indicators);
     bool candles() const { return m_period != omatick::ChartPeriod::Intraday; }
     // A logarithm has no place for the prices of zero and less that adjusting
     // for dividends gives very old bars. Those keep their slot, empty.
@@ -220,11 +256,14 @@ private:
     Mark markOf(qsizetype index, const QDateTime &time, const QDateTime &before) const;
     const QVector<Mark> &marks() const;
     void paintCandles(QPainter *painter, const Layout &layout) const;
+    void paintIndicators(QPainter *painter, const Layout &layout) const;
     void paintIntraday(QPainter *painter, const Layout &layout) const;
     void paintLabels(QPainter *painter, const Layout &layout) const;
 
     QPointer<Backend> m_backend;
     QVector<omatick::CandleBar> m_bars;
+    QVector<omatick::IndicatorOutput> m_indicators; // Of these bars.
+    QVariantList m_indicatorLegend;
     QVector<omatick::IntradayPoint> m_points;
     omatick::ChartPeriod m_period = omatick::ChartPeriod::Intraday;
     QString m_shown; // The symbol and period the candles are of.
@@ -249,6 +288,8 @@ private:
     int m_cornerRadius = 0;
     QString m_fontFamily;
     int m_labelPixelSize = 11;
+    QVariantList m_palette{"#E2B76A", "#7AB8D9", "#C48EC4", "#8E97A4", "#7BBF9A", "#D98A6C"};
+    quint64 m_layoutRevision = 0;
     int m_paintCount = 0;
     // Finding the marks takes a time zone lookup for every entry, so they are
     // kept until the entries change by more than their prices.
