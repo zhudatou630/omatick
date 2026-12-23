@@ -213,8 +213,8 @@ void FakeQuoteSource::fetchStaticInfo(const QStringList &symbols, quint64 reques
         answer("staticInfo:" + QString::number(request), reply);
 }
 
-QVector<CandleBar> &FakeQuoteSource::candles(const QString &symbol, ChartPeriod period) {
-    QVector<CandleBar> &bars = m_candles[historyContext(symbol, period)];
+QVector<CandleBar> &FakeQuoteSource::candles(const QString &symbol, ChartPeriod period, AdjustType adjust) {
+    QVector<CandleBar> &bars = m_candles[historyContext(symbol, period, adjust)];
     const QuoteSnapshot today = snapshot(symbol);
     if (!bars.isEmpty() || !today.hasValidQuote)
         return bars;
@@ -236,25 +236,29 @@ QVector<CandleBar> &FakeQuoteSource::candles(const QString &symbol, ChartPeriod 
                           close, volume, double(volume) * close};
     }
     std::reverse(bars.begin(), bars.end());
+    if (adjust == AdjustType::None)
+        for (qsizetype i = 0; i < bars.size() - 20; ++i)
+            for (double CandleBar::*price : {&CandleBar::open, &CandleBar::high, &CandleBar::low, &CandleBar::close})
+                bars[i].*price *= 1.25;
     return bars;
 }
 
-void FakeQuoteSource::fetchCandles(const QString &symbol, ChartPeriod period, int count) {
-    const QString context = candlesContext(symbol, period, count);
+void FakeQuoteSource::fetchCandles(const QString &symbol, ChartPeriod period, int count, AdjustType adjust) {
+    const QString context = candlesContext(symbol, period, count, adjust);
     candleRequests << context;
-    answer(context, [this, symbol, period, count] {
-        const QVector<CandleBar> &all = candles(symbol, period);
-        emit candlesReceived(symbol, period, count, all.last(std::min<qsizetype>({all.size(), count, m_pageSize})));
+    answer(context, [this, symbol, period, count, adjust] {
+        const QVector<CandleBar> &all = candles(symbol, period, adjust);
+        emit candlesReceived(symbol, period, adjust, count, all.last(std::min<qsizetype>({all.size(), count, m_pageSize})));
     });
 }
 
-void FakeQuoteSource::fetchHistoryCandlesBefore(const QString &symbol, ChartPeriod period, qint64 oldest, int count) {
-    const QString context = historyContext(symbol, period);
+void FakeQuoteSource::fetchHistoryCandlesBefore(const QString &symbol, ChartPeriod period, qint64 oldest, int count, AdjustType adjust) {
+    const QString context = historyContext(symbol, period, adjust);
     historyRequests << context;
-    answer(context, [this, symbol, period, oldest, count] {
-        QVector<CandleBar> older = candles(symbol, period);
+    answer(context, [this, symbol, period, oldest, count, adjust] {
+        QVector<CandleBar> older = candles(symbol, period, adjust);
         older.removeIf([&](const CandleBar &bar) { return bar.timestamp > oldest; });
-        emit historyCandlesReceived(symbol, period, oldest, older.last(std::min<qsizetype>({older.size(), count, m_pageSize})));
+        emit historyCandlesReceived(symbol, period, adjust, oldest, older.last(std::min<qsizetype>({older.size(), count, m_pageSize})));
     });
 }
 

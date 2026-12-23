@@ -20,6 +20,10 @@ Popup {
     // Reading them loads the scripts, so not before they are shown.
     readonly property var items: visible ? backend.indicators.items : []
     property string expanded: "" // The indicator whose parameters are shown.
+    function openExpanded(id) {
+        expanded = id
+        open()
+    }
 
     // Those of the built-in scripts; a user's are shown as written.
     readonly property var labels: ({
@@ -133,7 +137,7 @@ Popup {
         LayoutMirroring.childrenInherit: true
 
         // The window's own doesn't reach it past a modal popup.
-        Shortcut { sequence: "I"; enabled: popup.opened; onActivated: popup.close() }
+        Shortcut { sequence: "Alt+I"; enabled: popup.opened; onActivated: popup.close() }
 
         ColumnLayout {
             id: column

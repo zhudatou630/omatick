@@ -249,6 +249,7 @@ QString blurIn(const QImage &image, const QRect &area, const CandleChartItem &ch
     QList<QColor> palette{paper, chart.upColor(), chart.downColor(),
                           over(chart.upColor(), (chart.hollowRises() ? 44 : 64) / 255.0 * densityFade, paper),
                           over(chart.downColor(), (chart.hollowRises() ? 92 : 138) / 255.0 * densityFade, paper)};
+    palette << over(chart.mutedColor(), 0.5, paper); // The last price's line.
     if (step <= 3 && chart.hollowRises())
         palette << over(chart.upColor(), 0.52, paper);
     for (int y = area.top(); y <= area.bottom(); ++y) {
@@ -307,6 +308,80 @@ QVector<omatick::IntradayPoint> intradayPoints(int count, double price, double a
         points.append({1704159000 + i * 60LL, price * (1 + 0.004 * std::sin(i / 25.0)), average, 500 + i % 11 * 90, 1e4});
     return points;
 }
+
+// The whole window over made-up quotes, on the daily candles of 700.HK, with
+// the averages on and all the candles it wants loaded.
+struct Shown {
+    QTemporaryDir dir;
+    Translator translator{dir.path() + "/language"};
+    Theme theme{dir.path()};
+    FakeQuoteSource source;
+    Backend backend{&source};
+    QStringList warnings;
+    QQmlApplicationEngine engine; // Goes first, as its bindings use the others.
+    QQuickWindow *window = nullptr;
+    QQuickItem *root = nullptr;
+    CandleChartItem *chart = nullptr;
+
+    bool show() {
+        backend.setDebounceInterval(10);
+        backend.setChartPeriod(4);
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [this](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        if (!window || !QTest::qWaitForWindowExposed(window))
+            return false;
+        window->requestActivate();
+        backend.start();
+        root = window->contentItem();
+        chart = qobject_cast<CandleChartItem *>(item(root, "chart"));
+        const bool loaded = QTest::qWaitForWindowActive(window) && QTest::qWaitFor([this] { return chart->inspectAt(0)["index"].toInt() >= 250; });
+        QTest::qWait(300);
+        return loaded;
+    }
+    QQuickItem *part(const char *name) const { return item(root, name); }
+    bool visible(const char *name) const { return part(name) && part(name)->isVisible(); }
+    QString text(const char *name) const { return part(name)->property("text").toString(); }
+    QObject *popup(const char *name) const { return window->findChild<QObject *>(name); }
+    QVariantMap drawing(int i) const { return backend.currentDrawings().value(i).toMap(); }
+    int selected() const { return window->property("selectedDrawing").toInt(); }
+    QPoint at(double x, double y) const { return chart->mapToScene(QPointF(x, y)).toPoint(); }
+
+    void key(int key, Qt::KeyboardModifiers modifiers = {}) { QTest::keyClick(window, Qt::Key(key), modifiers); }
+    void type(const char *text) {
+        for (; *text; ++text)
+            QTest::keyClick(window, *text);
+    }
+    void move(double x, double y, Qt::KeyboardModifiers modifiers = {}, Qt::MouseButton button = Qt::NoButton) {
+        QTest::mouseEvent(QTest::MouseMove, window, button, modifiers, at(x, y));
+    }
+    void click(double x, double y, Qt::KeyboardModifiers modifiers = {}) {
+        // Past the double click interval of the click before.
+        QTest::mouseClick(window, Qt::LeftButton, modifiers, at(x, y), QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+    }
+    void press(const char *name) {
+        QTest::qWait(50); // Until it is in its place.
+        const QPointF to = chart->mapFromItem(part(name), QPointF(part(name)->width() / 2, part(name)->height() / 2));
+        click(to.x(), to.y());
+    }
+    // Without letting go.
+    void hold(const QPointF &from, const QPointF &to, Qt::KeyboardModifiers modifiers = {}) {
+        QTest::mousePress(window, Qt::LeftButton, modifiers, at(from.x(), from.y()), 500);
+        for (int i = 1; i <= 20; ++i)
+            move(from.x() + (to.x() - from.x()) * i / 20, from.y() + (to.y() - from.y()) * i / 20, modifiers, Qt::LeftButton);
+    }
+    void release(const QPointF &to, Qt::KeyboardModifiers modifiers = {}) { QTest::mouseRelease(window, Qt::LeftButton, modifiers, at(to.x(), to.y())); }
+    void drag(const QPointF &from, const QPointF &to, Qt::KeyboardModifiers modifiers = {}) {
+        hold(from, to, modifiers);
+        release(to, modifiers);
+    }
+};
 
 } // namespace
 
@@ -474,7 +549,7 @@ private slots:
         backend.start();
         QTRY_COMPARE(backend.currentCandles().size(), 120);
         const CandleBar before = backend.currentCandles().last();
-        QCOMPARE(source.candleRequests, QStringList{"candles:AAPL.US:4:1000"});
+        QCOMPARE(source.candleRequests, QStringList{"candles:AAPL.US:4:0:1000"});
         QTRY_VERIFY(backend.selectedSubscribed());
 
         // 23:59 UTC is still the same afternoon in New York: replaced whole.
@@ -545,7 +620,7 @@ private slots:
         backend.start();
         QTRY_COMPARE(backend.currentCandles().size(), 120);
         QTRY_VERIFY(backend.selectedSubscribed());
-        QCOMPARE(source.candleRequests, QStringList{"candles:700.HK:1:1000"});
+        QCOMPARE(source.candleRequests, QStringList{"candles:700.HK:1:0:1000"});
 
         // The quote moves the bar it falls in, and no more than its prices.
         const CandleBar before = backend.currentCandles().last();
@@ -567,7 +642,7 @@ private slots:
             QTest::qWait(5);
         }
         QTRY_COMPARE(backend.currentCandles().last().volume, 4242);
-        QCOMPARE(source.candleRequests.mid(1), QStringList{"candles:700.HK:1:2"});
+        QCOMPARE(source.candleRequests.mid(1), QStringList{"candles:700.HK:1:0:2"});
 
         // Hidden, it waits until the window is seen again.
         source.candleRequests.clear();
@@ -583,7 +658,7 @@ private slots:
         backend.setChartPeriod(int(ChartPeriod::Week));
         QVERIFY(backend.currentCandles().isEmpty());
         backend.setChartPeriod(int(ChartPeriod::Month));
-        QCOMPARE(source.candleRequests.last(2), (QStringList{"candles:700.HK:5:1000", "candles:700.HK:6:1000"}));
+        QCOMPARE(source.candleRequests.last(2), (QStringList{"candles:700.HK:5:0:1000", "candles:700.HK:6:0:1000"}));
         backend.setChartPeriod(int(ChartPeriod::Min5));
         QCOMPARE(backend.currentCandles().size(), 120);
     }
@@ -614,7 +689,7 @@ private slots:
         // The server knows of trades the pushes haven't told about yet.
         QVector<CandleBar> reply = backend.currentCandles().last(2);
         reply.last() = {reply.last().timestamp, 605, 690, 590, 688, 987654321, 1e12};
-        emit source.candlesReceived("700.HK", ChartPeriod(period), 2, reply);
+        emit source.candlesReceived("700.HK", ChartPeriod(period), AdjustType::Forward, 2, reply);
         QCOMPARE(backend.currentCandles().last(), reply.last());
 
         // Nor does the old quote come back another way.
@@ -662,7 +737,7 @@ private slots:
         push.lastPrice = 614;
         push.volume += 100;
         source.emitPush(push);
-        emit source.candlesReceived("700.HK", ChartPeriod(period), 2, reply);
+        emit source.candlesReceived("700.HK", ChartPeriod(period), AdjustType::Forward, 2, reply);
         QCOMPARE(backend.currentCandles().last().close, 614.0);
         if (period == int(ChartPeriod::Day))
             QCOMPARE(backend.currentCandles().last().volume, push.volume);
@@ -833,7 +908,7 @@ private slots:
         backend.start();
         QTRY_COMPARE(backend.currentCandles().size(), 400);
         QTRY_VERIFY(backend.selectedSubscribed());
-        chart.pan(60);
+        chart.pan(60 + 8 * CandleChartItem::DefaultRightMargin);
         const int offset = chart.rightOffset();
         QVERIFY(offset > 5);
         const auto seen = [&](double x) {
@@ -861,7 +936,7 @@ private slots:
         QSignalSpy history(&source, &QuoteSource::historyCandlesReceived);
         backend.loadOlderCandles();
         QTRY_COMPARE(backend.currentCandles(), all);
-        QCOMPARE(history[0][2].toLongLong(), oldest);
+        QCOMPARE(history[0][3].toLongLong(), oldest);
         QCOMPARE(chart.rightOffset(), offset);
         QCOMPARE(seen(200), before);
 
@@ -959,7 +1034,7 @@ private slots:
             QCOMPARE(backend.appearanceMode(), 2);
         }
         QCOMPARE(QJsonDocument::fromJson(read(path)).object(),
-                 (QJsonObject{{"other", true}, {"appearanceMode", 2}}));
+                 (QJsonObject{{"other", true}, {"appearanceMode", 2}, {"showOhlc", true}, {"showVolume", true}, {"adjustType", "forward"}}));
         QCOMPARE(Backend(nullptr, dir.path()).appearanceMode(), 2);
         for (const char *broken : {"nonsense", "{\"appearanceMode\": 7}", "[1]"}) {
             QVERIFY(write(path, broken));
@@ -986,7 +1061,8 @@ private slots:
             backend.addHorizontalLine(410.5);
             QCOMPARE(changes.size(), 2);
             QCOMPARE(line(backend, 0), (QVariantMap{{"index", 0}, {"horizontal", false}, {"period", 4}, {"price1", 1.5},
-                                                    {"time1", 100LL}, {"price2", 2.5}, {"time2", 200LL}}));
+                                                    {"time1", 100LL}, {"price2", 2.5}, {"time2", 200LL},
+                                                    {"rect", false}, {"extendRight", false}}));
 
             // A trendline is its own period's; a horizontal line is on them all,
             // and is still known by its place among all of the symbol's.
@@ -1020,7 +1096,7 @@ private slots:
             QVERIFY(backend.currentDrawings().isEmpty());
             backend.removeSymbol("700.HK");
         }
-        const QJsonObject trend{{"period", 4}, {"t1", 150}, {"p1", 1}, {"t2", 300}, {"p2", 3}};
+        const QJsonObject trend{{"period", 4}, {"t1", 150}, {"p1", 1}, {"t2", 300}, {"p2", 3}, {"extendRight", false}};
         QCOMPARE(QJsonDocument::fromJson(read(dir.filePath("drawings.json"))).object(),
                  (QJsonObject{{"700.HK", QJsonArray{trend, QJsonObject{{"period", 0}, {"p1", 420}}}}}));
 
@@ -1035,6 +1111,365 @@ private slots:
         QCOMPARE(backend.currentDrawings().size(), 2);
         QCOMPARE(line(backend, 0)["time1"].toLongLong(), 150);
         QCOMPARE(line(backend, 1)["price1"].toDouble(), 420.0);
+    }
+
+    void ohlcPreferenceIsRemembered() {
+        QTemporaryDir dir;
+        {
+            Backend backend(nullptr, dir.path());
+            QVERIFY(backend.showOhlc());
+            QSignalSpy changes(&backend, &Backend::showOhlcChanged);
+            backend.toggleShowOhlc();
+            QVERIFY(!backend.showOhlc());
+            QCOMPARE(changes.size(), 1);
+        }
+        Backend backend(nullptr, dir.path());
+        QVERIFY(!backend.showOhlc());
+        backend.toggleAppearance(false); // Which saves the same file.
+        QVERIFY(!Backend(nullptr, dir.path()).showOhlc());
+    }
+
+    void drawingKindsAreKept() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("drawings.json");
+        // The first two as they were saved before there were rectangles. A
+        // horizontal line is never one, nor does a rectangle go on.
+        QVERIFY(write(path, R"({"700.HK": [{"period": 4, "t1": 1, "p1": 1, "t2": 2, "p2": 2}, {"period": 0, "p1": 7},
+            {"period": 4, "t1": 1, "p1": 1, "t2": 2, "p2": 2, "rect": true, "extendRight": true}, {"period": 0, "p1": 8, "rect": true, "extendRight": true}]})"));
+        const auto kinds = [](const Backend &backend) {
+            QStringList all;
+            for (const QVariant &each : backend.currentDrawings()) {
+                const QVariantMap drawing = each.toMap();
+                all << (drawing["horizontal"].toBool() ? "h" : drawing["rect"].toBool() ? "r" : "t") + QString(drawing["extendRight"].toBool() ? ">" : "");
+            }
+            return all;
+        };
+        {
+            Backend backend(nullptr, dir.path());
+            backend.setChartPeriod(4);
+            QCOMPARE(kinds(backend), (QStringList{"t>", "h", "r", "h"}));
+            backend.addTrendLine(1, 1, 2, 2);
+            backend.addTrendLine(1, 1, 2, 2, true);
+            backend.addRectDrawing(20, 5, 10, 6);
+            QCOMPARE(kinds(backend), (QStringList{"t>", "h", "r", "h", "t", "t>", "r"}));
+
+            QSignalSpy changes(&backend, &Backend::drawingsChanged);
+            backend.updateTrendLine(2, 3, 3, 4, 4); // Each is only changed as what it is.
+            backend.updateHorizontalLine(2, 3);
+            backend.updateRectDrawing(0, 3, 3, 4, 4);
+            backend.updateRectDrawing(1, 3, 3, 4, 4);
+            backend.toggleDrawingExtend(1);
+            backend.toggleDrawingExtend(2);
+            backend.toggleDrawingExtend(-1);
+            backend.toggleDrawingExtend(7);
+            backend.addRectDrawing(5, 1, 5, 2);
+            backend.addRectDrawing(5, 1, 6, 1); // No height.
+            backend.updateRectDrawing(2, 5, 1, 6, 1);
+            QCOMPARE(changes.size(), 0);
+            QVERIFY(backend.canUndoDrawing());
+
+            backend.updateTrendLine(0, 3, 4, 4, 4); // A line may well be level.
+            backend.updateRectDrawing(6, 40, 1, 30, 2);
+            backend.toggleDrawingExtend(4);
+            backend.toggleDrawingExtend(5);
+            QCOMPARE(changes.size(), 4);
+        }
+        Backend backend(nullptr, dir.path());
+        backend.setChartPeriod(4);
+        QCOMPARE(kinds(backend), (QStringList{"t>", "h", "r", "h", "t>", "t", "r"}));
+        const QVariantMap rect = backend.currentDrawings().last().toMap();
+        QCOMPARE(rect["time1"].toLongLong(), 30);
+        QCOMPARE(rect["price1"].toDouble(), 2.0);
+    }
+
+    void drawingsAreUndone() {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        backend.undoDrawing();
+        backend.setChartPeriod(4);
+        QVERIFY(!backend.canUndoDrawing());
+        QList<QVariantList> states{backend.currentDrawings()};
+        const QList<std::function<void()>> steps{
+            [&] { backend.addHorizontalLine(5); },
+            [&] { backend.addTrendLine(1, 1, 2, 2); },
+            [&] { backend.addRectDrawing(1, 1, 2, 2); },
+            [&] { backend.toggleDrawingExtend(1); },
+            [&] { backend.updateHorizontalLine(0, 6); },
+            [&] { backend.updateTrendLine(1, 1, 3, 2, 4); },
+            [&] { backend.updateRectDrawing(2, 1, 3, 2, 4); },
+            [&] { backend.removeDrawing(1); },
+        };
+        for (const auto &step : steps) {
+            step();
+            QVERIFY(backend.currentDrawings() != states.last());
+            states << backend.currentDrawings();
+        }
+        backend.updateHorizontalLine(0, 6); // Nothing new, so nothing to undo.
+        backend.removeDrawing(9);
+        while (states.size() > 1) {
+            states.removeLast();
+            QVERIFY(backend.canUndoDrawing());
+            backend.undoDrawing();
+            QCOMPARE(backend.currentDrawings(), states.last());
+            Backend saved(nullptr, dir.path());
+            saved.setChartPeriod(4);
+            QCOMPARE(saved.currentDrawings(), states.last());
+        }
+        QVERIFY(!backend.canUndoDrawing());
+
+        // Only so many, and only for the symbol and period on show.
+        for (int i = 1; i <= 60; ++i)
+            backend.addHorizontalLine(i);
+        for (int i = 0; i < 60; ++i)
+            backend.undoDrawing();
+        QCOMPARE(backend.currentDrawings().size(), 10);
+        backend.addHorizontalLine(1);
+        backend.setChartPeriod(5);
+        QVERIFY(!backend.canUndoDrawing());
+        backend.addHorizontalLine(2);
+        backend.selectSymbol("AAPL.US");
+        QVERIFY(!backend.canUndoDrawing());
+        backend.undoDrawing();
+        backend.selectSymbol("700.HK");
+        QCOMPARE(backend.currentDrawings().size(), 12);
+    }
+
+    void adjustmentsAreKeptApart() {
+        QTemporaryDir dir;
+        FakeQuoteSource source;
+        const auto newest = [&](AdjustType adjust) { return source.candles("700.HK", ChartPeriod::Day, adjust).last(120); };
+        QVERIFY(newest(AdjustType::Forward) != newest(AdjustType::None));
+        {
+            Backend backend(&source, dir.path());
+            backend.setDebounceInterval(10);
+            backend.setChartPeriod(4);
+            QCOMPARE(backend.adjustType(), 0);
+            QSignalSpy changes(&backend, &Backend::adjustTypeChanged);
+            backend.setAdjustType(2);
+            backend.setAdjustType(-1);
+            backend.setAdjustType(0);
+            QCOMPARE(changes.size(), 0);
+            backend.start();
+            QTRY_COMPARE(source.candleRequests, QStringList{"candles:700.HK:4:0:1000"});
+            // Switched while the first reply is on its way, which then isn't taken
+            // for the other's.
+            backend.setAdjustType(1);
+            QCOMPARE(changes.size(), 1);
+            QCOMPARE(source.candleRequests.last(), QString("candles:700.HK:4:1:1000"));
+            QVERIFY(backend.currentCandles().isEmpty());
+            QTRY_COMPARE(backend.currentCandles(), newest(AdjustType::None));
+            backend.setAdjustType(0);
+            QCOMPARE(backend.currentCandles(), newest(AdjustType::Forward)); // Kept, though it came unseen.
+            QCOMPARE(source.candleRequests.last(), QString("candles:700.HK:4:0:2"));
+            // The same with older ones.
+            backend.loadOlderCandles();
+            QCOMPARE(source.historyRequests, QStringList{"history:700.HK:4:0"});
+            backend.setAdjustType(1);
+            backend.loadOlderCandles();
+            QCOMPARE(source.historyRequests.last(), QString("history:700.HK:4:1"));
+            QTRY_COMPARE(backend.currentCandles(), source.candles("700.HK", ChartPeriod::Day, AdjustType::None).last(239));
+            backend.setAdjustType(0);
+            QCOMPARE(backend.currentCandles(), source.candles("700.HK", ChartPeriod::Day).last(239));
+            // One that fails says nothing about the other.
+            source.setOffline(true);
+            backend.setAdjustType(1);
+            emit source.requestFailed("candles:700.HK:4:0:1000", "Simulated failure");
+            QVERIFY(backend.errorMessage().isEmpty());
+            // Its own does, until another chart is shown.
+            emit source.requestFailed("candles:700.HK:4:1:1000", "Simulated failure");
+            QVERIFY(!backend.errorMessage().isEmpty());
+            backend.setAdjustType(0);
+            QVERIFY(backend.errorMessage().isEmpty());
+            backend.setAdjustType(1);
+            QCOMPARE(backend.currentCandles().size(), 239);
+            // Gone with the symbol, both of them.
+            backend.removeSymbol("700.HK");
+        }
+        QCOMPARE(QJsonDocument::fromJson(read(dir.filePath("prefs.json"))).object()["adjustType"].toString(), QString("none"));
+        QCOMPARE(Backend(nullptr, dir.path()).adjustType(), 1);
+        QVERIFY(write(dir.filePath("prefs.json"), "{\"adjustType\": \"backward\"}"));
+        QCOMPARE(Backend(nullptr, dir.path()).adjustType(), 0);
+    }
+
+    void adjustingKeepsTheView() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setDebounceInterval(10);
+        backend.setChartPeriod(4);
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setBackend(&backend);
+        backend.start();
+        QTRY_VERIFY(backend.currentCandles().size() >= 350);
+        chart.pan(1600);
+        const int offset = chart.rightOffset();
+        QVERIFY(offset > 150); // Further back than the first reply reaches.
+        const auto seen = [&] { return chart.inspectAt(400)["timestamp"].toLongLong(); };
+        const qint64 before = seen();
+        chart.scalePriceAxis(50);
+        backend.setAdjustType(1);
+        QVERIFY(chart.autoScale());
+        QTRY_COMPARE(chart.rightOffset(), offset);
+        QTRY_COMPARE(seen(), before);
+        chart.scalePriceAxis(50);
+        backend.setAdjustType(0); // At once, from what is kept.
+        QVERIFY(chart.autoScale());
+        QCOMPARE(chart.rightOffset(), offset);
+        QCOMPARE(seen(), before);
+        // Unless the user goes elsewhere meanwhile, or to another symbol.
+        chart.jumpToLatest();
+        backend.setAdjustType(1);
+        QCOMPARE(chart.rightOffset(), -8);
+        chart.pan(400);
+        backend.selectSymbol("AAPL.US");
+        QCOMPARE(chart.rightOffset(), -8);
+        QTRY_VERIFY(!chart.empty());
+        QCOMPARE(chart.rightOffset(), -8);
+    }
+
+    void adjustingStaysAtTheSameCandle() {
+        // The other prices were loaded before the newest candle began.
+        for (int back : {1, 30}) {
+            FakeQuoteSource source;
+            Backend backend(&source);
+            backend.setDebounceInterval(10);
+            backend.setChartPeriod(4);
+            CandleChartItem chart;
+            chart.setSize({1000, 500});
+            chart.setBackend(&backend);
+            auto &unadjusted = source.candles("700.HK", ChartPeriod::Day, AdjustType::None);
+            const CandleBar newest = unadjusted.takeLast();
+            backend.start();
+            QTRY_VERIFY(backend.currentCandles().size() >= 350);
+            backend.setAdjustType(1);
+            QTRY_VERIFY(backend.currentCandles().size() >= 350);
+            QVERIFY(backend.currentCandles().last().timestamp < newest.timestamp);
+            QTest::qWait(50);
+            backend.setAdjustType(0);
+            unadjusted << newest;
+            chart.pan((back + 8) * 8);
+            QCOMPARE(chart.rightOffset(), back);
+            const auto seen = [&] { return chart.inspectAt(1000)["timestamp"].toLongLong(); };
+            const qint64 before = seen();
+            backend.setAdjustType(1);
+            QCOMPARE(chart.rightOffset(), back - 1);
+            QCOMPARE(seen(), before);
+            QTRY_COMPARE(chart.rightOffset(), back); // The newest has come.
+            QCOMPARE(backend.currentCandles().last().timestamp, newest.timestamp);
+            QCOMPARE(seen(), before);
+        }
+    }
+
+    void volumeCanBeLeftOut() {
+        QTemporaryDir dir;
+        {
+            Backend backend(nullptr, dir.path());
+            QVERIFY(backend.showVolume());
+            QSignalSpy changes(&backend, &Backend::showVolumeChanged);
+            backend.toggleShowVolume();
+            QVERIFY(!backend.showVolume());
+            QCOMPARE(changes.size(), 1);
+        }
+        QVERIFY(!Backend(nullptr, dir.path()).showVolume());
+
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        for (int period : {4, 0}) {
+            chart.setShowVolume(true);
+            chart.setPeriod(period);
+            QVector<CandleBar> bars = dailyBars(200);
+            QVector<IntradayPoint> points = intradayPoints(240, 100, 100);
+            chart.setCandles(bars);
+            chart.setIntradayPoints(points);
+            const QImage with = render(chart);
+            const auto range = [&] { return chart.pointAt(100, 0)["price"].toDouble() - chart.pointAt(100, 479)["price"].toDouble(); };
+            const double before = range();
+            const quint64 revision = chart.layoutRevision();
+            chart.setShowVolume(false);
+            QVERIFY(chart.layoutRevision() > revision);
+            QVERIFY(std::abs(range() / before - (1 - 0.08 - 0.17) / (1 - 0.08 - 0.08)) < 0.01);
+            const QImage without = render(chart);
+            QVERIFY(with != without);
+            // As if there had been none.
+            for (CandleBar &bar : bars)
+                bar.volume = 0;
+            for (IntradayPoint &point : points)
+                point.volume = 0;
+            chart.setCandles(bars);
+            chart.setIntradayPoints(points);
+            QCOMPARE(render(chart), without);
+        }
+    }
+
+    void timeAxisStartsOver() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        chart.setCandles(dailyBars(500));
+        const double step = chart.barStep();
+        chart.zoomAt(300, 4);
+        chart.pan(500);
+        chart.scalePriceAxis(60);
+        const QVariantMap price = chart.pointAt(100, 100);
+        chart.resetTimeAxis();
+        QCOMPARE(chart.barStep(), step);
+        QCOMPARE(chart.rightOffset(), -8);
+        QVERIFY(!chart.autoScale());
+        QCOMPARE(chart.pointAt(100, 100)["price"], price["price"]);
+    }
+
+    void indicatorLinesAreHiddenOneByOne() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("indicators.json");
+        const auto bars = dailyBars(100);
+        const auto hidden = [&](IndicatorEngine &engine) {
+            QList<bool> all;
+            for (const IndicatorOutput &output : engine.evaluate(bars, ChartPeriod::Day))
+                for (const IndicatorPlot &plot : output.plots)
+                    all << plot.hidden;
+            return all;
+        };
+        {
+            IndicatorEngine engine(path, {});
+            engine.toggle("ma");
+            QSignalSpy changes(&engine, &IndicatorEngine::changed);
+            engine.toggleSeries("nothing", "5");
+            engine.toggleSeries("ma", "");
+            QCOMPARE(changes.size(), 0);
+            engine.toggleSeries("ma", "10");
+            engine.toggleSeries("ma", "60");
+            engine.toggleSeries("ma", "60");
+            QCOMPARE(changes.size(), 3);
+            QCOMPARE(hidden(engine), (QList<bool>{false, true, false, false}));
+        }
+        IndicatorEngine engine(path, {});
+        QCOMPARE(hidden(engine), (QList<bool>{false, true, false, false}));
+        engine.resetParams("ma");
+        QCOMPARE(hidden(engine), (QList<bool>{false, false, false, false}));
+        QCOMPARE(QJsonDocument::fromJson(read(path)).object(), (QJsonObject{{"ma", QJsonObject{{"enabled", true}}}}));
+
+        // The band goes with the last of its lines, and comes back with the first.
+        engine.toggle("ma");
+        engine.toggle("boll");
+        engine.toggleSeries("boll", "UP");
+        engine.toggleSeries("boll", "DN");
+        QCOMPARE(hidden(engine), (QList<bool>{false, true, false, true}));
+        engine.toggleSeries("boll", "MB");
+        QCOMPARE(hidden(engine), (QList<bool>{true, true, true, true}));
+
+        // What is hidden isn't drawn, and still has its place among the values.
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        chart.setCandles(bars);
+        const QImage without = render(chart);
+        chart.setIndicators(engine.evaluate(bars, ChartPeriod::Day));
+        QCOMPARE(render(chart), without);
+        QCOMPARE(chart.inspectAt(1000)["indicatorValues"].toList().size(), 3);
+        QVERIFY(chart.indicatorLegend()[0].toMap()["series"].toList()[1].toMap()["hidden"].toBool());
+        engine.toggleSeries("boll", "UP");
+        chart.setIndicators(engine.evaluate(bars, ChartPeriod::Day));
+        QVERIFY(render(chart) != without);
     }
 
     void storageErrorsAreKeptApart() {
@@ -1655,12 +2090,12 @@ private slots:
         QVERIFY(backend.selectedHasQuote());
         QVERIFY(source.candleRequests.isEmpty());
         QTRY_COMPARE(backend.currentCandles().size(), 120);
-        QCOMPARE(source.candleRequests, QStringList{"candles:600519.SH:4:1000"});
+        QCOMPARE(source.candleRequests, QStringList{"candles:600519.SH:4:0:1000"});
         // Loaded once per session, and only compared when shown again.
         backend.selectSymbol("700.HK");
         QCOMPARE(backend.currentCandles().size(), 120);
         QTest::qWait(120);
-        QCOMPARE(source.candleRequests.mid(1), QStringList{"candles:700.HK:4:2"});
+        QCOMPARE(source.candleRequests.mid(1), QStringList{"candles:700.HK:4:0:2"});
     }
 
     void pushesRedrawTheChartInBatches() {
@@ -2130,6 +2565,13 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
+    void chineseCatalogIsComplete() {
+        const QString folder = QFileInfo(QFINDTESTDATA("../src/i18n/en.json")).absolutePath();
+        const QStringList english = readCatalog(folder + "/en.json").keys();
+        QVERIFY(!english.isEmpty());
+        QCOMPARE(readCatalog(folder + "/zh-CN.json").keys(), english);
+    }
+
     void chartSurvivesDegenerateData() {
         const double nan = std::numeric_limits<double>::quiet_NaN();
         const double inf = std::numeric_limits<double>::infinity();
@@ -2208,8 +2650,8 @@ private slots:
 
         // Only the newest bars that fit are shown, and the crosshair lands on them.
         const int oldest = chart.inspectAt(0).value("index").toInt();
-        QVERIFY(oldest >= 870 && oldest <= 890);
-        for (int x = 0; x < 932; x += 9) {
+        QVERIFY(oldest >= 880 && oldest <= 900);
+        for (int x = 0; x < 932 - 8 * CandleChartItem::DefaultRightMargin; x += 9) {
             const QVariantMap found = chart.inspectAt(x);
             const double snapX = found.value("snapX").toDouble();
             const double snapY = found.value("snapY").toDouble();
@@ -2461,17 +2903,17 @@ private slots:
         };
         // The newest candle stays in view while the view is of the newest.
         chart.setCandles(all.mid(300, 501));
-        QCOMPARE(chart.rightOffset(), 0);
+        QCOMPARE(chart.rightOffset(), -8);
         QCOMPARE(seen(1000).first, all[800].timestamp);
 
         chart.pan(400);
-        QCOMPARE(chart.rightOffset(), 50);
+        QCOMPARE(chart.rightOffset(), 42);
         const auto before = seen(400);
         chart.setCandles(all.first(801)); // 300 more in front.
         QCOMPARE(seen(400), before);
         chart.setCandles(all.first(803)); // And two at the end.
         QCOMPARE(seen(400), before);
-        QCOMPARE(chart.rightOffset(), 52);
+        QCOMPARE(chart.rightOffset(), 44);
 
         // Zooming in and out again and again doesn't wander.
         for (int i = 0; i < 40; ++i)
@@ -2480,11 +2922,12 @@ private slots:
         chart.zoomAt(400, 3);
         QVERIFY(std::abs(seen(400).first - before.first) <= 86400);
 
-        // It stops at the oldest candle, and at the newest.
+        // It stops at the oldest candle, and with the newest in the middle.
         chart.pan(1e6);
         QCOMPARE(chart.inspectAt(0)["index"].toInt(), 0);
         chart.pan(-1e6);
-        QCOMPARE(chart.rightOffset(), 0);
+        QCOMPARE(seen(1000).first, all[802].timestamp);
+        QVERIFY(std::abs(seen(1000).second - 466) <= 2 * chart.barStep());
 
         // A day of trading is always shown whole.
         chart.setPeriod(0);
@@ -2493,6 +2936,188 @@ private slots:
         chart.zoomAt(400, 5);
         chart.pan(300);
         QCOMPARE(seen(400), day);
+    }
+
+    void roomIsLeftBesideTheNewest() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        const auto newestX = [&] { return chart.inspectAt(1000)["snapX"].toDouble(); };
+        // 932 pixels of 8 each. A new listing's few candles are at the right too.
+        for (int count : {1, 10, 105, 108, 109, 116, 117, 500}) {
+            chart.setCandles(dailyBars(count));
+            for (double by : {0.0, -1e6, 1e6}) {
+                chart.resetView();
+                chart.pan(by);
+                render(chart);
+                const int first = chart.inspectAt(-10)["index"].toInt();
+                QCOMPARE(chart.inspectAt(1000)["index"].toInt(), by > 0 && count > 116 ? 115 : count - 1);
+                QCOMPARE(first, by > 0 ? 0 : std::max(0, count - (by < 0 ? 58 : 108)));
+                QVERIFY(chart.inspectAt(-10)["snapX"].toDouble() > 0 && newestX() < 932);
+                if (by == 0)
+                    QVERIFY(std::abs(newestX() - (932 - 8 * 8 - 4)) <= 1);
+            }
+        }
+        // In a pane for one or two candles there is still one.
+        chart.setSize({78, 500});
+        chart.resetView();
+        QCOMPARE(chart.inspectAt(0)["index"].toInt(), 499);
+        chart.setSize({1000, 500});
+
+        // Zooming out never adds to it, wherever the pointer is.
+        for (double x : {0.0, 400.0, 931.0}) {
+            chart.resetView();
+            for (int i = 0; i < 12; ++i) {
+                chart.zoomAt(x, -1);
+                QVERIFY(chart.rightOffset() >= -8);
+            }
+            chart.resetView();
+            chart.pan(-160);
+            QCOMPARE(chart.rightOffset(), -28);
+            chart.zoomAt(x, -3);
+            QVERIFY(chart.rightOffset() >= -28);
+        }
+
+        // Going back to the newest keeps the zoom and the price axis.
+        chart.resetView();
+        QVERIFY(!chart.awayFromLatest());
+        chart.pan(-16);
+        QVERIFY(!chart.awayFromLatest());
+        chart.pan(-8);
+        QVERIFY(chart.awayFromLatest());
+        chart.resetView();
+        chart.zoomAt(400, 3);
+        chart.scalePriceAxis(50);
+        chart.pan(500);
+        QVERIFY(chart.awayFromLatest());
+        const double step = chart.barStep();
+        chart.jumpToLatest();
+        QCOMPARE(chart.rightOffset(), -8);
+        QCOMPARE(chart.barStep(), step);
+        QVERIFY(!chart.autoScale() && !chart.awayFromLatest());
+        chart.pan(500);
+        chart.setPeriod(0);
+        QVERIFY(!chart.awayFromLatest());
+    }
+
+    void priceAxisIsTheUsers() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        chart.setCandles(dailyBars(500));
+        const auto height = [&] { return chart.mapHorizontal(100)["y"].toDouble() - chart.mapHorizontal(101)["y"].toDouble(); };
+        const auto y = [&] { return chart.mapHorizontal(100)["y"].toDouble(); };
+        for (bool log : {false, true}) {
+            chart.setLogScale(log);
+            QVERIFY(chart.autoScale());
+            const double automatic = height();
+            const double middle = chart.pointAt(100, 240)["price"].toDouble();
+            // Automatic, it can't be dragged; and a wrong number is none.
+            const double before = y();
+            chart.pan(0, 30);
+            chart.scalePriceAxis(std::numeric_limits<double>::quiet_NaN());
+            QCOMPARE(y(), before);
+            QVERIFY(chart.autoScale());
+
+            chart.scalePriceAxis(100); // Down: flatter candles.
+            QVERIFY(!chart.autoScale());
+            QVERIFY(std::abs(height() / automatic - std::exp(-0.5)) < 0.1);
+            QVERIFY(std::abs(chart.pointAt(100, 240)["price"].toDouble() - middle) < 1e-9);
+            chart.scalePriceAxis(-200); // Up: taller ones.
+            QVERIFY(std::abs(height() / automatic - std::exp(0.5)) < 0.1);
+
+            // What was dragged stays under the pointer.
+            const double at = y();
+            const int offset = chart.rightOffset();
+            chart.pan(80, 30);
+            QVERIFY(std::abs(y() - at - 30) <= 1);
+            QCOMPARE(chart.rightOffset(), offset + 10);
+            chart.resetAutoScale();
+            QVERIFY(chart.autoScale());
+            chart.jumpToLatest();
+            QCOMPARE(height(), automatic);
+
+            // No drag is too long, either way.
+            for (double by : {-1e9, 1e9, -1e9}) {
+                chart.scalePriceAxis(by);
+                render(chart);
+                const double top = chart.pointAt(100, 0)["price"].toDouble();
+                const double bottom = chart.pointAt(100, 479)["price"].toDouble();
+                QVERIFY(std::isfinite(top) && std::isfinite(bottom) && top > bottom);
+            }
+            chart.resetView();
+            QVERIFY(chart.autoScale());
+            chart.scalePriceAxis(10); // The other axis then starts anew.
+        }
+        // The day's chart has no use for it.
+        chart.setPeriod(0);
+        chart.setIntradayPoints(intradayPoints(240, 100, 100));
+        const QVariantMap day = chart.pointAt(400, 100);
+        chart.scalePriceAxis(100);
+        chart.pan(0, 50);
+        QCOMPARE(chart.pointAt(400, 100), day);
+
+        // Nor does another symbol or period.
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setDebounceInterval(10);
+        backend.setChartPeriod(4);
+        CandleChartItem followed;
+        followed.setSize({600, 400});
+        followed.setBackend(&backend);
+        backend.start();
+        for (const auto &change : QList<std::function<void()>>{[&] { backend.selectSymbol("AAPL.US"); }, [&] { backend.setChartPeriod(5); }}) {
+            QTRY_VERIFY(followed.mapHorizontal(1)["valid"].toBool());
+            followed.pan(200);
+            followed.scalePriceAxis(40);
+            QVERIFY(!followed.autoScale());
+            change();
+            QVERIFY(followed.autoScale());
+            QCOMPARE(followed.rightOffset(), -8);
+        }
+    }
+
+    void candlesStayInThePane() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        chart.setLabelPixelSize(11);
+        auto bars = dailyBars(200);
+        chart.setCandles(bars);
+        const auto lineAt = [&](const QImage &image) {
+            const QColor line = over(chart.mutedColor(), 0.5, chart.backgroundColor());
+            // Beside the newest candle there is nothing else.
+            for (int y = 0; y < 480; ++y)
+                for (int x = 890; x < 900; ++x)
+                    if (image.pixelColor(x, y) == line)
+                        return y;
+            return -1;
+        };
+        for (double ratio : {1.0, 1.6}) {
+            chart.setPixelRatio(ratio);
+            chart.resetView();
+            chart.scalePriceAxis(-300);
+            for (double by : {0.0, 200.0, -400.0}) {
+                chart.pan(0, by);
+                const QImage image = render(chart);
+                // Nothing but labels under the panes, and none of them in a candle's color.
+                for (int y = int(480 * ratio); y < image.height(); ++y)
+                    for (int x = 0; x < int(932 * ratio); ++x)
+                        QVERIFY(image.pixelColor(x, y) != chart.upColor() && image.pixelColor(x, y) != chart.downColor());
+            }
+        }
+        // The last price's line is there as long as the price is, and never at the edge instead.
+        chart.setPixelRatio(1);
+        chart.resetView();
+        const auto last = [&] { return chart.mapHorizontal(bars.last().close)["y"].toDouble(); };
+        QVERIFY(std::abs(lineAt(render(chart)) - last()) <= 1);
+        chart.scalePriceAxis(1);
+        chart.pan(0, 470 - last());
+        QVERIFY(std::abs(lineAt(render(chart)) - last()) <= 1);
+        chart.pan(0, 30);
+        QCOMPARE(lineAt(render(chart)), -1);
+        chart.pan(0, -530);
+        QCOMPARE(lineAt(render(chart)), -1);
     }
 
     void logScaleSkipsPricesItCannotShow() {
@@ -2522,7 +3147,8 @@ private slots:
         chart.setCandles(doubling);
         QVector<double> y;
         for (int i = 5; i >= 0; --i)
-            y << chart.inspectAt(932 - i * 8 - 4)["snapY"].toDouble();
+            y << chart.inspectAt(932 - (8 + i) * 8 - 4)["snapY"].toDouble();
+        QVERIFY(y[0] - y[1] > 10);
         for (int i = 2; i < y.size(); ++i)
             QVERIFY(std::abs((y[i - 1] - y[i]) - (y[0] - y[1])) < 1e-6);
         // Nothing but such prices leaves an empty chart, not a broken one.
@@ -2539,6 +3165,7 @@ private slots:
         chart.setPalette({"#ff0000", "#00ff00"});
         const auto bars = dailyBars(116); // As many as fit.
         chart.setCandles(bars);
+        chart.pan(8 * CandleChartItem::DefaultRightMargin);
         QCOMPARE(chart.inspectAt(0)["index"].toInt(), 0);
         QVERIFY(chart.indicatorLegend().isEmpty());
         QVERIFY(chart.inspectAt(100)["indicatorValues"].toList().isEmpty());
@@ -2558,7 +3185,7 @@ private slots:
         QCOMPARE(chart.pointAt(0, 0)["price"].toDouble(), price); // The axis stays.
         const QVariantList legend = chart.indicatorLegend();
         QCOMPARE(legend.size(), 3);
-        QCOMPARE(legend[0].toMap()["series"].toList(), (QVariantList{QVariantMap{{"label", "R"}, {"colorIndex", 0}, {"color", QVariant()}}}));
+        QCOMPARE(legend[0].toMap()["series"].toList(), (QVariantList{QVariantMap{{"label", "R"}, {"colorIndex", 0}, {"color", QVariant()}, {"hidden", false}}}));
         QCOMPARE(legend[1].toMap()["error"].toString(), QString("broken"));
         QCOMPARE(legend[2].toMap()["series"].toList()[0].toMap()["color"].value<QColor>(), QColor("#ff00ff"));
         QCOMPARE(chart.inspectAt(4)["indicatorValues"].toList(), (QVariantList{104.0, 96.0}));
@@ -2669,7 +3296,7 @@ private slots:
         chart.zoomAt(300, 1);
         QVERIFY(chart.barStep() > step);
         chart.pan(-1e6);
-        QCOMPARE(chart.rightOffset(), 0);
+        QVERIFY(chart.rightOffset() < 0);
         QCOMPARE(valid(), QList<bool>({true, true, true}));
     }
 
@@ -2759,6 +3386,138 @@ private slots:
         QVERIFY(!chart.pointAt(10, 10)["valid"].toBool());
         QVERIFY(!chart.mapHorizontal(100)["valid"].toBool());
         QVERIFY(!chart.mapTrend(at(1), 1, at(9), 5)["valid"].toBool());
+    }
+
+    void pointsSnapToPrices() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        chart.setTimeZoneId("Asia/Shanghai");
+        auto bars = dailyBars(200);
+        bars[150] = {bars[150].timestamp, 95, 110, 80, 105, 100, 1};
+        chart.setCandles(bars);
+        for (double ratio : {1.0, 1.6}) {
+            chart.setPixelRatio(ratio);
+            for (bool log : {false, true}) {
+                chart.setLogScale(log);
+                const double x = chart.mapRange(bars[150].timestamp, 1, bars[150].timestamp, 1)["x1"].toDouble();
+                for (double price : {95.0, 110.0, 80.0, 105.0}) {
+                    const double y = chart.mapTrend(bars[150].timestamp, price, bars[151].timestamp, price)["y1"].toDouble();
+                    for (double off : {-15.0, 0.0, 15.0}) {
+                        const QVariantMap found = chart.pointAt(x, y + off, true);
+                        QVERIFY(found["snapped"].toBool());
+                        QCOMPARE(found["price"].toDouble(), price);
+                        QVERIFY(std::abs(found["y"].toDouble() - y) < 1e-6);
+                        QCOMPARE(found["timeText"].toString(), chart.inspectAt(x)["timeText"].toString());
+                        QVERIFY(!chart.pointAt(x, y + off)["snapped"].toBool());
+                        QCOMPARE(chart.pointAt(x, y + off)["y"].toDouble(), y + off);
+                    }
+                }
+                // Out of reach above the high, and off the plot.
+                const double high = chart.mapHorizontal(110)["y"].toDouble();
+                QVERIFY(!chart.pointAt(x, high - 18, true)["snapped"].toBool());
+                QCOMPARE(chart.pointAt(x, high - 18, true), chart.pointAt(x, high - 18));
+                QVERIFY(!chart.pointAt(990, high, true)["snapped"].toBool());
+            }
+        }
+
+        // The day's chart has points too, which hold no candle to snap to.
+        chart.setPeriod(0);
+        const auto points = intradayPoints(240, 100, 100);
+        chart.setIntradayPoints(points);
+        const QVariantMap found = chart.pointAt(400, 200, true);
+        QVERIFY(found["valid"].toBool() && found["inPlot"].toBool() && !found["snapped"].toBool());
+        for (const char *key : {"timestamp", "timeText", "snapX"})
+            QCOMPARE(found[key], chart.inspectAt(400)[key]);
+        QCOMPARE(found["y"].toDouble(), 200.0);
+        QVERIFY(chart.pointAt(400, 100)["price"].toDouble() > found["price"].toDouble());
+        QVERIFY(!chart.pointAt(990, 200)["inPlot"].toBool());
+    }
+
+    void rangesAreMeasured() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(3);
+        chart.setTimeZoneId("Asia/Hong_Kong");
+        const auto bars = sessionBars(QTimeZone("Asia/Hong_Kong"), 20, 60, {{QTime(9, 30), 150}, {QTime(13, 0), 180}});
+        chart.setCandles(bars); // Six a day, up to a Friday.
+        const auto at = [&](qsizetype i) { return qint64(bars[i].timestamp); };
+        const qsizetype last = bars.size() - 1;
+        const QVariantMap one = chart.mapRange(at(last), 100, at(last), 110);
+        QVERIFY(one["valid"].toBool());
+        QCOMPARE(one["x1"], one["x2"]);
+        QVERIFY(one["y1"].toDouble() > one["y2"].toDouble());
+        QCOMPARE(one["bars"].toInt(), 0);
+        QCOMPARE(one["days"].toInt(), 0);
+        QCOMPARE(one["priceDiff"].toDouble(), 10.0);
+        QCOMPARE(one["percent"].toDouble(), 10.0);
+        // Backwards, from Friday's last hour over a weekend to the Thursday before.
+        const QVariantMap back = chart.mapRange(at(last), 100, at(last - 36), 95);
+        QCOMPARE(back["bars"].toInt(), 36);
+        QCOMPARE(back["days"].toInt(), 8);
+        QCOMPARE(back["percent"].toDouble(), -5.0);
+        QVERIFY(back["x1"].toDouble() > back["x2"].toDouble());
+        QCOMPARE(back["timeText1"].toString(), QString("01-23 15:00"));
+        QCOMPARE(back["timeText2"].toString(), QString("01-15 15:00"));
+        // Midnight counts, not the hours: from the last one of a day to the next day's first.
+        QCOMPARE(chart.mapRange(at(last - 6), 1, at(last - 5), 1)["days"].toInt(), 1);
+        // A trendline says it from the earlier end.
+        QCOMPARE(chart.mapTrend(at(last), 100, at(last - 36), 95)["timeText1"].toString(), QString("01-15 15:00"));
+
+        QVERIFY(!chart.mapRange(at(0) - 1, 1, at(3), 1)["valid"].toBool());
+        QVERIFY(!chart.mapRange(at(3), 1, at(last) + 1, 1)["valid"].toBool());
+        QVERIFY(!chart.mapRange(at(3), std::numeric_limits<double>::infinity(), at(4), 1)["valid"].toBool());
+        QCOMPARE(chart.mapRange(at(3), 0, at(4), 1)["percent"].toDouble(), 0.0);
+        chart.setLogScale(true);
+        QVERIFY(!chart.mapRange(at(3), 0, at(4), 1)["valid"].toBool());
+        chart.setPeriod(0);
+        QVERIFY(!chart.mapRange(at(3), 1, at(4), 1)["valid"].toBool());
+    }
+
+    void drawingsKeepTheirShapeWhenMoved() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(3);
+        chart.setTimeZoneId("Asia/Hong_Kong");
+        const auto bars = sessionBars(QTimeZone("Asia/Hong_Kong"), 20, 60, {{QTime(9, 30), 150}, {QTime(13, 0), 180}});
+        chart.setCandles(bars);
+        const auto at = [&](qsizetype i) { return qint64(bars[i].timestamp); };
+        for (double ratio : {1.0, 1.6}) {
+            chart.setPixelRatio(ratio);
+            for (bool log : {false, true}) {
+                chart.setLogScale(log);
+                const double step = std::round(8 * ratio) / ratio;
+                const QVariantMap before = chart.mapTrend(at(60), 96, at(70), 104);
+                // Over a night, a noon and a weekend, all by the same candles.
+                const QVariantMap moved = chart.translateDrawing(false, at(60), 96, at(70), 104, 13 * step + 2, 40);
+                QVERIFY(moved["valid"].toBool());
+                QCOMPARE(moved["time1"].toLongLong(), at(73));
+                QCOMPARE(moved["time2"].toLongLong(), at(83));
+                const QVariantMap after = chart.mapTrend(moved["time1"].toLongLong(), moved["price1"].toDouble(),
+                                                         moved["time2"].toLongLong(), moved["price2"].toDouble());
+                for (const char *y : {"y1", "y2"})
+                    QVERIFY(std::abs(after[y].toDouble() - before[y].toDouble() - 40) < 1e-6);
+                for (const char *x : {"x1", "x2"})
+                    QVERIFY(std::abs(after[x].toDouble() - before[x].toDouble() - 13 * step) < 1e-6);
+            }
+        }
+        // The ends keep their distance at either end of what is loaded, in either order.
+        const qsizetype last = bars.size() - 1;
+        QVariantMap moved = chart.translateDrawing(false, at(70), 96, at(60), 104, 1e12, 0);
+        QCOMPARE(moved["time1"].toLongLong(), at(last));
+        QCOMPARE(moved["time2"].toLongLong(), at(last - 10));
+        moved = chart.translateDrawing(false, at(60), 96, at(70), 104, -1e12, 0);
+        QCOMPARE(moved["time1"].toLongLong(), at(0));
+        QCOMPARE(moved["time2"].toLongLong(), at(10));
+
+        // A horizontal line has no times to be loaded.
+        moved = chart.translateDrawing(true, 0, 100, 0, 0, 300, -25);
+        QVERIFY(moved["valid"].toBool());
+        QVERIFY(moved["price1"].toDouble() > 100);
+        QCOMPARE(moved["time1"].toLongLong(), 0);
+        QVERIFY(!chart.translateDrawing(false, 0, 100, at(5), 100, 0, 0)["valid"].toBool());
+        QVERIFY(!chart.translateDrawing(true, 0, -1, 0, 0, 0, 5)["valid"].toBool()); // Of a logarithm.
+        QVERIFY(!chart.translateDrawing(true, 0, 100, 0, 0, 0, std::numeric_limits<double>::quiet_NaN())["valid"].toBool());
     }
 
     void chartInspectsTheIntradayPoints() {
@@ -2889,6 +3648,7 @@ private slots:
             FakeQuoteSource source;
             Backend backend(&source);
             backend.setChartPeriod(4);
+            backend.toggleShowOhlc(); // Which is written over the candles.
             QQmlApplicationEngine engine;
             engine.rootContext()->setContextProperty("translator", &translator);
             engine.rootContext()->setContextProperty("theme", &theme);
@@ -2966,7 +3726,7 @@ private slots:
         QVERIFY(legend->isVisible() && !item(root, "legend-ma"));
         int painted = chart->paintCount();
         const double height = chart->height();
-        QTest::keyClick(window, Qt::Key_M);
+        QTest::keyClick(window, Qt::Key_M, Qt::AltModifier);
         QVERIFY(backend.indicators()->anyEnabled());
         auto *averages = item(root, "legend-ma");
         QVERIFY(averages && averages->isVisible());
@@ -2982,15 +3742,14 @@ private slots:
         // From here on nothing repaints the chart.
         painted = chart->paintCount();
         const int rightOffset = chart->rightOffset();
-        QTest::keyClick(window, Qt::Key_H);
+        QTest::keyClick(window, Qt::Key_H, Qt::AltModifier);
         QCOMPARE(tool(), QString("hline"));
         QVERIFY(!legend->isVisible());
         QVERIFY(!item(root, "readout")->isVisible());
-        QVERIFY(!item(root, "closeLine")->isVisible());
         QTest::mouseMove(window, on(300, 150));
         QTRY_VERIFY(item(root, "preview")->isVisible());
         const double price = chart->pointAt(300, 150)["price"].toDouble();
-        QTRY_VERIFY(item(root, "drawPrompt")->property("text").toString().contains(QString::number(price, 'f', 2)));
+        QTRY_VERIFY(item(root, "cursorPriceTag")->property("text").toString().contains(QString::number(price, 'f', 2)));
         // A drag doesn't pan now; the line goes where it ends.
         press(300, 150);
         for (int x = 0; x <= 100; x += 20)
@@ -3003,19 +3762,19 @@ private slots:
         QCOMPARE(tool(), QString());
         QCOMPARE(selected(), -1);
         // The axis isn't a place for a line, and a right click gives up.
-        QTest::keyClick(window, Qt::Key_H);
+        QTest::keyClick(window, Qt::Key_H, Qt::AltModifier);
         click(chart->width() - 10, 150);
         QCOMPARE(backend.currentDrawings().size(), 1);
         click(300, 150, Qt::RightButton);
         QCOMPARE(tool(), QString());
-        QTest::keyClick(window, Qt::Key_H);
+        QTest::keyClick(window, Qt::Key_H, Qt::AltModifier);
         QTest::keyClick(window, Qt::Key_Escape);
         QCOMPARE(tool(), QString());
 
         // A trendline takes two clicks on two candles, in either order.
-        QTest::keyClick(window, Qt::Key_D);
+        QTest::keyClick(window, Qt::Key_T, Qt::AltModifier);
         click(500, 250);
-        QVERIFY(!window->property("trendAnchor").isNull());
+        QVERIFY(!window->property("drawAnchor").isNull());
         click(500, 200);
         QCOMPARE(backend.currentDrawings().size(), 1);
         QTest::mouseMove(window, on(300, 300));
@@ -3040,8 +3799,21 @@ private slots:
         QCOMPARE(chart->height(), height);
         const auto at = trend();
         const double beyond = 600;
-        click(beyond, at["y1"].toDouble() + (at["y2"].toDouble() - at["y1"].toDouble()) * (beyond - at["x1"].toDouble()) / (at["x2"].toDouble() - at["x1"].toDouble()) + 3);
+        const double middle = (at["y1"].toDouble() + at["y2"].toDouble()) / 2;
+        const auto extended = [&] { click(beyond, at["y1"].toDouble() + (at["y2"].toDouble() - at["y1"].toDouble()) * (beyond - at["x1"].toDouble()) / (at["x2"].toDouble() - at["x1"].toDouble()) + 3); };
+        extended();
+        QCOMPARE(selected(), -1); // It ends where it was drawn to,
+        click(400, middle);
         QCOMPARE(selected(), 1);
+        QVERIFY(!item(root, "trendPick")->isVisible());
+        auto *ray = item(root, "rayPick");
+        QTest::qWait(50); // Until it is in its place.
+        QTest::mouseClick(window, Qt::LeftButton, {}, ray->mapToScene(QPointF(4, 4)).toPoint(), 500);
+        QVERIFY(line(1)["extendRight"].toBool());
+        QCOMPARE(selected(), 1);
+        click(200, 50);
+        extended();
+        QCOMPARE(selected(), 1); // unless it is a ray.
         click(200, 50);
         QCOMPARE(selected(), -1);
 
@@ -3056,7 +3828,7 @@ private slots:
             QCOMPARE(line(0), before); // Saved only at the end.
         }
         QCOMPARE(dragging()["price1"].toDouble(), chart->pointAt(300, 210)["price"].toDouble());
-        QVERIFY(!item(root, "readout")->isVisible());
+        QVERIFY(!item(root, "cursorLine")->isVisible());
         QTest::mouseRelease(window, Qt::LeftButton, {}, on(300, 210));
         QCOMPARE(line(0)["price1"].toDouble(), chart->pointAt(300, 210)["price"].toDouble());
         QVERIFY(window->property("dragged").isNull());
@@ -3105,7 +3877,7 @@ private slots:
         QTest::qWait(300);
         QCOMPARE(chart->paintCount(), painted);
 
-        // The keys take the drawing first, and the symbol only without one.
+        // The keys take the drawing, and never the symbol.
         QTest::keyClick(window, Qt::Key_Delete);
         QCOMPARE(backend.currentDrawings().size(), 1);
         QCOMPARE(selected(), -1);
@@ -3116,7 +3888,7 @@ private slots:
         QTest::keyClick(window, Qt::Key_Backspace);
         QVERIFY(backend.currentDrawings().isEmpty());
         QCOMPARE(backend.watchlist()->rowCount(), 3);
-        QTest::keyClick(window, Qt::Key_H);
+        QTest::keyClick(window, Qt::Key_H, Qt::AltModifier);
         QTest::keyClick(window, Qt::Key_Delete);
         QCOMPARE(backend.watchlist()->rowCount(), 3);
         QTest::keyClick(window, Qt::Key_Escape);
@@ -3125,7 +3897,7 @@ private slots:
         backend.addHorizontalLine(chart->pointAt(300, 150)["price"].toDouble());
         QTest::qWait(50);
         QTest::mouseMove(window, on(299, 150));
-        QTRY_VERIFY(item(root, "readout")->isVisible());
+        QTRY_VERIFY(item(root, "crosshair")->isVisible());
         const auto unmoved = line(0);
         press(300, 150);
         for (int x = 0; x <= 200; x += 20)
@@ -3133,44 +3905,47 @@ private slots:
         QTest::mouseRelease(window, Qt::LeftButton, {}, on(500, 150));
         QVERIFY(chart->rightOffset() > rightOffset + 10);
         QCOMPARE(line(0), unmoved);
-        QTest::keyClick(window, Qt::Key_0);
+        QTest::keyClick(window, Qt::Key_R, Qt::AltModifier);
         const double step = chart->barStep();
         QTest::wheelEvent(window, on(300, chart->mapHorizontal(unmoved["price1"].toDouble())["y"].toDouble()), QPoint(0, 240));
         QTRY_VERIFY(chart->barStep() > step);
-        QTest::keyClick(window, Qt::Key_0);
+        QTest::keyClick(window, Qt::Key_R, Qt::AltModifier);
 
         // Another period or symbol ends what was going on.
-        QTest::keyClick(window, Qt::Key_D);
+        QTest::keyClick(window, Qt::Key_T, Qt::AltModifier);
         click(300, 250);
-        QVERIFY(!window->property("trendAnchor").isNull());
-        QTest::keyClick(window, Qt::Key_6);
+        QVERIFY(!window->property("drawAnchor").isNull());
+        QTest::keyClick(window, Qt::Key_6, Qt::AltModifier);
         QCOMPARE(tool(), QString());
-        QVERIFY(window->property("trendAnchor").isNull());
+        QVERIFY(window->property("drawAnchor").isNull());
         QTRY_VERIFY(!chart->empty());
         window->setProperty("selectedDrawing", 0);
         QTest::keyClick(window, Qt::Key_Down);
         QCOMPARE(selected(), -1);
-        QTest::keyClick(window, Qt::Key_H);
-        QTest::keyClick(window, Qt::Key_1);
+        QTest::keyClick(window, Qt::Key_H, Qt::AltModifier);
+        QTest::keyClick(window, Qt::Key_1, Qt::AltModifier);
         QCOMPARE(tool(), QString());
         QVERIFY(!item(root, "tools")->isVisible());
-        for (int key : {Qt::Key_H, Qt::Key_D, Qt::Key_M})
-            QTest::keyClick(window, Qt::Key(key));
+        for (int key : {Qt::Key_H, Qt::Key_T, Qt::Key_B, Qt::Key_M})
+            QTest::keyClick(window, Qt::Key(key), Qt::AltModifier);
         QCOMPARE(tool(), QString());
         QVERIFY(backend.indicators()->anyEnabled());
 
         QCOMPARE(backend.selectedSymbol(), QString("AAPL.US"));
         QTest::keyClick(window, Qt::Key_Delete);
+        QTest::keyClick(window, Qt::Key_Backspace);
+        QCOMPARE(backend.watchlist()->rowCount(), 3);
+        QTest::keyClick(window, Qt::Key_Backspace, Qt::AltModifier);
         QCOMPARE(backend.watchlist()->indexOf("AAPL.US"), -1);
 
         // The shortcuts fit the smallest window, and can all be scrolled to.
         window->resize(640, 420);
-        QTest::keyClick(window, Qt::Key_5);
+        QTest::keyClick(window, Qt::Key_5, Qt::AltModifier);
         QTRY_COMPARE(window->height(), 420);
         const auto right = [&](QQuickItem *of) { return of->mapToScene(QPointF(of->width(), 0)).x(); };
-        QTRY_VERIFY(right(chart) <= 640 - 16);
+        QTRY_VERIFY(right(chart) <= 640 - 10);
         QVERIFY(item(root, "tools")->isVisible());
-        QTRY_VERIFY(right(item(root, "trendPick")) <= 640 - 16);
+        QTRY_VERIFY(right(item(root, "rectPick")) <= 640 - 10);
         QTest::keyClick(window, '?');
         auto *help = window->findChild<QObject *>("help");
         QTRY_VERIFY(help->property("opened").toBool());
@@ -3197,7 +3972,7 @@ private slots:
             }
         };
         check(content);
-        QCOMPARE(rows, 20);
+        QCOMPARE(rows, 27);
         QTest::keyClick(window, '?');
         QTRY_VERIFY(!help->property("visible").toBool());
 
@@ -3266,7 +4041,8 @@ private slots:
         // The keys of the window are off, or Delete would take the symbol.
         const int symbols = backend.watchlist()->rowCount();
         for (int key : {Qt::Key_Delete, Qt::Key_M, Qt::Key_H, Qt::Key_1, Qt::Key_Down})
-            QTest::keyClick(window, Qt::Key(key));
+            for (Qt::KeyboardModifier modifier : {Qt::NoModifier, Qt::AltModifier})
+                QTest::keyClick(window, Qt::Key(key), modifier);
         QTest::keyClick(window, '?');
         QCOMPARE(backend.watchlist()->rowCount(), symbols);
         QCOMPARE(backend.chartPeriod(), 4);
@@ -3347,8 +4123,23 @@ private slots:
         QTRY_VERIFY(part("ma", "restore")->isVisible());
 
         // By the same key it closes, and in the smallest window it scrolls.
-        QTest::keyClick(window, Qt::Key_I);
+        QTest::keyClick(window, Qt::Key_I, Qt::AltModifier);
         QTRY_VERIFY(!popup->property("visible").toBool());
+
+        // A name in the legend opens it at that indicator, and leaves the chart alone.
+        chart->pan(80);
+        const int offset = chart->rightOffset();
+        for (int i = 0; i < 2; ++i) {
+            popup->setProperty("expanded", "");
+            auto *name = item(root, "legend-ma");
+            QTest::mouseClick(window, Qt::LeftButton, {}, name->mapToScene(QPointF(5, 5)).toPoint(), 10);
+            QTRY_VERIFY(popup->property("opened").toBool());
+            QCOMPARE(popup->property("expanded").toString(), QString("ma"));
+            QTest::keyClick(window, Qt::Key_Escape);
+            QTRY_VERIFY(!popup->property("visible").toBool());
+        }
+        QCOMPARE(chart->rightOffset(), offset);
+        chart->resetView();
 
         // New prices and another view change the legend's numbers, not its items.
         QTest::mouseMove(window, QPoint(5, 300));
@@ -3381,7 +4172,7 @@ private slots:
         QCOMPARE(legends.size(), 1);
         window->resize(640, 420);
         QTRY_COMPARE(window->height(), 420);
-        QTest::keyClick(window, Qt::Key_I);
+        QTest::keyClick(window, Qt::Key_I, Qt::AltModifier);
         QTRY_VERIFY(popup->property("opened").toBool());
         QVERIFY(popup->property("x").toDouble() >= 0);
         QVERIFY(popup->property("x").toDouble() + popup->property("width").toDouble() <= 640);
@@ -3488,31 +4279,31 @@ private slots:
         const double step = chart->barStep();
         QTest::wheelEvent(window, middle, QPoint(0, 240));
         QTRY_VERIFY(chart->barStep() > step);
-        QTest::keyClick(window, Qt::Key_0);
+        QTest::keyClick(window, Qt::Key_R, Qt::AltModifier);
         QCOMPARE(chart->barStep(), step);
-        QCOMPARE(chart->rightOffset(), 0);
+        QCOMPARE(chart->rightOffset(), -8);
         QTest::mousePress(window, Qt::LeftButton, {}, middle);
         for (int x = 0; x <= 200; x += 20)
             QTest::mouseMove(window, middle + QPoint(x, 0));
         QTRY_VERIFY(chart->rightOffset() > 10);
-        QVERIFY(!readout->isVisible());
+        QVERIFY(!item(root, "crosshair")->isVisible());
         QTest::mouseRelease(window, Qt::LeftButton, {}, middle + QPoint(200, 0));
         QTRY_VERIFY(readout->isVisible());
         // Which was near enough to the oldest loaded one to load more.
         QTRY_VERIFY(backend.currentCandles().size() > 120);
         QTest::mouseDClick(window, Qt::LeftButton, {}, middle);
-        QTRY_COMPARE(chart->rightOffset(), 0);
+        QTRY_COMPARE(chart->rightOffset(), -8);
 
         // The theme here is dark. Its light text isn't left on the light window.
         QVERIFY(!chart->hollowRises());
-        QTest::keyClick(window, Qt::Key_T);
+        QTest::keyClick(window, Qt::Key_D, Qt::AltModifier);
         QCOMPARE(backend.appearanceMode(), 1);
         QVERIFY(chart->hollowRises());
         QCOMPARE(chart->backgroundColor(), QColor("#FFFFFF"));
         QCOMPARE(window->color(), QColor("#FFFFFF"));
         QCOMPARE(chart->foregroundColor(), QColor("#2F2F2F"));
         QCOMPARE(item(root, "selectedPrice")->property("color").value<QColor>(), QColor("#2F2F2F"));
-        QTest::keyClick(window, Qt::Key_T);
+        QTest::keyClick(window, Qt::Key_D, Qt::AltModifier);
         QCOMPARE(backend.appearanceMode(), 2);
         QCOMPARE(window->color(), QColor("#131313"));
         auto *appearance = item(root, "appearance");
@@ -3521,21 +4312,21 @@ private slots:
         QCOMPARE(backend.appearanceMode(), 1);
         QTest::mouseClick(window, Qt::RightButton, {}, onAppearance);
         QCOMPARE(backend.appearanceMode(), 0);
-        QTest::keyClick(window, Qt::Key_T);
-        QTest::keyClick(window, Qt::Key_T, Qt::ShiftModifier);
+        QTest::keyClick(window, Qt::Key_D, Qt::AltModifier);
+        QTest::keyClick(window, Qt::Key_D, Qt::AltModifier | Qt::ShiftModifier);
         QCOMPARE(backend.appearanceMode(), 0);
 
-        QTest::keyClick(window, Qt::Key_L);
+        QTest::keyClick(window, Qt::Key_L, Qt::AltModifier);
         QVERIFY(chart->logScale());
-        QTest::keyClick(window, Qt::Key_L);
+        QTest::keyClick(window, Qt::Key_L, Qt::AltModifier);
         QVERIFY(!chart->logScale());
-        QTest::keyClick(window, Qt::Key_3);
+        QTest::keyClick(window, Qt::Key_3, Qt::AltModifier);
         QCOMPARE(backend.chartPeriod(), 2);
         QTest::keyClick(window, Qt::Key_Space);
         QCOMPARE(backend.chartPeriod(), 0);
         QTest::keyClick(window, Qt::Key_Space);
         QCOMPARE(backend.chartPeriod(), 2);
-        QTest::keyClick(window, Qt::Key_5);
+        QTest::keyClick(window, Qt::Key_5, Qt::AltModifier);
 
         // The symbol moves with its selection.
         QTest::keyClick(window, Qt::Key_Down, Qt::AltModifier);
@@ -3581,7 +4372,7 @@ private slots:
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_COMPARE(backend.selectedSymbol(), QString("300750.SZ"));
         QTRY_VERIFY(!search->property("visible").toBool());
-        QTest::keyClick(window, Qt::Key_Delete);
+        QTest::keyClick(window, Qt::Key_Backspace, Qt::AltModifier);
         QCOMPARE(backend.watchlist()->indexOf("300750.SZ"), -1);
         QTest::keyClick(window, Qt::Key_Slash);
         QTRY_VERIFY(search->property("opened").toBool());
@@ -3597,7 +4388,7 @@ private slots:
 
         // The banner says what is missing.
         source.setScenario(FakeQuoteSource::Scenario::MissingCredentials);
-        QTest::keyClick(window, Qt::Key_R);
+        QTest::keyClick(window, Qt::Key_R, Qt::ControlModifier);
         QTRY_VERIFY(item(root, "banner")->isVisible());
 
         // A window nobody sees isn't redrawn.
@@ -3611,6 +4402,620 @@ private slots:
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowSearchesAsOneTypes() {
+        Shown shown;
+        QVERIFY(shown.show());
+        Backend &backend = shown.backend;
+        QObject *search = shown.popup("search");
+        auto *field = shown.window->findChild<QQuickItem *>("searchField");
+        const auto command = [&] { return shown.window->findChild<QQuickItem *>("periodCommand")->isVisible(); };
+        const auto closed = [&] { return QTest::qWaitFor([&] { return !search->property("visible").toBool() && shown.part("content")->hasActiveFocus(); }); };
+
+        // Not a key is lost, however fast.
+        shown.type("tsla");
+        QVERIFY(search->property("visible").toBool());
+        QCOMPARE(field->property("text").toString(), QString("tsla"));
+        QVERIFY(!command());
+        shown.key(Qt::Key_Escape);
+        QVERIFY(closed());
+        QTest::keyClick(shown.window, Qt::Key_N, Qt::ShiftModifier);
+        QCOMPARE(field->property("text").toString().toUpper(), QString("N"));
+        shown.key(Qt::Key_Escape);
+        QVERIFY(closed());
+        // The others are no text to search for.
+        for (int key : {Qt::Key_Comma, Qt::Key_Tab})
+            shown.key(key);
+        QTest::keyClick(shown.window, Qt::Key_X, Qt::ControlModifier);
+        QVERIFY(!search->property("visible").toBool());
+
+        // A period first, and the securities below it.
+        const QList<std::pair<const char *, int>> commands{{"0", 0}, {"5", 1}, {"5m", 1}, {"15", 2}, {"15m", 2}, {"60", 3}, {"60m", 3}, {"1h", 3}, {"1d", 4}, {"1w", 5}, {"1M", 6}};
+        for (const auto &[text, period] : commands) {
+            backend.setChartPeriod(period == 4 ? 5 : 4);
+            shown.type(text);
+            QVERIFY2(command(), text);
+            shown.key(Qt::Key_Return);
+            QCOMPARE(backend.chartPeriod(), period);
+            QVERIFY(closed());
+        }
+        QCOMPARE(backend.watchlist()->rowCount(), 3);
+        shown.type("1m");
+        QVERIFY(!command());
+        shown.key(Qt::Key_Escape);
+        QVERIFY(closed());
+
+        backend.setChartPeriod(4);
+        shown.type("5");
+        QVERIFY(!backend.searchCandidates().isEmpty()); // 600519, which is listed.
+        shown.key(Qt::Key_Down);
+        shown.key(Qt::Key_Up);
+        shown.key(Qt::Key_Return); // Back on the period.
+        QCOMPARE(backend.chartPeriod(), 1);
+        QVERIFY(closed());
+        shown.type("5");
+        shown.key(Qt::Key_Down);
+        shown.key(Qt::Key_Return);
+        QTRY_COMPARE(backend.selectedSymbol(), QString("600519.SH"));
+        QCOMPARE(backend.chartPeriod(), 1);
+        QVERIFY(closed());
+        // And more of a code is no period any more.
+        backend.selectSymbol("700.HK");
+        for (const auto &[text, symbol] : {std::pair{"600519", "600519.SH"}, {"00700", "700.HK"}}) {
+            shown.type(text);
+            QVERIFY(!command());
+            shown.key(Qt::Key_Return);
+            QTRY_COMPARE(backend.selectedSymbol(), QString(symbol));
+            QCOMPARE(backend.chartPeriod(), 1);
+            QVERIFY(closed());
+        }
+
+        // The row that was picked stays so when the lookup puts another before it.
+        backend.addAndSelectSymbol("000001.SZ");
+        QTRY_COMPARE(backend.selectedSymbol(), QString("000001.SZ"));
+        backend.selectSymbol("700.HK");
+        shown.type("000001");
+        QCOMPARE(backend.searchCandidates().size(), 1);
+        shown.key(Qt::Key_Down);
+        QTRY_COMPARE(backend.searchCandidates().size(), 2);
+        QCOMPARE(backend.searchCandidates()[0].toMap()["symbol"].toString(), QString("000001.SH"));
+        QCOMPARE(shown.window->findChild<QQuickItem *>("searchResults")->property("currentIndex").toInt(), 1);
+        shown.key(Qt::Key_Return);
+        QTRY_COMPARE(backend.selectedSymbol(), QString("000001.SZ"));
+        QVERIFY(closed());
+
+        for (int i = 0; i < 7; ++i) {
+            shown.key(Qt::Key_1 + i, Qt::AltModifier);
+            QCOMPARE(backend.chartPeriod(), i);
+        }
+        QVERIFY(!search->property("visible").toBool());
+        // Q alone is a letter like the others.
+        shown.key(Qt::Key_Q);
+        QTRY_VERIFY(search->property("opened").toBool());
+        QVERIFY(shown.window->isVisible());
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowReadsAndScalesTheChart() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        const double right = chart->plotGeometry()["right"].toDouble();
+        const auto number = [](double value) { return QString::number(value, 'f', 2); };
+
+        // The pointer's own price, on the axis and across, at no repaint.
+        shown.move(200, 100);
+        QTest::qWait(200);
+        const int painted = chart->paintCount();
+        for (int y = 60; y < 300; y += 24) {
+            shown.move(200 + y, y);
+            QVERIFY(shown.visible("crosshair") && shown.visible("cursorLine"));
+            QVERIFY(std::abs(shown.part("cursorLine")->y() - shown.part("overlay")->y() - y) <= 1);
+            QVERIFY(shown.text("cursorPriceTag").contains(number(chart->pointAt(200 + y, y)["price"].toDouble())));
+            QCOMPARE(shown.text("cursorTimeTag"), chart->inspectAt(200 + y)["timeText"].toString());
+        }
+        auto *price = shown.part("cursorPriceTag");
+        QVERIFY(price->x() >= right && price->x() + price->width() <= chart->width());
+        for (double x : {1.0, right - 1}) {
+            shown.move(x, 100);
+            auto *time = shown.part("cursorTimeTag");
+            QVERIFY(time->isVisible() && time->x() >= 0 && time->x() + time->width() <= right);
+        }
+        shown.move(right + 20, 100);
+        QVERIFY(!shown.visible("cursorLine") && !shown.visible("crosshair") && !shown.visible("cursorPriceTag"));
+        // Without the pointer it is the last candle's.
+        QVERIFY(shown.visible("readout"));
+        QVERIFY(shown.text("readout").contains("612.50"));
+        shown.key(Qt::Key_O, Qt::AltModifier);
+        QVERIFY(!shown.visible("readout") && !shown.backend.showOhlc());
+        shown.key(Qt::Key_O, Qt::AltModifier);
+        QVERIFY(shown.visible("readout"));
+        QTest::qWait(200);
+        QCOMPARE(chart->paintCount(), painted);
+
+        // Dragging the axis scales it, and then the chart goes anywhere.
+        QVERIFY(!shown.visible("autoScalePick") && !shown.visible("latestPick"));
+        shown.drag({400, 200}, {400, 260});
+        QVERIFY(chart->autoScale());
+        const auto height = [&] { return chart->mapHorizontal(600)["y"].toDouble() - chart->mapHorizontal(610)["y"].toDouble(); };
+        const double automatic = height();
+        shown.drag({right + 30, 200}, {right + 30, 300});
+        QVERIFY(!chart->autoScale());
+        QVERIFY(height() < automatic);
+        QCOMPARE(chart->rightOffset(), -8);
+        const double before = chart->mapHorizontal(600)["y"].toDouble();
+        shown.drag({300, 200}, {500, 260});
+        QVERIFY(std::abs(chart->mapHorizontal(600)["y"].toDouble() - before - 60) <= 12); // Less what starts a drag.
+        QVERIFY(chart->rightOffset() > 10);
+        QTRY_VERIFY(shown.visible("autoScalePick") && shown.visible("latestPick"));
+
+        // Back to the newest, and nothing else.
+        chart->zoomAt(300, 3);
+        const double step = chart->barStep();
+        shown.press("latestPick");
+        QCOMPARE(chart->rightOffset(), -8);
+        QCOMPARE(chart->barStep(), step);
+        QVERIFY(!chart->autoScale());
+        QTRY_VERIFY(!shown.visible("latestPick"));
+        // A double click on the axis is only the axis's.
+        chart->pan(300);
+        const int offset = chart->rightOffset();
+        QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 50);
+        QTest::mouseDClick(shown.window, Qt::LeftButton, {}, shown.at(right + 30, 200));
+        QVERIFY(chart->autoScale());
+        QCOMPARE(chart->rightOffset(), offset);
+        QCOMPARE(chart->barStep(), step);
+        chart->scalePriceAxis(40);
+        QTest::qWait(50);
+        shown.press("autoScalePick");
+        QVERIFY(chart->autoScale());
+        QCOMPARE(chart->rightOffset(), offset);
+        chart->scalePriceAxis(40);
+        shown.key(Qt::Key_R, Qt::AltModifier);
+        QVERIFY(chart->autoScale() && !chart->awayFromLatest() && chart->barStep() < step);
+
+        // The day's chart is read the same way, but its axis is its own.
+        shown.key(Qt::Key_1, Qt::AltModifier);
+        QTRY_VERIFY(!chart->empty());
+        shown.move(300, 120);
+        QVERIFY(shown.visible("cursorLine") && shown.visible("readout") && !shown.visible("legend"));
+        QTRY_VERIFY(shown.text("cursorPriceTag").contains(number(chart->pointAt(300, 120)["price"].toDouble())));
+        QCOMPARE(shown.text("cursorTimeTag"), chart->inspectAt(300)["timeText"].toString());
+        shown.drag({right + 30, 200}, {right + 30, 300});
+        QVERIFY(chart->autoScale());
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowMeasures() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        const int offset = chart->rightOffset();
+        shown.move(300, 300);
+        QTest::qWait(200);
+        const int painted = chart->paintCount();
+        shown.hold({300, 300}, {460, 180}, Qt::ShiftModifier);
+        QVERIFY(shown.visible("ruler"));
+        QVERIFY(!shown.visible("cursorLine"));
+        // Without Shift it goes on, and stays when let go.
+        shown.move(500, 160, {}, Qt::LeftButton);
+        shown.release({500, 160});
+        const QVariantMap range = shown.part("ruler")->property("at").toMap();
+        QCOMPARE(range["x1"], chart->pointAt(300, 300)["snapX"]);
+        QCOMPARE(range["x2"], chart->pointAt(500, 160)["snapX"]);
+        QVERIFY(std::abs(range["y2"].toDouble() - 160) < 1e-6);
+        QCOMPARE(range["bars"].toInt(), 25);
+        QVERIFY2(shown.text("rulerText").contains("25 candles") && shown.text("rulerText").contains("+"), qPrintable(shown.text("rulerText")));
+        QVERIFY(shown.visible("priceSpan") && shown.visible("timeSpan"));
+        QVERIFY(std::abs(shown.part("timeSpan")->width() - 200) <= 8);
+        QVERIFY(std::abs(shown.part("priceSpan")->height() - 140) <= 1);
+        QCOMPARE(chart->rightOffset(), offset);
+        QTest::qWait(200);
+        QCOMPARE(chart->paintCount(), painted);
+        QVERIFY(shown.backend.currentDrawings().isEmpty() && !shown.backend.canUndoDrawing());
+        shown.click(200, 200);
+        QVERIFY(!shown.visible("ruler") && !shown.visible("timeSpan"));
+
+        // One candle's height, and Escape first of all clears it.
+        shown.backend.addHorizontalLine(chart->pointAt(300, 100)["price"].toDouble());
+        QTRY_VERIFY(shown.part("drawing0"));
+        shown.click(300, 100);
+        QCOMPARE(shown.selected(), 0);
+        shown.drag({400, 300}, {400, 200}, Qt::ShiftModifier);
+        QVERIFY(shown.visible("ruler") && shown.part("ruler")->width() >= 8);
+        QVERIFY(shown.text("rulerText").contains("0 candles"));
+        shown.key(Qt::Key_Escape);
+        QVERIFY(!shown.visible("ruler"));
+        QCOMPARE(shown.selected(), 0);
+        shown.key(Qt::Key_Escape);
+        QCOMPARE(shown.selected(), -1);
+        // Nor does it outlive its candles.
+        shown.drag({400, 300}, {500, 200}, Qt::ShiftModifier);
+        shown.key(Qt::Key_Down);
+        QVERIFY(!shown.visible("ruler"));
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowEditsTheDrawings() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        Backend &backend = shown.backend;
+        const auto count = [&] { return backend.currentDrawings().size(); };
+        const auto placed = [&](int i) {
+            const auto d = shown.drawing(i);
+            return chart->mapTrend(d["time1"].toLongLong(), d["price1"].toDouble(), d["time2"].toLongLong(), d["price2"].toDouble());
+        };
+        const auto near = [](const QVariant &a, double b, double by = 1) { return std::abs(a.toDouble() - b) <= by; };
+        shown.move(300, 300);
+        QTest::qWait(200);
+        int painted = chart->paintCount();
+
+        // With Ctrl the ends are on the candle's own prices.
+        const auto highAt = [&](double x) {
+            const auto bar = chart->inspectAt(x);
+            return std::pair(bar["high"].toDouble(), chart->mapHorizontal(bar["high"].toDouble())["y"].toDouble());
+        };
+        const auto [high1, y1] = highAt(240);
+        const auto [high2, y2] = highAt(400);
+        shown.key(Qt::Key_T, Qt::AltModifier);
+        shown.move(240, y1 - 6);
+        QVERIFY(!shown.visible("snapRing"));
+        shown.move(240, y1 - 5, Qt::ControlModifier);
+        QVERIFY(shown.visible("snapRing"));
+        shown.click(240, y1 - 6, Qt::ControlModifier);
+        shown.move(400, y2 - 6, Qt::ControlModifier);
+        QVERIFY(shown.visible("preview") && shown.visible("priceSpan"));
+        shown.click(400, y2 - 6, Qt::ControlModifier);
+        QCOMPARE(count(), 1);
+        QCOMPARE(shown.drawing(0)["price1"].toDouble(), high1);
+        QCOMPARE(shown.drawing(0)["price2"].toDouble(), high2);
+        QVERIFY(!shown.drawing(0)["extendRight"].toBool());
+        QTRY_VERIFY(shown.part("drawing0"));
+
+        // All of it moves as one,
+        const auto start = placed(0);
+        const QPointF middle((start["x1"].toDouble() + start["x2"].toDouble()) / 2, (start["y1"].toDouble() + start["y2"].toDouble()) / 2);
+        shown.click(middle.x(), middle.y());
+        QCOMPARE(shown.selected(), 0);
+        QVERIFY(shown.visible("timeSpan") && shown.visible("rayPick"));
+        shown.drag(middle, middle + QPointF(80, 40));
+        QVERIFY(near(placed(0)["x1"], start["x1"].toDouble() + 80) && near(placed(0)["x2"], start["x2"].toDouble() + 80));
+        QVERIFY(near(placed(0)["y1"], start["y1"].toDouble() + 40) && near(placed(0)["y2"], start["y2"].toDouble() + 40));
+        // an end with Shift stays level with the other, and with Ctrl snaps,
+        const auto moved = placed(0);
+        const QPointF end(moved["x2"].toDouble(), moved["y2"].toDouble());
+        shown.drag(end, end + QPointF(40, 50), Qt::ShiftModifier);
+        QCOMPARE(shown.drawing(0)["price2"], shown.drawing(0)["price1"]);
+        QVERIFY(!shown.visible("ruler"));
+        const QPointF level(placed(0)["x2"].toDouble(), placed(0)["y2"].toDouble());
+        const auto [high3, y3] = highAt(560);
+        shown.hold(level, {560, y3 - 7}, Qt::ControlModifier);
+        QVERIFY(shown.visible("snapRing"));
+        shown.release({560, y3 - 7}, Qt::ControlModifier);
+        QCOMPARE(shown.drawing(0)["price2"].toDouble(), high3);
+        QVERIFY(!shown.visible("snapRing"));
+        QCOMPARE(count(), 1);
+        // and with Ctrl its body leaves a copy, once let go.
+        shown.press("rayPick");
+        const auto kept = shown.drawing(0);
+        const auto from = placed(0);
+        const QPointF body((from["x1"].toDouble() + from["x2"].toDouble()) / 2, (from["y1"].toDouble() + from["y2"].toDouble()) / 2);
+        shown.hold(body, body + QPointF(-40, 60), Qt::ControlModifier);
+        QVERIFY(shown.visible("copy"));
+        QCOMPARE(count(), 1);
+        shown.release(body + QPointF(-40, 60), Qt::ControlModifier);
+        QTRY_COMPARE(count(), 2);
+        QVERIFY(!shown.visible("copy"));
+        QCOMPARE(shown.drawing(0), kept);
+        QVERIFY(shown.drawing(1)["extendRight"].toBool());
+        QVERIFY(near(placed(1)["y1"], from["y1"].toDouble() + 60) && near(placed(1)["x1"], from["x1"].toDouble() - 40));
+        // Escape makes none.
+        QTRY_VERIFY(shown.part("drawing1"));
+        shown.click(body.x(), body.y());
+        QCOMPARE(shown.selected(), 0);
+        shown.hold(body, body + QPointF(-40, 90), Qt::ControlModifier);
+        shown.key(Qt::Key_Escape);
+        shown.release(body + QPointF(-40, 90), Qt::ControlModifier);
+        QTest::qWait(50);
+        QCOMPARE(count(), 2);
+
+        QTest::qWait(200);
+        QCOMPARE(chart->paintCount(), painted); // All of that beside the chart.
+
+        // Nothing is undone in the middle of a drag, whatever is being dragged.
+        shown.key(Qt::Key_Escape);
+        const double axis = chart->plotGeometry()["right"].toDouble() + 30;
+        for (const auto &[from, to, modifiers] : {std::tuple(QPointF(300, 440), QPointF(360, 440), Qt::NoModifier),
+                                                 {QPointF(300, 440), QPointF(360, 400), Qt::ShiftModifier},
+                                                 {QPointF(axis, 200), QPointF(axis, 260), Qt::NoModifier}}) {
+            const int offset = chart->rightOffset();
+            shown.hold(from, to, modifiers);
+            QVERIFY(chart->rightOffset() != offset || shown.visible("ruler") || !chart->autoScale()); // It is one.
+            shown.key(Qt::Key_Z, Qt::ControlModifier);
+            QCOMPARE(count(), 2);
+            shown.release(to, modifiers);
+            shown.key(Qt::Key_Escape);
+            chart->resetView();
+        }
+
+        // Undone one by one, to the start and no further.
+        shown.click(body.x(), body.y());
+        shown.key(Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(count(), 1);
+        QCOMPARE(shown.selected(), -1);
+        for (int i = 0; i < 4; ++i)
+            shown.key(Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(shown.drawing(0)["price2"].toDouble(), high2);
+        shown.key(Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(count(), 0);
+        shown.key(Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(count(), 0);
+
+        QTest::qWait(200);
+        painted = chart->paintCount();
+        // A rectangle is held by its edges, and what is in it is the chart's.
+        shown.key(Qt::Key_B, Qt::AltModifier);
+        shown.click(500, 300);
+        shown.click(300, 150);
+        QCOMPARE(count(), 1);
+        QVERIFY(shown.drawing(0)["rect"].toBool());
+        QTRY_VERIFY(shown.part("drawing0"));
+        shown.click(400, 225);
+        QCOMPARE(shown.selected(), -1);
+        for (const QPointF &edge : {QPointF(400, 152), QPointF(400, 298), QPointF(placed(0)["x1"].toDouble() + 2, 220), QPointF(placed(0)["x2"].toDouble() - 2, 220)}) {
+            shown.click(edge.x(), edge.y());
+            QCOMPARE(shown.selected(), 0);
+            shown.click(400, 225);
+            QCOMPARE(shown.selected(), -1);
+        }
+        shown.click(400, 150);
+        QVERIFY(!shown.visible("rayPick") && shown.visible("deletePick"));
+        const auto box = placed(0);
+        shown.drag({400, 150}, {440, 170});
+        QVERIFY(near(placed(0)["x1"], box["x1"].toDouble() + 40) && near(placed(0)["y2"], box["y2"].toDouble() + 20));
+        QVERIFY(near(placed(0)["x2"], box["x2"].toDouble() + 40) && near(placed(0)["y1"], box["y1"].toDouble() + 20));
+        shown.drag({440, 170}, {440, 100}, Qt::ControlModifier);
+        QTRY_COMPARE(count(), 2);
+        QVERIFY(shown.drawing(1)["rect"].toBool());
+        QTest::qWait(200);
+        QCOMPARE(chart->paintCount(), painted); // All of that beside the chart.
+        QTRY_VERIFY(shown.part("drawing1"));
+        shown.click(440, 170);
+        QCOMPARE(shown.selected(), 0);
+        const int offset = chart->rightOffset();
+        shown.drag({400, 240}, {480, 240}); // Inside.
+        QVERIFY(chart->rightOffset() > offset);
+
+        // A horizontal line says its price on the axis, as long as it is in sight.
+        chart->resetView();
+        shown.key(Qt::Key_H, Qt::AltModifier);
+        shown.click(300, 60);
+        QCOMPARE(count(), 3);
+        QTRY_VERIFY(shown.visible("lineTag2"));
+        auto *tag = shown.part("lineTag2");
+        QVERIFY(tag->x() >= chart->plotGeometry()["right"].toDouble());
+        QVERIFY(tag->property("text").toString().contains(QString::number(shown.drawing(2)["price1"].toDouble(), 'f', 2)));
+        QVERIFY(!shown.visible("lineTag0"));
+        const double price = shown.drawing(2)["price1"].toDouble();
+        shown.click(300, 60);
+        shown.drag({300, 60}, {300, 90}, Qt::ControlModifier);
+        QTRY_COMPARE(count(), 4);
+        QCOMPARE(shown.drawing(2)["price1"].toDouble(), price);
+        QVERIFY(near(chart->mapHorizontal(shown.drawing(3)["price1"].toDouble())["y"], 90));
+        chart->scalePriceAxis(-200);
+        chart->pan(0, -400);
+        QTRY_VERIFY(!shown.visible("lineTag2"));
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowDragsTheAxes() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        const double right = chart->plotGeometry()["right"].toDouble();
+        const double bottom = chart->plotGeometry()["bottom"].toDouble();
+        const auto wheel = [&](double x, double y, const QPoint &angle, const QPoint &pixels = {}) {
+            const QPointF at = chart->mapToScene(QPointF(x, y));
+            QWheelEvent event(at, shown.window->mapToGlobal(at), pixels, angle, Qt::NoButton, Qt::NoModifier,
+                              pixels.isNull() ? Qt::NoScrollPhase : Qt::ScrollUpdate, false);
+            QCoreApplication::sendEvent(shown.window, &event);
+        };
+        // Of a price, not rounded to pixels.
+        const auto height = [&] { return 1 / (chart->pointAt(100, 0)["price"].toDouble() - chart->pointAt(100, 400)["price"].toDouble()); };
+        const double step = chart->barStep();
+
+        // Sideways first, as a hand does, and still the axis's.
+        const double automatic = height();
+        shown.drag({right + 30, 200}, {right - 60, 260});
+        QVERIFY(!chart->autoScale());
+        QVERIFY(height() < automatic);
+        QCOMPARE(chart->rightOffset(), -8);
+        shown.key(Qt::Key_R, Qt::AltModifier);
+        // The wheel, a mouse's or a touchpad's, does the same and doesn't zoom.
+        wheel(right + 30, 200, {0, 120});
+        QVERIFY(!chart->autoScale());
+        const double taller = height();
+        QVERIFY(taller > automatic * 1.1);
+        wheel(right + 30, 200, {0, -30}, {0, -10});
+        QVERIFY(height() < taller);
+        QCOMPARE(chart->barStep(), step);
+
+        // To the left wider, to the right narrower, from the right edge.
+        const double manual = chart->pointAt(100, 100)["price"].toDouble();
+        shown.hold({400, bottom + 10}, {280, bottom - 60}); // Aslant, too.
+        QVERIFY(!shown.visible("cursorLine"));
+        shown.release({280, bottom - 60});
+        const double wide = chart->barStep();
+        QVERIFY(wide > step * 1.4);
+        QCOMPARE(chart->rightOffset(), -8);
+        shown.drag({300, bottom + 10}, {500, bottom + 10});
+        QVERIFY(chart->barStep() < step);
+        QVERIFY(chart->rightOffset() >= -8);
+        chart->pan(300);
+        const auto twice = [&](double x, double y) {
+            QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 50);
+            QTest::mouseDClick(shown.window, Qt::LeftButton, {}, shown.at(x, y));
+        };
+        twice(400, bottom + 10);
+        QCOMPARE(chart->barStep(), step);
+        QCOMPARE(chart->rightOffset(), -8);
+        QVERIFY(!chart->autoScale());
+        QCOMPARE(chart->pointAt(100, 100)["price"].toDouble(), manual);
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowOffersAMenu() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        Backend &backend = shown.backend;
+        QObject *menu = shown.popup("chartMenu");
+        const auto open = [&] {
+            QTest::mouseClick(shown.window, Qt::RightButton, {}, shown.at(200, 100), 500);
+            return QTest::qWaitFor([&] { return menu->property("opened").toBool(); });
+        };
+        const auto closed = [&] { return QTest::qWaitFor([&] { return !menu->property("visible").toBool() && shown.part("content")->hasActiveFocus(); }); };
+        const auto entry = [&](const char *name) { return shown.window->findChild<QQuickItem *>(name); };
+        const auto chosen = [&](const char *name) { return entry(name)->property("chosen").toBool(); };
+        const auto pick = [&](const char *name) {
+            if (!open())
+                return false;
+            auto *of = entry(name);
+            QTest::mouseClick(shown.window, Qt::LeftButton, {}, of->mapToScene(QPointF(of->width() / 2, of->height() / 2)).toPoint(), 500);
+            return closed();
+        };
+
+        // While drawing the right button gives that up, and nothing else.
+        shown.key(Qt::Key_H, Qt::AltModifier);
+        QTest::mouseClick(shown.window, Qt::RightButton, {}, shown.at(200, 100), 500);
+        QCOMPARE(shown.window->property("drawTool").toString(), QString());
+        QTest::qWait(50);
+        QVERIFY(!menu->property("visible").toBool());
+
+        QVERIFY(open());
+        QVERIFY(chosen("adjustForwardItem") && !chosen("adjustNoneItem"));
+        QVERIFY(chosen("volumeMenuItem") && chosen("ohlcMenuItem") && !chosen("logMenuItem"));
+        QVERIFY(!entry("autoScaleMenuItem")->isEnabled() && entry("resetViewMenuItem")->isEnabled());
+        // The window's keys rest meanwhile.
+        shown.key(Qt::Key_V, Qt::AltModifier);
+        QVERIFY(backend.showVolume());
+        shown.key(Qt::Key_Escape);
+        QVERIFY(closed());
+
+        // Other prices: what was measured or selected goes, the drawings stay.
+        backend.addHorizontalLine(chart->pointAt(300, 200)["price"].toDouble());
+        QTRY_VERIFY(shown.part("drawing0"));
+        chart->pan(320);
+        const int offset = chart->rightOffset();
+        shown.click(300, chart->mapHorizontal(shown.drawing(0)["price1"].toDouble())["y"].toDouble());
+        QCOMPARE(shown.selected(), 0);
+        shown.drag({400, 300}, {500, 250}, Qt::ShiftModifier);
+        QVERIFY(shown.visible("ruler") && !shown.visible("adjustNote"));
+        QVERIFY(pick("adjustNoneItem"));
+        QCOMPARE(backend.adjustType(), 1);
+        QVERIFY(!shown.visible("ruler"));
+        QCOMPARE(shown.selected(), -1);
+        QCOMPARE(backend.currentDrawings().size(), 1);
+        QTRY_COMPARE(chart->rightOffset(), offset);
+        QTRY_VERIFY(shown.visible("adjustNote"));
+        // Picked again it is still chosen.
+        QVERIFY(pick("adjustNoneItem"));
+        QCOMPARE(backend.adjustType(), 1);
+        QVERIFY(chosen("adjustNoneItem") && !chosen("adjustForwardItem"));
+        QVERIFY(pick("adjustForwardItem"));
+        QVERIFY(chosen("adjustForwardItem") && !shown.visible("adjustNote"));
+
+        QVERIFY(pick("volumeMenuItem"));
+        QVERIFY(!backend.showVolume() && !chart->showVolume() && !chosen("volumeMenuItem"));
+        shown.key(Qt::Key_V, Qt::AltModifier);
+        QVERIFY(chart->showVolume() && chosen("volumeMenuItem"));
+        QVERIFY(pick("ohlcMenuItem"));
+        QVERIFY(!backend.showOhlc() && !shown.visible("readout"));
+        QVERIFY(pick("logMenuItem"));
+        QVERIFY(chart->logScale() && chosen("logMenuItem"));
+        chart->scalePriceAxis(50);
+        QVERIFY(pick("autoScaleMenuItem"));
+        QVERIFY(chart->autoScale());
+        chart->zoomAt(300, 3);
+        QVERIFY(pick("resetViewMenuItem"));
+        QCOMPARE(chart->rightOffset(), -8);
+
+        // Of the day's chart only some make sense.
+        shown.key(Qt::Key_1, Qt::AltModifier);
+        QVERIFY(open());
+        for (const char *name : {"adjustForwardItem", "adjustNoneItem", "logMenuItem", "autoScaleMenuItem", "resetViewMenuItem"})
+            QVERIFY2(!entry(name)->isEnabled(), name);
+        QVERIFY(entry("volumeMenuItem")->isEnabled() && entry("ohlcMenuItem")->isEnabled());
+        shown.key(Qt::Key_Escape);
+        QVERIFY(closed());
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowHidesLinesFromTheLegend() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        shown.backend.indicators()->toggle("ma");
+        QTRY_VERIFY(shown.part("series-ma-10"));
+        const QPointer<QQuickItem> ten = shown.part("series-ma-10");
+        const auto value = [&](const char *name) { return item(shown.part(name), "value"); };
+        QVERIFY(value("series-ma-10")->isVisible());
+        const int selected = shown.selected();
+        shown.press("series-ma-10");
+        QVERIFY(ten && ten == shown.part("series-ma-10")); // Still there, to be shown again.
+        QVERIFY(ten->isVisible() && !value("series-ma-10")->isVisible());
+        QVERIFY(item(ten, "label")->property("font").value<QFont>().strikeOut());
+        QVERIFY(chart->indicatorLegend()[0].toMap()["series"].toList()[1].toMap()["hidden"].toBool());
+        QVERIFY(!shown.popup("indicators")->property("visible").toBool());
+        QCOMPARE(shown.selected(), selected);
+        // The others keep their own values.
+        QVERIFY(value("series-ma-20")->property("text").toString().contains(
+            QString::number(chart->inspectAt(chart->width())["indicatorValues"].toList()[2].toDouble(), 'f', 2)));
+        shown.press("series-ma-10");
+        QVERIFY(value("series-ma-10")->isVisible());
+
+        // Where there is no value yet a dash holds the place.
+        QTRY_VERIFY(shown.backend.currentCandles().size() >= 350);
+        QTest::qWait(100);
+        for (int i = 0; i < 5 && chart->inspectAt(0)["index"].toInt() > 0; ++i) {
+            chart->pan(1e6);
+            QTest::qWait(100);
+        }
+        QCOMPARE(chart->inspectAt(0)["index"].toInt(), 0);
+        shown.move(60, 300); // The eighth candle or so: there is an average of 5, and none of 60.
+        QTRY_COMPARE(value("series-ma-60")->property("text").toString(), QString("—"));
+        QVERIFY(value("series-ma-5")->property("text").toString() != "—");
+
+        // In a narrow window more of them go on a second line.
+        shown.backend.indicators()->toggle("boll");
+        shown.window->resize(640, 420);
+        QTRY_COMPARE(shown.window->height(), 420);
+        QTRY_VERIFY(shown.part("legend-boll")->y() > shown.part("legend-ma")->y());
+        // And so do the many lines of one, which can all be reached.
+        shown.backend.indicators()->toggle("boll");
+        shown.backend.indicators()->setParam("ma", "periods", "5,10,20,30,60,120,250");
+        chart->resetView();
+        QTRY_VERIFY(shown.part("series-ma-250"));
+        QTest::qWait(50);
+        const auto within = [&] {
+            auto *last = shown.part("series-ma-250");
+            const QRectF place = chart->mapRectFromItem(last, QRectF(0, 0, last->width(), last->height()));
+            return last->isVisible() && place.width() > 0 && place.left() >= 0 && place.right() <= chart->plotGeometry()["right"].toDouble();
+        };
+        QVERIFY(within());
+        QVERIFY(shown.part("series-ma-250")->y() > shown.part("series-ma-5")->y());
+        shown.press("series-ma-250");
+        QVERIFY(chart->indicatorLegend()[0].toMap()["series"].toList()[6].toMap()["hidden"].toBool());
+        QTest::qWait(50);
+        QVERIFY(within());
+        shown.press("series-ma-250");
+        QVERIFY(!chart->indicatorLegend()[0].toMap()["series"].toList()[6].toMap()["hidden"].toBool());
+        // With room again they are back on one.
+        shown.window->resize(1300, 680);
+        QTRY_COMPARE(shown.part("series-ma-250")->y(), shown.part("series-ma-5")->y());
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
     }
 
     void pinyinInitials_data() {

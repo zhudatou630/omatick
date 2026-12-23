@@ -141,6 +141,10 @@ lq::Period sdkPeriod(ChartPeriod period) {
     return lq::Period::Day;
 }
 
+lq::AdjustType sdkAdjust(AdjustType adjust) {
+    return adjust == AdjustType::None ? lq::AdjustType::NoAdjust : lq::AdjustType::ForwardAdjust;
+}
+
 CandleBar bar(const lq::Candlestick &c) {
     return {c.timestamp, c.open.to_double(), c.high.to_double(), c.low.to_double(),
             c.close.to_double(), c.volume, c.turnover.to_double()};
@@ -357,20 +361,20 @@ void LongbridgeQuoteSource::fetchStaticInfo(const QStringList &symbols, quint64 
     }));
 }
 
-void LongbridgeQuoteSource::fetchCandles(const QString &symbol, ChartPeriod period, int count) {
+void LongbridgeQuoteSource::fetchCandles(const QString &symbol, ChartPeriod period, int count, AdjustType adjust) {
     if (!m_context)
         return;
     using Bars = std::vector<lq::Candlestick>;
-    m_context->candlesticks(symbol.toStdString(), sdkPeriod(period), uintptr_t(count), lq::AdjustType::ForwardAdjust,
+    m_context->candlesticks(symbol.toStdString(), sdkPeriod(period), uintptr_t(count), sdkAdjust(adjust),
                             lq::TradeSessions::Intraday,
-                            reply<Bars>(candlesContext(symbol, period, count), [this, symbol, period, count](const Bars &bars) {
-        return [this, symbol, period, count, all = convert<CandleBar>(bars, bar)] {
-            emit candlesReceived(symbol, period, count, all);
+                            reply<Bars>(candlesContext(symbol, period, count, adjust), [this, symbol, period, adjust, count](const Bars &bars) {
+        return [this, symbol, period, adjust, count, all = convert<CandleBar>(bars, bar)] {
+            emit candlesReceived(symbol, period, adjust, count, all);
         };
     }));
 }
 
-void LongbridgeQuoteSource::fetchHistoryCandlesBefore(const QString &symbol, ChartPeriod period, qint64 oldest, int count) {
+void LongbridgeQuoteSource::fetchHistoryCandlesBefore(const QString &symbol, ChartPeriod period, qint64 oldest, int count, AdjustType adjust) {
     if (!m_context)
         return;
     // The API reads the time on the exchange's own clock, not as UTC.
@@ -380,11 +384,11 @@ void LongbridgeQuoteSource::fetchHistoryCandlesBefore(const QString &symbol, Cha
     const lb::DateTime from{{date.year(), uint8_t(date.month()), uint8_t(date.day())},
                             {uint8_t(time.hour()), uint8_t(time.minute()), uint8_t(time.second())}};
     using Bars = std::vector<lq::Candlestick>;
-    m_context->history_candlesticks_by_offset(symbol.toStdString(), sdkPeriod(period), lq::AdjustType::ForwardAdjust,
+    m_context->history_candlesticks_by_offset(symbol.toStdString(), sdkPeriod(period), sdkAdjust(adjust),
                                               false, from, uintptr_t(count), lq::TradeSessions::Intraday,
-                                              reply<Bars>(historyContext(symbol, period), [this, symbol, period, oldest](const Bars &bars) {
-        return [this, symbol, period, oldest, all = convert<CandleBar>(bars, bar)] {
-            emit historyCandlesReceived(symbol, period, oldest, all);
+                                              reply<Bars>(historyContext(symbol, period, adjust), [this, symbol, period, adjust, oldest](const Bars &bars) {
+        return [this, symbol, period, adjust, oldest, all = convert<CandleBar>(bars, bar)] {
+            emit historyCandlesReceived(symbol, period, adjust, oldest, all);
         };
     }));
 }

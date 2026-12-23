@@ -12,12 +12,43 @@ Popup {
     required property color paper
     required property color ink
     required property var tags
+    required property var periods // Their names, by omatick::ChartPeriod.
 
     // Until the lookup answers, the list may not hold what was typed yet, so
     // Enter then means the text, unless the user has picked a row.
     property bool moved: false
+    property string pickedSymbol: "" // The row they picked, wherever a later answer puts it.
+    function pickRow() {
+        moved = true
+        pickedSymbol = backend.searchCandidates[results.currentIndex]?.symbol ?? ""
+    }
+    function forgetRow() {
+        moved = false
+        pickedSymbol = ""
+    }
+
+    // The period that what was typed stands for, or -1. A month is a big M, as a
+    // small one is minutes.
+    readonly property int period: [["0"], ["5", "5m"], ["15", "15m"], ["60", "60m", "1h"], ["1d"], ["1w"], ["1M"]]
+                                  .findIndex(names => names.includes(field.text.trim()))
+    property bool passed: false // The user went on from the period to the securities.
+    readonly property bool commanding: period >= 0 && !passed
+
+    property string initial: ""
+    function openWith(text) {
+        initial = text
+        open()
+    }
+    function pickPeriod() {
+        backend.setChartPeriod(period)
+        close()
+    }
 
     function accept() {
+        if (commanding) {
+            pickPeriod()
+            return
+        }
         const found = backend.searchCandidates
         if (found.length > 0 && (moved || backend.searchHint === ""))
             backend.addAndSelectSymbol(found[Math.max(0, results.currentIndex)].symbol)
@@ -41,16 +72,27 @@ Popup {
         radius: theme.radius
     }
 
-    onAboutToShow: field.clear()
-    onOpened: { backend.openSearch(); field.forceActiveFocus() }
+    // All of it before the popup has come in, or the next keys would be lost.
+    onAboutToShow: {
+        forgetRow()
+        field.text = initial
+        initial = ""
+        field.forceActiveFocus()
+        backend.openSearch()
+        if (field.text !== "")
+            backend.querySymbolInput(field.text)
+    }
     onClosed: backend.closeSearch()
 
     Connections {
         target: backend
         function onSymbolAdded() { popup.close() }
         function onSearchChanged() {
-            popup.moved = false
-            results.currentIndex = 0
+            const row = popup.moved && popup.pickedSymbol !== ""
+                      ? backend.searchCandidates.findIndex(c => c.symbol === popup.pickedSymbol) : -1
+            if (row < 0)
+                popup.forgetRow()
+            results.currentIndex = Math.max(0, row)
         }
     }
 
@@ -73,10 +115,32 @@ Popup {
             maximumLength: 40
             Accessible.name: placeholder.text
 
-            onTextChanged: if (popup.visible) backend.querySymbolInput(text)
+            onTextChanged: {
+                popup.passed = false
+                popup.forgetRow()
+                if (popup.visible)
+                    backend.querySymbolInput(text)
+            }
             onAccepted: popup.accept()
-            Keys.onUpPressed: { popup.moved = true; results.decrementCurrentIndex() }
-            Keys.onDownPressed: { popup.moved = true; results.incrementCurrentIndex() }
+            Keys.onUpPressed: {
+                if (popup.period >= 0 && results.currentIndex <= 0) {
+                    popup.passed = false
+                    return
+                }
+                results.decrementCurrentIndex()
+                popup.pickRow()
+            }
+            Keys.onDownPressed: {
+                if (results.count === 0)
+                    return
+                if (popup.commanding) {
+                    popup.passed = true
+                    results.currentIndex = 0
+                } else {
+                    results.incrementCurrentIndex()
+                }
+                popup.pickRow()
+            }
 
             Label {
                 id: placeholder
@@ -96,6 +160,36 @@ Popup {
             color: popup.highlight
         }
 
+        Rectangle {
+            objectName: "periodCommand"
+            Layout.fillWidth: true
+            Layout.margins: 6
+            Layout.bottomMargin: 0
+            Layout.preferredHeight: theme.textSize + 24
+            visible: popup.period >= 0
+            radius: Math.min(4, theme.radius)
+            color: popup.commanding ? popup.highlight : "transparent"
+            Accessible.role: Accessible.Button
+            Accessible.name: periodText.text
+            Accessible.onPressAction: popup.pickPeriod()
+
+            Label {
+                id: periodText
+                anchors.fill: parent
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                text: qsTr("Switch to %1").arg(popup.periods[popup.period] ?? "")
+                elide: Text.ElideRight
+                verticalAlignment: Text.AlignVCenter
+                horizontalAlignment: Text.AlignLeft
+                font.pixelSize: theme.textSize + 1
+            }
+            MouseArea {
+                anchors.fill: parent
+                onClicked: popup.pickPeriod()
+            }
+        }
+
         ListView {
             id: results
             objectName: "searchResults"
@@ -113,7 +207,7 @@ Popup {
                 width: ListView.view.width
                 height: theme.textSize + 24
                 radius: Math.min(4, theme.radius)
-                color: ListView.isCurrentItem ? popup.highlight : "transparent"
+                color: ListView.isCurrentItem && !popup.commanding ? popup.highlight : "transparent"
 
                 RowLayout {
                     anchors.fill: parent

@@ -360,6 +360,7 @@ IndicatorOutput IndicatorEngine::run(const Indicator &indicator, const QHash<QSt
         return fail(describe(result, indicator.id));
     if (!result.isArray())
         return fail("compute() has to return an array");
+    const QJsonArray hidden = std::as_const(m_state)[indicator.id]["hiddenSeries"].toArray();
     const quint32 count = result.property("length").toUInt();
     for (quint32 i = 0; i < count; ++i) {
         const QJSValue entry = result.property(i);
@@ -381,8 +382,15 @@ IndicatorOutput IndicatorEngine::run(const Indicator &indicator, const QHash<QSt
             plot.colorIndex = int(i % paletteSize);
         if (const double width = entry.property("width").toNumber(); std::isfinite(width))
             plot.width = std::clamp(width, 0.5, 4.0);
+        plot.hidden = !plot.label.isEmpty() && hidden.contains(plot.label);
         output.plots << plot;
     }
+    // A band has no label to hide it by, so it goes with the last of the lines.
+    const auto labelled = [](const IndicatorPlot &plot) { return !plot.label.isEmpty(); };
+    if (std::any_of(output.plots.cbegin(), output.plots.cend(), labelled)
+        && std::all_of(output.plots.cbegin(), output.plots.cend(), [&](const IndicatorPlot &plot) { return !labelled(plot) || plot.hidden; }))
+        for (IndicatorPlot &plot : output.plots)
+            plot.hidden = plot.hidden || plot.kind == IndicatorPlot::Kind::Band;
     return output;
 }
 
@@ -501,12 +509,27 @@ void IndicatorEngine::setParam(const QString &id, const QString &key, const QJso
     }
 }
 
+void IndicatorEngine::toggleSeries(const QString &id, const QString &label) {
+    if (!find(id) || label.isEmpty())
+        return;
+    QJsonObject state = m_state[id].toObject();
+    QJsonArray hidden = state["hiddenSeries"].toArray();
+    const auto found = std::find(hidden.begin(), hidden.end(), QJsonValue(label));
+    if (found == hidden.end())
+        hidden << label;
+    else
+        hidden.erase(found);
+    state["hiddenSeries"] = hidden;
+    update(id, state);
+}
+
 void IndicatorEngine::resetParams(const QString &id) {
     if (!find(id))
         return;
     QJsonObject state = m_state[id].toObject();
     state.remove("params");
     state.remove("timeframes");
+    state.remove("hiddenSeries");
     update(id, state);
 }
 

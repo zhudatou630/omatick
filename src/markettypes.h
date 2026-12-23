@@ -43,6 +43,12 @@ enum class ChartPeriod {
     Month,
 };
 
+// What candles make of splits and dividends.
+enum class AdjustType {
+    Forward = 0, // Older prices are brought in line with today's.
+    None,        // Every price as it was traded.
+};
+
 struct QuoteSnapshot {
     QString symbol;
     QString name;
@@ -97,15 +103,18 @@ struct IntradayPoint {
     double turnover = 0.0;
 };
 
-// A line the user drew on the candles.
+// A line or a rectangle the user drew on the candles.
 struct ChartDrawing {
-    int period = 0; // 0 for a horizontal line, on every period; else a trendline on that ChartPeriod only.
+    int period = 0; // 0 for a horizontal line, on every period; else a trendline or rectangle on that ChartPeriod only.
     double price1 = 0.0;
-    std::int64_t time1 = 0; // Unix seconds, the earlier end; the times are a trendline's only.
+    std::int64_t time1 = 0; // Unix seconds, the earlier end; a horizontal line has no times.
     double price2 = 0.0;
     std::int64_t time2 = 0;
+    bool rect = false;        // The ends are opposite corners of a rectangle.
+    bool extendRight = false; // A trendline that goes on past its later end.
 
     bool isHorizontal() const { return period == 0; }
+    bool operator==(const ChartDrawing &) const = default;
 };
 
 // Something an indicator draws over the candles.
@@ -118,6 +127,7 @@ struct IndicatorPlot {
     int colorIndex = 0;      // Into the chart's palette, unless the color is valid.
     QColor color;
     double width = 1.0; // In QML's pixels, 0.5 to 4.
+    bool hidden = false; // By the user: only the legend and the readout have it.
 };
 
 struct IndicatorOutput {

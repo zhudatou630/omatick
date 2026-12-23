@@ -33,9 +33,10 @@ public:
     void unsubscribeQuotes(const QStringList &symbols) override;
     void fetchQuotes(const QStringList &symbols) override;
     void fetchStaticInfo(const QStringList &symbols, quint64 request = 0) override;
-    void fetchCandles(const QString &symbol, omatick::ChartPeriod period, int count) override;
+    void fetchCandles(const QString &symbol, omatick::ChartPeriod period, int count,
+                      omatick::AdjustType adjust = omatick::AdjustType::Forward) override;
     void fetchHistoryCandlesBefore(const QString &symbol, omatick::ChartPeriod period, qint64 oldest,
-                                   int count = 1000) override;
+                                   int count = 1000, omatick::AdjustType adjust = omatick::AdjustType::Forward) override;
     void fetchIntraday(const QString &symbol) override;
     void fetchSecurityCatalog(const QString &cachePath) override;
 

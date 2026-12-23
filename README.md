@@ -18,11 +18,11 @@ Written in **C++20 + Qt 6 / Qt Quick** with a custom pixel-aligned chart engine 
 - **A / HK / US live coverage**: Direct Longbridge OpenAPI WebSocket push (with US pre-market, post-market, and overnight quotes; excludes BSE `.BJ`). Explicitly connects to the `.cn` endpoint to preserve mainland real-time quote entitlements without interfering with system proxies.
 - **Pixel-aligned chart engine**:
   - 1 px hairline wicks and outlines aligned to integer device pixels (sharp across 1.0×–2.0× fractional scaling, including 1.6× and 1.875×);
-  - 7 timeframes (`Intraday`, `5m`, `15m`, `60m`, `Day`, `Week`, `Month`), wheel zoom anchored at cursor, drag-to-pan with automatic on-demand 1,000-bar historical backfill, and logarithmic scale (`L`);
+  - 7 timeframes (`Intraday`, `5m`, `15m`, `60m`, `Day`, `Week`, `Month`), wheel zoom anchored at cursor, drag-to-pan with automatic on-demand 1,000-bar historical backfill, and logarithmic scale (`Alt+L`);
   - Natural calendar/hour time axis ticks, translucent bottom-overlay volume bars, independent zero-repaint crosshair HUD, and display-layer merging of A-share `15:00` / HK `16:00` closing auction ticks.
 - **Scriptable indicators**: MA (SMA / EMA) and BOLL built in, each a short JavaScript file; parameters and timeframes are set in the app, and your own scripts reload as you save them.
 - **Fast full-market search**: On-demand search across ~29k CN/HK/US securities by code, Chinese name, or pinyin initials (~2 ms scan; loaded only while search is open and released immediately on close).
-- **Omarchy native**: Follows Omarchy theme, Hyprland rounding, desktop font size, and language (`en`, `zh-CN`, `da`, RTL-ready), plus an instant `Light / Dark` toggle (`T`) with persistent preference.
+- **Omarchy native**: Follows Omarchy theme, Hyprland rounding, desktop font size, and language (`en`, `zh-CN`), plus an instant `Light / Dark` toggle (`Alt+D`) with persistent preference.
 
 ---
 
@@ -30,24 +30,33 @@ Written in **C++20 + Qt 6 / Qt Quick** with a custom pixel-aligned chart engine 
 
 | Shortcut | Action |
 | :--- | :--- |
-| `/` or `Ctrl+K` | Search full market (code, name, or pinyin initials) / add security |
+| Type a letter or digit, `/` or `Ctrl+K` | Search full market (code, name, or pinyin initials) / add security; `0`, `5`, `15`, `60`, `1d`, `1w`, `1M` + `Enter` switch timeframe |
+| `Alt+1` – `Alt+7` | Switch timeframe (`Intraday`, `5m`, `15m`, `60m`, `Day`, `Week`, `Month`) |
+| `Space` | Toggle between `Intraday` and the last candle timeframe |
 | `↑` / `↓` | Switch watchlist security |
 | `Alt+↑` / `Alt+↓` | Reorder current watchlist security |
-| `Delete` | Remove current watchlist security (when no drawing is selected) |
+| `Alt+Backspace` | Remove current watchlist security |
 | `[` | Toggle left watchlist sidebar |
-| `1` – `7` | Switch timeframe (`Intraday`, `5m`, `15m`, `60m`, `Day`, `Week`, `Month`) |
-| `Space` | Toggle between `Intraday` and the last candle timeframe |
-| Scroll / Drag / `0` or double-click | Zoom / pan history / reset view to latest |
-| `L` | Toggle logarithmic scale |
-| `I` or `fx` | Indicators and their parameters (candle timeframes only) |
-| `M` | Toggle moving averages |
-| `H` / `D` | Draw a horizontal line / trendline (click to place; click a line to select it, then drag it or its ends) |
-| `Esc` or right-click | `Esc` cancels drawing or deselects; right-click cancels drawing |
+| Scroll / drag | Zoom at the pointer / pan history |
+| Drag or scroll / double-click the price axis | Scale prices by hand (the chart then pans vertically too) / back to automatic |
+| Drag / double-click the time axis | Widen (left) or narrow (right) the candles / back to the usual width at the latest candle |
+| Right-click the chart | Menu: forward-adjusted or unadjusted prices, volume, readout, log scale, reset |
+| `Alt+R` or double-click | Reset the view (`»` only returns to the latest candles) |
+| `Shift`+drag | Measure price, percent, candles and days; click or `Esc` clears it |
+| `Alt+H` / `Alt+T` / `Alt+B` | Draw a horizontal line / trendline / rectangle (click to place; click one to select it, then drag it or its ends) |
+| `Ctrl` while drawing or dragging an end | Snap to the candle's open, high, low or close |
+| `Shift` while dragging a trendline's end | Keep it level |
+| `Ctrl`+drag the selected drawing | Copy it |
 | `Delete` or `Backspace` | Delete the selected drawing |
-| `T` / `Shift+T` | Toggle Light/Dark mode / follow system theme |
-| `R` / `?` / `Q` | Refresh & reconnect / shortcuts & quote packages / quit |
+| `Ctrl+Z` | Undo drawing changes since the security and timeframe were picked |
+| `Esc` or right-click | `Esc` clears the measurement, cancels drawing or deselects; right-click cancels drawing |
+| `Alt+L` | Toggle logarithmic scale |
+| `Alt+I` or `fx` | Indicators and their parameters (candle timeframes only); in the legend, a click on a name opens it, and on a line hides or shows that line |
+| `Alt+M` / `Alt+V` / `Alt+O` | Toggle moving averages / volume / the candle's prices |
+| `Alt+D` / `Shift+Alt+D` | Toggle Light/Dark mode / follow system theme |
+| `Ctrl+R` / `?` / `Ctrl+Q` | Refresh & reconnect / shortcuts & quote packages / quit |
 
-Horizontal lines show on every candle timeframe of a security, trendlines only on the one they were drawn on. Both are saved in `~/.local/share/omatick/drawings.json` and kept when the security leaves the watchlist. Candles are forward-adjusted, so after a dividend or split older prices shift while existing drawings keep the prices they were drawn at; move or redraw them if needed.
+Horizontal lines show on every candle timeframe of a security, trendlines and rectangles only on the one they were drawn on. All are saved in `~/.local/share/omatick/drawings.json` and kept when the security leaves the watchlist. Candles are forward-adjusted by default, so after a dividend or split older prices shift while existing drawings keep the prices they were drawn at; move or redraw them if needed.
 
 ### Indicators
 

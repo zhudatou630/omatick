@@ -50,10 +50,16 @@ class Backend : public QObject {
 
     // 0 follows the system, 1 is light and 2 is dark.
     Q_PROPERTY(int appearanceMode READ appearanceMode NOTIFY appearanceModeChanged)
+    // Whether the chart says what the candle under the pointer opened and closed at.
+    Q_PROPERTY(bool showOhlc READ showOhlc NOTIFY showOhlcChanged)
+    Q_PROPERTY(bool showVolume READ showVolume NOTIFY showVolumeChanged)
+    // An omatick::AdjustType, for all candles.
+    Q_PROPERTY(int adjustType READ adjustType NOTIFY adjustTypeChanged)
     Q_PROPERTY(IndicatorEngine *indicators READ indicators CONSTANT)
-    // The selected symbol's lines that belong on the current period, each with
+    // The selected symbol's drawings that belong on the current period, each with
     // the index the functions below know it by.
     Q_PROPERTY(QVariantList currentDrawings READ currentDrawings NOTIFY drawingsChanged)
+    Q_PROPERTY(bool canUndoDrawing READ canUndoDrawing NOTIFY drawingsChanged)
 
     Q_PROPERTY(int connectionState READ connectionState NOTIFY connectionStateChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY connectionStateChanged)
@@ -97,7 +103,11 @@ public:
     quint64 chartRevision() const { return m_chartRevision; }
 
     int appearanceMode() const { return m_appearance; }
+    bool showOhlc() const { return m_showOhlc; }
+    bool showVolume() const { return m_showVolume; }
+    int adjustType() const { return int(m_adjust); }
     QVariantList currentDrawings() const;
+    bool canUndoDrawing() const { return !m_drawingUndo.isEmpty(); }
     int connectionState() const { return int(m_state); }
     QString statusMessage() const;
     QStringList quotePackages() const { return m_quotePackages; }
@@ -126,14 +136,22 @@ public:
     // the system's.
     Q_INVOKABLE void toggleAppearance(bool systemIsLight);
     Q_INVOKABLE void resetAppearanceToAuto() { setAppearance(0); }
-    // Lines go on the selected symbol's candles. A trendline's ends may come in
-    // either order; one that is all in one moment, or a price that isn't a
-    // number, is ignored.
+    Q_INVOKABLE void toggleShowOhlc();
+    Q_INVOKABLE void toggleShowVolume();
+    Q_INVOKABLE void setAdjustType(int adjust);
+    // Drawings go on the selected symbol's candles. The ends of a trendline or
+    // rectangle may come in either order; one that is all in one moment, a
+    // rectangle without height, or a price that isn't a number, is ignored. None turns into another kind.
     Q_INVOKABLE void addHorizontalLine(double price);
-    Q_INVOKABLE void addTrendLine(qint64 time1, double price1, qint64 time2, double price2);
+    Q_INVOKABLE void addTrendLine(qint64 time1, double price1, qint64 time2, double price2, bool extendRight = false);
+    Q_INVOKABLE void addRectDrawing(qint64 time1, double price1, qint64 time2, double price2);
     Q_INVOKABLE void updateHorizontalLine(int index, double price);
     Q_INVOKABLE void updateTrendLine(int index, qint64 time1, double price1, qint64 time2, double price2);
+    Q_INVOKABLE void updateRectDrawing(int index, qint64 time1, double price1, qint64 time2, double price2);
+    Q_INVOKABLE void toggleDrawingExtend(int index); // For trendlines only.
     Q_INVOKABLE void removeDrawing(int index);
+    // Takes back the last change since this symbol and period were picked.
+    Q_INVOKABLE void undoDrawing();
     // Finds the input in the catalog by code, name or pinyin initials. Without a
     // catalog, or when it lacks the code, the watchlist is searched and the input
     // looked up as a symbol. Looked-up candidates come first; searchHint is empty once the
@@ -170,6 +188,9 @@ signals:
     void chartDataChanged();
     void connectionStateChanged();
     void appearanceModeChanged();
+    void showOhlcChanged();
+    void showVolumeChanged();
+    void adjustTypeChanged();
     void drawingsChanged();
     void errorMessageChanged();
     void quotePackagesChanged();
@@ -197,6 +218,8 @@ private:
     void savePreferences();
     void loadDrawings();
     void saveDrawings();
+    // All changes to the selected symbol's drawings but undoing them.
+    void changeDrawings(const QVector<omatick::ChartDrawing> &drawings);
     void addDrawing(omatick::ChartDrawing drawing);
     void updateDrawing(int index, omatick::ChartDrawing drawing);
     void selectOffset(int offset);
@@ -209,8 +232,9 @@ private:
     void onQuotes(const QVector<omatick::QuoteSnapshot> &quotes);
     void onPush(const omatick::QuoteSnapshot &push);
     void onStaticInfo(const QVector<omatick::StaticSecurityInfo> &infos, quint64 request);
-    void onCandles(const QString &symbol, omatick::ChartPeriod period, int count, const QVector<omatick::CandleBar> &bars);
-    void onHistoryCandles(const QString &symbol, omatick::ChartPeriod period, qint64 oldest,
+    void onCandles(const QString &symbol, omatick::ChartPeriod period, omatick::AdjustType adjust, int count,
+                   const QVector<omatick::CandleBar> &bars);
+    void onHistoryCandles(const QString &symbol, omatick::ChartPeriod period, omatick::AdjustType adjust, qint64 oldest,
                           const QVector<omatick::CandleBar> &bars);
     void onIntraday(const QString &symbol, const QVector<omatick::IntradayPoint> &points);
     void onRequestFailed(const QString &context, const QString &message);
@@ -226,13 +250,13 @@ private:
     void probe();
 
     bool candles() const { return m_period != omatick::ChartPeriod::Intraday; }
-    static QString seriesKey(const QString &symbol, omatick::ChartPeriod period) { return QuoteSource::historyContext(symbol, period); }
-    QString seriesKey() const { return seriesKey(m_selected, m_period); }
+    static QString seriesKey(const QString &symbol, omatick::ChartPeriod period, omatick::AdjustType adjust) { return QuoteSource::historyContext(symbol, period, adjust); }
+    QString seriesKey() const { return seriesKey(m_selected, m_period, m_adjust); }
     void requestChart();
     void reloadChart();
     // Notes a request as under way, or returns false when it already is.
     bool claim(const QString &context);
-    bool fetchCandles(const QString &symbol, omatick::ChartPeriod period, int count);
+    bool fetchCandles(const QString &symbol, omatick::ChartPeriod period, omatick::AdjustType adjust, int count);
     bool fetchIntraday(const QString &symbol);
     void compareCandles();
     bool updateCandleTail();
@@ -244,8 +268,12 @@ private:
     QString m_dataDirectory;
     QString m_preferencesPath; // Empty to keep them in memory only.
     int m_appearance = 0;
+    bool m_showOhlc = true;
+    bool m_showVolume = true;
+    omatick::AdjustType m_adjust = omatick::AdjustType::Forward;
     QString m_drawingsPath; // Empty to keep them in memory only.
     QHash<QString, QVector<omatick::ChartDrawing>> m_drawings; // By symbol, listed or not.
+    QVector<QVector<omatick::ChartDrawing>> m_drawingUndo;     // What the selected symbol had before each change.
     IndicatorEngine m_indicators;
     WatchlistModel m_watchlist;
     QString m_selected;

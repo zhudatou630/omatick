@@ -45,6 +45,8 @@ class CandleChartItem : public QQuickPaintedItem {
     Q_PROPERTY(QColor mutedColor READ mutedColor WRITE setMutedColor NOTIFY mutedColorChanged)
     Q_PROPERTY(QColor upColor READ upColor WRITE setUpColor NOTIFY upColorChanged)
     Q_PROPERTY(QColor downColor READ downColor WRITE setDownColor NOTIFY downColorChanged)
+    // Without the volume the prices take its room.
+    Q_PROPERTY(bool showVolume READ showVolume WRITE setShowVolume NOTIFY showVolumeChanged)
     // Outlines a rising candle instead of filling it.
     Q_PROPERTY(bool hollowRises READ hollowRises WRITE setHollowRises NOTIFY hollowRisesChanged)
     Q_PROPERTY(QColor accentColor READ accentColor WRITE setAccentColor NOTIFY accentColorChanged)
@@ -57,16 +59,24 @@ class CandleChartItem : public QQuickPaintedItem {
     // runs. Final, as it takes the place of an Item's own palette.
     Q_PROPERTY(QVariantList palette READ palette WRITE setPalette NOTIFY paletteChanged FINAL)
     // What the indicators draw, but not its values, which are inspectAt()'s: a
-    // list of {id, name, error, series: [{label, colorIndex, color}]}. A color
+    // list of {id, name, error, series: [{label, colorIndex, color, hidden}]}. A color
     // that is undefined is the palette's. Neither new prices nor moving the view
     // change it.
     Q_PROPERTY(QVariantList indicatorLegend READ indicatorLegend NOTIFY indicatorLegendChanged)
+    // Whether the newest candle isn't where resetView() puts it: off the right
+    // edge, or with more room beside it.
+    Q_PROPERTY(bool awayFromLatest READ awayFromLatest NOTIFY dataChanged)
+    // Whether the price axis fits the visible candles, not what the user made it.
+    Q_PROPERTY(bool autoScale READ autoScale NOTIFY dataChanged)
     // For bindings on what plotGeometry(), pointAt() and the map functions
     // answer: it changes whenever that may.
     Q_PROPERTY(quint64 layoutRevision READ layoutRevision NOTIFY layoutChanged)
     Q_PROPERTY(int paintCount READ paintCount NOTIFY paintCountChanged)
 
 public:
+    // How many candles would fit between the newest one and the right edge.
+    static constexpr int DefaultRightMargin = 8;
+
     explicit CandleChartItem(QQuickItem *parent = nullptr);
 
     // Both take oldest first, and drop entries whose prices aren't usable.
@@ -89,20 +99,43 @@ public:
     // Between prices and places on the candles, for lines drawn over them, all in
     // QML's pixels. The answers are {valid: false} where there is no such place.
     Q_INVOKABLE QVariantMap plotGeometry() const;
-    // The price at y and the visible candle nearest to x.
-    Q_INVOKABLE QVariantMap pointAt(qreal x, qreal y) const;
+    // The price at y and the visible candle, or intraday point, nearest to x.
+    // With the magnet, `price` and `y` are those of the candle's open, high, low
+    // or close when one is near, and `snapped` is true.
+    Q_INVOKABLE QVariantMap pointAt(qreal x, qreal y, bool magnet = false) const;
     Q_INVOKABLE QVariantMap mapHorizontal(double price) const;
     // The two points, the earlier first, and where the line through them leaves
-    // on the right. Both have to be within the loaded candles.
+    // on the right. Both have to be within the loaded candles, and on two of them.
+    // It has everything mapRange() has.
     Q_INVOKABLE QVariantMap mapTrend(qint64 time1, double price1, qint64 time2, double price2) const;
+    // From the first point to the second, in that order and maybe on one candle:
+    // their places and times, how many candles and calendar days are between
+    // them, and the change in price, `percent` like changePercent.
+    Q_INVOKABLE QVariantMap mapRange(qint64 time1, double price1, qint64 time2, double price2) const;
+    // The {time1, price1, time2, price2} of a drawing moved by so many pixels.
+    // It moves by whole candles, as far as there are any, and keeps its shape; a
+    // horizontal one only moves up and down.
+    Q_INVOKABLE QVariantMap translateDrawing(bool horizontal, qint64 time1, double price1, qint64 time2, double price2, qreal dx, qreal dy) const;
 
     // The view of the candles; the intraday chart always shows its whole day.
-    // Zooming keeps what is under x in place.
+    // Zooming keeps what is under x in place, but never makes more room on the right.
     Q_INVOKABLE void zoomAt(qreal x, qreal steps);
-    // Drags the chart by dx, to the right for older candles.
-    Q_INVOKABLE void pan(qreal dx);
+    // Drags the chart by dx, to the right for older candles, and by dy unless the
+    // price axis is automatic.
+    Q_INVOKABLE void pan(qreal dx, qreal dy = 0);
+    // Drags the price axis, down to fit more prices, and up for fewer.
+    Q_INVOKABLE void scalePriceAxis(qreal dy);
+    Q_INVOKABLE void resetAutoScale();
+    // Back to the newest candle, as zoomed as it is.
+    Q_INVOKABLE void jumpToLatest();
+    // The usual zoom, at the newest candle.
+    Q_INVOKABLE void resetTimeAxis();
+    // The automatic price axis as well.
     Q_INVOKABLE void resetView();
-    // How many candles are off the right edge.
+    bool awayFromLatest() const { return candles() && (rightOffset() > 0 || rightOffset() < -(DefaultRightMargin + 2)); }
+    bool autoScale() const { return !m_manualScale; }
+    // How many candles are off the right edge; below zero, how many more would
+    // fit beside the newest one.
     int rightOffset() const { return int(std::lround(m_rightOffset)); }
     double barStep() const { return m_barStep; }
 
@@ -134,6 +167,7 @@ public:
     QColor mutedColor() const { return m_mutedColor; }
     QColor upColor() const { return m_upColor; }
     QColor downColor() const { return m_downColor; }
+    bool showVolume() const { return m_showVolume; }
     bool hollowRises() const { return m_hollowRises; }
     QColor accentColor() const { return m_accentColor; }
     QColor accentForegroundColor() const { return m_accentForegroundColor; }
@@ -159,6 +193,7 @@ public:
     void setMutedColor(const QColor &color) { assign(m_mutedColor, color, &CandleChartItem::mutedColorChanged); }
     void setUpColor(const QColor &color) { assign(m_upColor, color, &CandleChartItem::upColorChanged); }
     void setDownColor(const QColor &color) { assign(m_downColor, color, &CandleChartItem::downColorChanged); }
+    void setShowVolume(bool show);
     void setHollowRises(bool hollow) { assign(m_hollowRises, hollow, &CandleChartItem::hollowRisesChanged); }
     void setAccentColor(const QColor &color) { assign(m_accentColor, color, &CandleChartItem::accentColorChanged); }
     void setAccentForegroundColor(const QColor &color) { assign(m_accentForegroundColor, color, &CandleChartItem::accentForegroundColorChanged); }
@@ -183,6 +218,7 @@ signals:
     void mutedColorChanged();
     void upColorChanged();
     void downColorChanged();
+    void showVolumeChanged();
     void hollowRisesChanged();
     void accentColorChanged();
     void accentForegroundColorChanged();
@@ -221,6 +257,8 @@ private:
             const double value = high - (y - price.top()) / price.height() * (high - low);
             return log ? std::exp(value) : value;
         }
+        // How much of the axis so many pixels are.
+        double span(double pixels) const { return pixels / price.height() * (high - low); }
     };
 
     template <typename T>
@@ -241,7 +279,10 @@ private:
     // for dividends gives very old bars. Those keep their slot, empty.
     static bool drawable(const omatick::CandleBar &bar, bool log) { return !log || std::min({bar.open, bar.high, bar.low, bar.close}) > 0; }
     void viewChanged();
+    double roomBelow() const;
     double center(const Layout &layout, qsizetype index) const;
+    // The candle of that time, or else the one before; -1 outside of the loaded ones.
+    qsizetype indexAt(qint64 time) const;
     bool hasAverage(const omatick::IntradayPoint &point) const;
     Layout layout() const;
     QString timeText(qint64 timestamp) const;
@@ -267,11 +308,18 @@ private:
     QVector<omatick::IntradayPoint> m_points;
     omatick::ChartPeriod m_period = omatick::ChartPeriod::Intraday;
     QString m_shown; // The symbol and period the candles are of.
+    int m_shownAdjust = 0; // The omatick::AdjustType they have.
     bool m_logScale = false;
     qreal m_pixelRatio = 1;
     // Neither is rounded until it is drawn, so rounding never adds up.
     double m_barStep = 8; // In QML's pixels.
-    double m_rightOffset = 0;
+    double m_rightOffset = -DefaultRightMargin;
+    // The last candle in view when the adjustment changed, until the view is back
+    // there; 0 when there is nothing to go back to.
+    qint64 m_keptTime = 0;
+    bool m_manualScale = false;
+    double m_manualLow = 0; // On the axis, as in Layout.
+    double m_manualHigh = 1;
     double m_prevClose = 0.0;
     bool m_isIndex = false;
     QString m_timeZoneId;
@@ -282,6 +330,7 @@ private:
     QColor m_mutedColor{"#8a8a8a"};
     QColor m_upColor{"#B5B5B5"};
     QColor m_downColor{"#28579C"};
+    bool m_showVolume = true;
     bool m_hollowRises = false;
     QColor m_accentColor{"#FFD60A"};
     QColor m_accentForegroundColor{"#000000"};

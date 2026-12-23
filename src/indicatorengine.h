@@ -71,7 +71,9 @@ public:
     Q_INVOKABLE void toggleTimeframe(const QString &id, int period);
     // Ignores a value the script's parameter doesn't take.
     Q_INVOKABLE void setParam(const QString &id, const QString &key, const QJsonValue &value);
-    // The timeframes too.
+    // Hides one of its lines, by the label in the legend, or shows it again.
+    Q_INVOKABLE void toggleSeries(const QString &id, const QString &label);
+    // The timeframes too, and nothing stays hidden.
     Q_INVOKABLE void resetParams(const QString &id);
     // Opens the user's copy, which for a built-in script is made first.
     Q_INVOKABLE bool editScript(const QString &id);

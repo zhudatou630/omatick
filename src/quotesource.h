@@ -25,11 +25,11 @@ class QuoteSource : public QObject {
 public:
     using QObject::QObject;
 
-    static QString candlesContext(const QString &symbol, omatick::ChartPeriod period, int count) {
-        return QString("candles:%1:%2:%3").arg(symbol).arg(int(period)).arg(count);
+    static QString candlesContext(const QString &symbol, omatick::ChartPeriod period, int count, omatick::AdjustType adjust) {
+        return QString("candles:%1:%2:%3:%4").arg(symbol).arg(int(period)).arg(int(adjust)).arg(count);
     }
-    static QString historyContext(const QString &symbol, omatick::ChartPeriod period) {
-        return QString("history:%1:%2").arg(symbol).arg(int(period));
+    static QString historyContext(const QString &symbol, omatick::ChartPeriod period, omatick::AdjustType adjust) {
+        return QString("history:%1:%2:%3").arg(symbol).arg(int(period)).arg(int(adjust));
     }
 
     virtual void connectSource() = 0;
@@ -38,11 +38,12 @@ public:
     virtual void unsubscribeQuotes(const QStringList &symbols) = 0;
     virtual void fetchQuotes(const QStringList &symbols) = 0;
     virtual void fetchStaticInfo(const QStringList &symbols, quint64 request = 0) = 0;
-    // The newest bars, adjusted for splits and dividends.
-    virtual void fetchCandles(const QString &symbol, omatick::ChartPeriod period, int count) = 0;
+    // The newest bars.
+    virtual void fetchCandles(const QString &symbol, omatick::ChartPeriod period, int count,
+                              omatick::AdjustType adjust = omatick::AdjustType::Forward) = 0;
     // The bars up to and including the one that starts at `oldest`.
     virtual void fetchHistoryCandlesBefore(const QString &symbol, omatick::ChartPeriod period, qint64 oldest,
-                                           int count = 1000) = 0;
+                                           int count = 1000, omatick::AdjustType adjust = omatick::AdjustType::Forward) = 0;
     virtual void fetchIntraday(const QString &symbol) = 0;
     // Writes every security there is to a SecurityCatalog file, away from this
     // thread, and answers with securityCatalogReady. A failure leaves the file as
@@ -58,10 +59,10 @@ signals:
     void quotesReceived(const QVector<omatick::QuoteSnapshot> &quotes);
     void quotePushed(const omatick::QuoteSnapshot &quote);
     void staticInfoReceived(const QVector<omatick::StaticSecurityInfo> &infos, quint64 request);
-    // With the count that was asked for.
-    void candlesReceived(const QString &symbol, omatick::ChartPeriod period, int count,
+    // With the adjustment and the count that were asked for.
+    void candlesReceived(const QString &symbol, omatick::ChartPeriod period, omatick::AdjustType adjust, int count,
                          const QVector<omatick::CandleBar> &bars);
-    void historyCandlesReceived(const QString &symbol, omatick::ChartPeriod period, qint64 oldest,
+    void historyCandlesReceived(const QString &symbol, omatick::ChartPeriod period, omatick::AdjustType adjust, qint64 oldest,
                                 const QVector<omatick::CandleBar> &bars);
     void intradayReceived(const QString &symbol, const QVector<omatick::IntradayPoint> &points);
     void securityCatalogReady(bool ok, int entryCount, const QString &message);

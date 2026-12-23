@@ -28,9 +28,10 @@ public:
     void unsubscribeQuotes(const QStringList &symbols) override;
     void fetchQuotes(const QStringList &symbols) override;
     void fetchStaticInfo(const QStringList &symbols, quint64 request = 0) override;
-    void fetchCandles(const QString &symbol, omatick::ChartPeriod period, int count) override;
+    void fetchCandles(const QString &symbol, omatick::ChartPeriod period, int count,
+                      omatick::AdjustType adjust = omatick::AdjustType::Forward) override;
     void fetchHistoryCandlesBefore(const QString &symbol, omatick::ChartPeriod period, qint64 oldest,
-                                   int count = 1000) override;
+                                   int count = 1000, omatick::AdjustType adjust = omatick::AdjustType::Forward) override;
     void fetchIntraday(const QString &symbol) override;
     void fetchSecurityCatalog(const QString &cachePath) override;
 
@@ -41,9 +42,11 @@ public:
     void setFailNextFetch(bool fail) { m_failNextFetch = fail; }
     void setFailCatalog(bool fail) { m_failCatalog = fail; }
     void emitPush(const omatick::QuoteSnapshot &quote) { emit quotePushed(quote); }
-    // Every bar there is of a symbol, for tests to change. A request gets at
+    // Every bar there is of a symbol, unadjusted ones from before a made-up split
+    // 20 bars ago at a quarter more, for tests to change. A request gets at
     // most the newest 120 of those it asks for, or as many as setPageSize() says.
-    QVector<omatick::CandleBar> &candles(const QString &symbol, omatick::ChartPeriod period);
+    QVector<omatick::CandleBar> &candles(const QString &symbol, omatick::ChartPeriod period,
+                                         omatick::AdjustType adjust = omatick::AdjustType::Forward);
     void setPageSize(qsizetype bars) { m_pageSize = bars; }
     // What fetchQuotes answers for a symbol.
     omatick::QuoteSnapshot snapshot(const QString &symbol) const;

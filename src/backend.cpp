@@ -26,19 +26,26 @@ constexpr int fullCount = 1000;
 constexpr int compareCount = 2;
 // A chart request unanswered for this long is taken for lost.
 constexpr qint64 lostRequestMs = 15000;
+constexpr qsizetype undoLimit = 50;
 
 QJsonObject readPreferences(const QString &path) {
     QFile file(path);
     return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
 }
 
-// Whether a line can be drawn. Puts a trendline's earlier end first.
+// Whether it can be drawn. Puts the earlier end first, and clears what its kind
+// doesn't have.
 bool settle(ChartDrawing &drawing) {
     if (!std::isfinite(drawing.price1) || drawing.period < 0 || drawing.period > int(ChartPeriod::Month))
         return false;
-    if (drawing.isHorizontal())
+    if (drawing.isHorizontal()) {
+        drawing = {0, drawing.price1};
         return true;
-    if (!std::isfinite(drawing.price2) || drawing.time1 == drawing.time2)
+    }
+    if (drawing.rect)
+        drawing.extendRight = false;
+    if (!std::isfinite(drawing.price2) || drawing.time1 == drawing.time2
+        || (drawing.rect && drawing.price1 == drawing.price2))
         return false;
     if (drawing.time1 > drawing.time2) {
         std::swap(drawing.time1, drawing.time2);
@@ -101,6 +108,9 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
         const QJsonObject preferences = readPreferences(m_preferencesPath);
         const int saved = preferences["appearanceMode"].toInt();
         m_appearance = saved == 1 || saved == 2 ? saved : 0;
+        m_showOhlc = preferences["showOhlc"].toBool(true);
+        m_showVolume = preferences["showVolume"].toBool(true);
+        m_adjust = preferences["adjustType"] == "none" ? AdjustType::None : AdjustType::Forward;
     }
     loadWatchlist(legacyWatchlist.isEmpty() ? m_dataDirectory + "/watchlist.json" : legacyWatchlist);
     loadDrawings();
@@ -331,7 +341,8 @@ void Backend::onRequestFailed(const QString &context, const QString &message) {
     } else {
         m_pending.remove(context);
         // Comparing goes on with the next push, so one miss isn't worth a word.
-        if (context.startsWith("candles:") && context.endsWith(":" + QString::number(compareCount)))
+        // Nor is a chart that isn't shown: it is asked for again when it is.
+        if (context.startsWith("candles:") && context != QuoteSource::candlesContext(m_selected, m_period, fullCount, m_adjust))
             return;
     }
     setError(message, context);
@@ -507,12 +518,27 @@ void Backend::setAppearance(int mode) {
     savePreferences();
 }
 
+void Backend::toggleShowOhlc() {
+    m_showOhlc = !m_showOhlc;
+    emit showOhlcChanged();
+    savePreferences();
+}
+
+void Backend::toggleShowVolume() {
+    m_showVolume = !m_showVolume;
+    emit showVolumeChanged();
+    savePreferences();
+}
+
 // Keeps any unknown keys in the file.
 void Backend::savePreferences() {
     if (m_preferencesPath.isEmpty())
         return;
     QJsonObject preferences = readPreferences(m_preferencesPath);
     preferences["appearanceMode"] = m_appearance;
+    preferences["showOhlc"] = m_showOhlc;
+    preferences["showVolume"] = m_showVolume;
+    preferences["adjustType"] = m_adjust == AdjustType::None ? "none" : "forward";
     QSaveFile file(m_preferencesPath);
     setStorageError("prefs", saveJson(file, preferences) ? QString() : tr("The settings can't be saved: %1").arg(file.errorString()));
 }
@@ -537,8 +563,10 @@ void Backend::loadDrawings() {
     constexpr double none = std::numeric_limits<double>::quiet_NaN();
     for (auto symbol = symbols.begin(); symbol != symbols.end(); ++symbol)
         for (const QJsonValue &entry : symbol.value().toArray()) {
+            // Trendlines from before there was a choice all went on to the right.
             ChartDrawing drawing{entry["period"].toInt(-1), entry["p1"].toDouble(none), entry["t1"].toInteger(),
-                                 entry["p2"].toDouble(none), entry["t2"].toInteger()};
+                                 entry["p2"].toDouble(none), entry["t2"].toInteger(),
+                                 entry["rect"].toBool(), entry["extendRight"].toBool(true)};
             if (settle(drawing))
                 m_drawings[symbol.key()] << drawing;
         }
@@ -556,6 +584,10 @@ void Backend::saveDrawings() {
                 entry["t1"] = qint64(drawing.time1);
                 entry["t2"] = qint64(drawing.time2);
                 entry["p2"] = drawing.price2;
+                if (drawing.rect)
+                    entry["rect"] = true;
+                else
+                    entry["extendRight"] = drawing.extendRight;
             }
             entries << entry;
         }
@@ -575,54 +607,87 @@ QVariantList Backend::currentDrawings() const {
         if (const ChartDrawing &drawing = all[i]; drawing.isHorizontal() || drawing.period == int(m_period))
             shown << QVariantMap{{"index", int(i)}, {"horizontal", drawing.isHorizontal()}, {"period", drawing.period},
                                  {"price1", drawing.price1}, {"time1", qint64(drawing.time1)},
-                                 {"price2", drawing.price2}, {"time2", qint64(drawing.time2)}};
+                                 {"price2", drawing.price2}, {"time2", qint64(drawing.time2)},
+                                 {"rect", drawing.rect}, {"extendRight", drawing.extendRight}};
     return shown;
 }
 
-void Backend::addDrawing(ChartDrawing drawing) {
-    if (!candles() || m_selected.isEmpty() || !settle(drawing))
+void Backend::changeDrawings(const QVector<ChartDrawing> &drawings) {
+    QVector<ChartDrawing> &current = m_drawings[m_selected];
+    if (drawings == current)
         return;
-    m_drawings[m_selected] << drawing;
+    m_drawingUndo << current;
+    if (m_drawingUndo.size() > undoLimit)
+        m_drawingUndo.removeFirst();
+    current = drawings;
     saveDrawings();
     emit drawingsChanged();
 }
 
-void Backend::updateDrawing(int index, ChartDrawing drawing) {
-    const auto all = m_drawings.find(m_selected);
-    if (all == m_drawings.end() || index < 0 || index >= all->size() || all->at(index).isHorizontal() != drawing.isHorizontal())
+void Backend::undoDrawing() {
+    if (m_drawingUndo.isEmpty())
         return;
-    drawing.period = all->at(index).period;
-    if (!settle(drawing))
-        return;
-    (*all)[index] = drawing;
+    m_drawings[m_selected] = m_drawingUndo.takeLast();
     saveDrawings();
     emit drawingsChanged();
+}
+
+void Backend::addDrawing(ChartDrawing drawing) {
+    if (candles() && !m_selected.isEmpty() && settle(drawing))
+        changeDrawings(m_drawings.value(m_selected) + QVector{drawing});
+}
+
+void Backend::updateDrawing(int index, ChartDrawing drawing) {
+    QVector<ChartDrawing> all = m_drawings.value(m_selected);
+    if (index < 0 || index >= all.size() || all[index].isHorizontal() != drawing.isHorizontal() || all[index].rect != drawing.rect)
+        return;
+    drawing.period = all[index].period;
+    drawing.extendRight = all[index].extendRight;
+    if (!settle(drawing))
+        return;
+    all[index] = drawing;
+    changeDrawings(all);
 }
 
 void Backend::addHorizontalLine(double price) {
     addDrawing({0, price});
 }
 
-void Backend::addTrendLine(qint64 time1, double price1, qint64 time2, double price2) {
-    addDrawing({int(m_period), price1, time1, price2, time2});
+void Backend::addTrendLine(qint64 time1, double price1, qint64 time2, double price2, bool extendRight) {
+    addDrawing({int(m_period), price1, time1, price2, time2, false, extendRight});
+}
+
+void Backend::addRectDrawing(qint64 time1, double price1, qint64 time2, double price2) {
+    addDrawing({int(m_period), price1, time1, price2, time2, true});
 }
 
 void Backend::updateHorizontalLine(int index, double price) {
     updateDrawing(index, {0, price});
 }
 
+// Any candle period will do in these two: the drawing keeps its own.
 void Backend::updateTrendLine(int index, qint64 time1, double price1, qint64 time2, double price2) {
-    // Any candle period will do: the line keeps its own.
     updateDrawing(index, {int(ChartPeriod::Day), price1, time1, price2, time2});
 }
 
-void Backend::removeDrawing(int index) {
-    const auto all = m_drawings.find(m_selected);
-    if (all == m_drawings.end() || index < 0 || index >= all->size())
+void Backend::updateRectDrawing(int index, qint64 time1, double price1, qint64 time2, double price2) {
+    updateDrawing(index, {int(ChartPeriod::Day), price1, time1, price2, time2, true});
+}
+
+void Backend::toggleDrawingExtend(int index) {
+    QVector<ChartDrawing> all = m_drawings.value(m_selected);
+    if (index < 0 || index >= all.size() || all[index].isHorizontal() || all[index].rect)
         return;
-    all->removeAt(index);
-    saveDrawings();
-    emit drawingsChanged();
+    all[index].extendRight = !all[index].extendRight;
+    changeDrawings(all);
+}
+
+void Backend::removeDrawing(int index) {
+    QVector<ChartDrawing> all = m_drawings.value(m_selected);
+    if (index < 0 || index >= all.size())
+        return;
+    all.removeAt(index);
+    changeDrawings(all);
 }
 
 // ---- Selection ----
@@ -631,6 +696,7 @@ void Backend::selectSymbol(const QString &symbol) {
     if (symbol == m_selected || (!symbol.isEmpty() && m_watchlist.indexOf(symbol) < 0))
         return;
     m_selected = symbol;
+    m_drawingUndo.clear();
     m_intradayMinute = 0;
     emit selectedSymbolChanged();
     emit selectedQuoteChanged();
@@ -835,6 +901,7 @@ void Backend::setChartPeriod(int period) {
     if (period == int(m_period) || period < int(ChartPeriod::Intraday) || period > int(ChartPeriod::Month))
         return;
     m_period = ChartPeriod(period);
+    m_drawingUndo.clear();
     if (candles())
         m_lastCandles = m_period;
     emit chartPeriodChanged();
@@ -843,6 +910,19 @@ void Backend::setChartPeriod(int period) {
     showChart();
     if (!m_chartFetch.isActive())
         requestChart();
+}
+
+void Backend::setAdjustType(int adjust) {
+    if (adjust == int(m_adjust) || (adjust != int(AdjustType::Forward) && adjust != int(AdjustType::None)))
+        return;
+    m_adjust = AdjustType(adjust);
+    if (m_errorContext.startsWith("candles:")) // Of the chart that was shown until now.
+        setError({});
+    savePreferences();
+    emit adjustTypeChanged();
+    updateCandleTail();
+    showChart();
+    requestChart();
 }
 
 void Backend::toggleIntraday() {
@@ -862,7 +942,7 @@ void Backend::requestChart() {
 // stays until the reply is joined to it; the others are compared when shown.
 void Backend::reloadChart() {
     if (candles() && !m_selected.isEmpty())
-        fetchCandles(m_selected, m_period, fullCount);
+        fetchCandles(m_selected, m_period, m_adjust, fullCount);
     else
         requestChart();
 }
@@ -876,14 +956,14 @@ bool Backend::claim(const QString &context) {
     return true;
 }
 
-bool Backend::fetchCandles(const QString &symbol, ChartPeriod period, int count) {
-    const QString context = QuoteSource::candlesContext(symbol, period, count);
+bool Backend::fetchCandles(const QString &symbol, ChartPeriod period, AdjustType adjust, int count) {
+    const QString context = QuoteSource::candlesContext(symbol, period, count, adjust);
     if (!claim(context))
         return false;
     m_requestVersions[context] = m_quoteVersions.value(symbol);
-    if (symbol == m_selected && period == m_period)
+    if (seriesKey(symbol, period, adjust) == seriesKey())
         m_compared = m_clock.elapsed();
-    m_source->fetchCandles(symbol, period, count);
+    m_source->fetchCandles(symbol, period, count, adjust);
     return true;
 }
 
@@ -900,21 +980,21 @@ void Backend::compareCandles() {
     m_compareMissed = !m_windowVisible;
     if (!online() || !candles() || m_selected.isEmpty() || !m_windowVisible || m_chartFetch.isActive())
         return;
-    fetchCandles(m_selected, m_period, currentCandles().isEmpty() ? fullCount : compareCount);
+    fetchCandles(m_selected, m_period, m_adjust, currentCandles().isEmpty() ? fullCount : compareCount);
 }
 
-void Backend::onCandles(const QString &symbol, ChartPeriod period, int count, const QVector<CandleBar> &bars) {
-    const QString context = QuoteSource::candlesContext(symbol, period, count);
+void Backend::onCandles(const QString &symbol, ChartPeriod period, AdjustType adjust, int count, const QVector<CandleBar> &bars) {
+    const QString context = QuoteSource::candlesContext(symbol, period, count, adjust);
     m_pending.remove(context);
     clearError(context);
     const quint64 requested = m_requestVersions.take(context);
     if (m_watchlist.indexOf(symbol) < 0)
         return;
-    Series &series = m_candles[seriesKey(symbol, period)];
+    Series &series = m_candles[seriesKey(symbol, period, adjust)];
     const QVector<CandleBar> before = series.bars;
     if (!candles::splice(series.bars, bars)) {
         if (count == compareCount) {
-            fetchCandles(symbol, period, fullCount);
+            fetchCandles(symbol, period, adjust, fullCount);
             return;
         }
         // Even the whole reply doesn't join: a gap, or prices were adjusted,
@@ -922,7 +1002,7 @@ void Backend::onCandles(const QString &symbol, ChartPeriod period, int count, co
         series = {bars, false};
     }
     series.quote = requested;
-    if (symbol != m_selected || period != m_period)
+    if (seriesKey(symbol, period, adjust) != seriesKey())
         return;
     updateCandleTail(); // For pushes that came in while the request was under way.
     if (count != compareCount)
@@ -934,23 +1014,23 @@ void Backend::onCandles(const QString &symbol, ChartPeriod period, int count, co
 void Backend::loadOlderCandles() {
     const auto series = m_candles.constFind(seriesKey());
     if (!online() || !candles() || series == m_candles.constEnd() || series->bars.isEmpty() || series->complete
-        || m_olderRetry.isActive() || !claim(QuoteSource::historyContext(m_selected, m_period)))
+        || m_olderRetry.isActive() || !claim(QuoteSource::historyContext(m_selected, m_period, m_adjust)))
         return;
-    m_source->fetchHistoryCandlesBefore(m_selected, m_period, series->bars.first().timestamp, fullCount);
+    m_source->fetchHistoryCandlesBefore(m_selected, m_period, series->bars.first().timestamp, fullCount, m_adjust);
 }
 
-void Backend::onHistoryCandles(const QString &symbol, ChartPeriod period, qint64 oldest, const QVector<CandleBar> &bars) {
-    m_pending.remove(QuoteSource::historyContext(symbol, period));
-    const auto series = m_candles.find(seriesKey(symbol, period));
+void Backend::onHistoryCandles(const QString &symbol, ChartPeriod period, AdjustType adjust, qint64 oldest, const QVector<CandleBar> &bars) {
+    m_pending.remove(QuoteSource::historyContext(symbol, period, adjust));
+    const auto series = m_candles.find(seriesKey(symbol, period, adjust));
     if (series == m_candles.end() || series->bars.isEmpty() || series->bars.first().timestamp != oldest)
         return;
     const qsizetype before = series->bars.size();
     if (!candles::prepend(series->bars, bars)) {
-        fetchCandles(symbol, period, fullCount); // Adjusted since; start over.
+        fetchCandles(symbol, period, adjust, fullCount); // Adjusted since; start over.
         return;
     }
     series->complete = series->bars.size() == before;
-    if (!series->complete && symbol == m_selected && period == m_period)
+    if (!series->complete && seriesKey(symbol, period, adjust) == seriesKey())
         showChart();
 }
 
