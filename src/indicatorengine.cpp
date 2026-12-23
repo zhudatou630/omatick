@@ -46,6 +46,21 @@ defineIndicator({
 })
 )";
 
+// The parameters of ma.js and boll.js, to be kept the same as theirs.
+QJsonArray builtinParams(const QString &id) {
+    return QJsonDocument::fromJson(id == "ma" ? R"([
+        { "key": "method", "label": "Method", "type": "enum", "options": ["SMA", "EMA"], "default": "SMA" },
+        { "key": "periods", "label": "Periods", "type": "string", "default": "5,10,20,60" },
+        { "key": "width", "label": "Width", "type": "number", "min": 1, "max": 3, "step": 0.5, "default": 1 },
+        { "key": "colors", "label": "Colors", "type": "colors", "default": [0, 1, 2, 3] }
+    ])" : R"([
+        { "key": "period", "label": "Period", "type": "number", "min": 2, "max": 200, "step": 1, "default": 20 },
+        { "key": "multiplier", "label": "Multiplier", "type": "number", "min": 0.5, "max": 5, "step": 0.5, "default": 2 },
+        { "key": "width", "label": "Width", "type": "number", "min": 1, "max": 3, "step": 0.5, "default": 1 },
+        { "key": "color", "label": "Color", "type": "color", "default": 1 }
+    ])").array();
+}
+
 QColor hexColor(const QString &text) {
     static const QRegularExpression hex("^#[0-9a-fA-F]{6}$");
     return hex.match(text).hasMatch() ? QColor(text) : QColor();
@@ -110,6 +125,134 @@ bool readValues(const QJSValue &list, qsizetype size, QVector<double> &values) {
     return true;
 }
 
+// Below, `at` answers the value at an index, and the period is 1 or more.
+
+template <typename At>
+QList<double> smaOf(qsizetype size, At at, int period) {
+    QList<double> averages(size, none);
+    double sum = 0;
+    qsizetype count = 0;
+    for (qsizetype i = 0; i < size; ++i) {
+        const double value = at(i);
+        if (!std::isfinite(value)) {
+            sum = 0;
+            count = 0;
+            continue;
+        }
+        sum += value;
+        if (++count > period)
+            sum -= at(i - period);
+        if (count >= period)
+            averages[i] = sum / period;
+    }
+    return averages;
+}
+
+template <typename At>
+QList<double> emaOf(qsizetype size, At at, int period) {
+    QList<double> averages(size, none);
+    const double weight = 2.0 / (period + 1.0);
+    double sum = 0;
+    double last = 0;
+    qsizetype count = 0;
+    for (qsizetype i = 0; i < size; ++i) {
+        const double value = at(i);
+        if (!std::isfinite(value)) {
+            sum = 0;
+            count = 0;
+            continue;
+        }
+        if (++count <= period)
+            sum += value;
+        if (count < period)
+            continue;
+        last = count == period ? sum / period : last + weight * (value - last);
+        averages[i] = last;
+    }
+    return averages;
+}
+
+// Slides sums of the distances to an anchor, the mean of the window they were
+// last summed over. They are summed again every so often, and once the spread is
+// small against what went through the sums, whose rounding would show in it.
+template <typename At>
+QList<double> stdevOf(qsizetype size, At at, int period) {
+    QList<double> deviations(size, none);
+    const int maxAge = std::max(period, 256);
+    double anchor = 0;
+    double sum = 0;
+    double squares = 0;
+    double peak = 0; // Of the squares since they were summed.
+    qsizetype count = 0;
+    int age = 0;
+    const auto spread = [&] { return squares - sum * sum / period; };
+    const auto sumAgain = [&](qsizetype first, qsizetype last) {
+        // From the first value, so that equal ones have exactly it as their mean.
+        const double base = at(first);
+        double offset = 0;
+        for (qsizetype i = first; i <= last; ++i)
+            offset += at(i) - base;
+        anchor = base + offset / period;
+        sum = 0;
+        squares = 0;
+        for (qsizetype i = first; i <= last; ++i) {
+            const double distance = at(i) - anchor;
+            sum += distance;
+            squares += distance * distance;
+        }
+        peak = squares;
+        age = 0;
+    };
+    for (qsizetype i = 0; i < size; ++i) {
+        const double value = at(i);
+        if (!std::isfinite(value)) {
+            count = 0;
+            continue;
+        }
+        if (++count < period)
+            continue;
+        if (count > period) {
+            const double in = value - anchor;
+            const double out = at(i - period) - anchor;
+            sum += in - out;
+            squares += in * in;
+            peak = std::max(peak, squares);
+            squares -= out * out;
+        }
+        // Negated, to be true of a NaN as well.
+        if (count == period || ++age >= maxAge || !(spread() * 64 >= peak))
+            sumAgain(i - period + 1, i);
+        deviations[i] = std::sqrt(std::max(0.0, spread()) / period);
+    }
+    return deviations;
+}
+
+// Reads the periods of ma.js, or answers what is wrong with them.
+QString readPeriods(const QString &text, QList<int> &periods) {
+    // What \s is to JavaScript, which is more than it is to QRegularExpression.
+    static const QRegularExpression separators(
+        QStringLiteral(R"([\t-\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF},，]+)"));
+    static const QRegularExpression digits("^[0-9]+$");
+    for (const QString &each : text.split(separators, Qt::SkipEmptyParts)) {
+        const int period = digits.match(each).hasMatch() ? each.toInt() : 0; // 0 as well when it is too long.
+        if (period < 1 || period > 500)
+            return QString("\"%1\" is not a period between 1 and 500").arg(each);
+        periods << period;
+    }
+    return periods.isEmpty() ? "Enter periods between 1 and 500" : QString();
+}
+
+void hidePlots(QVector<IndicatorPlot> &plots, const QJsonArray &hidden) {
+    const auto labelled = [](const IndicatorPlot &plot) { return !plot.label.isEmpty(); };
+    for (IndicatorPlot &plot : plots)
+        plot.hidden = labelled(plot) && hidden.contains(plot.label);
+    // A band has no label to hide it by, so it goes with the last of the lines.
+    if (std::any_of(plots.cbegin(), plots.cend(), labelled)
+        && std::all_of(plots.cbegin(), plots.cend(), [&](const IndicatorPlot &plot) { return !labelled(plot) || plot.hidden; }))
+        for (IndicatorPlot &plot : plots)
+            plot.hidden = plot.hidden || plot.kind == IndicatorPlot::Kind::Band;
+}
+
 bool launchEditor(const QString &path) {
     const QString editor = QStandardPaths::findExecutable("omarchy-launch-editor");
     return (!editor.isEmpty() && QProcess::startDetached(editor, {path})) || QDesktopServices::openUrl(QUrl::fromLocalFile(path));
@@ -126,68 +269,15 @@ bool TaLibrary::usable(int period) {
 }
 
 QList<double> TaLibrary::sma(const QList<double> &src, int period) {
-    if (!usable(period))
-        return {};
-    QList<double> averages(src.size(), none);
-    double sum = 0;
-    qsizetype count = 0;
-    for (qsizetype i = 0; i < src.size(); ++i) {
-        if (!std::isfinite(src[i])) {
-            sum = 0;
-            count = 0;
-            continue;
-        }
-        sum += src[i];
-        if (++count > period)
-            sum -= src[i - period];
-        if (count >= period)
-            averages[i] = sum / period;
-    }
-    return averages;
+    return usable(period) ? smaOf(src.size(), [&](qsizetype i) { return src[i]; }, period) : QList<double>();
 }
 
 QList<double> TaLibrary::ema(const QList<double> &src, int period) {
-    if (!usable(period))
-        return {};
-    QList<double> averages(src.size(), none);
-    const double weight = 2.0 / (period + 1.0);
-    double sum = 0;
-    double last = 0;
-    qsizetype count = 0;
-    for (qsizetype i = 0; i < src.size(); ++i) {
-        if (!std::isfinite(src[i])) {
-            sum = 0;
-            count = 0;
-            continue;
-        }
-        if (++count <= period)
-            sum += src[i];
-        if (count < period)
-            continue;
-        last = count == period ? sum / period : last + weight * (src[i] - last);
-        averages[i] = last;
-    }
-    return averages;
+    return usable(period) ? emaOf(src.size(), [&](qsizetype i) { return src[i]; }, period) : QList<double>();
 }
 
 QList<double> TaLibrary::stdev(const QList<double> &src, int period) {
-    if (!usable(period))
-        return {};
-    QList<double> deviations(src.size(), none);
-    qsizetype count = 0;
-    for (qsizetype i = 0; i < src.size(); ++i) {
-        count = std::isfinite(src[i]) ? count + 1 : 0;
-        if (count < period)
-            continue;
-        double mean = 0;
-        for (qsizetype j = i - period + 1; j <= i; ++j)
-            mean += src[j] / period;
-        double squares = 0;
-        for (qsizetype j = i - period + 1; j <= i; ++j)
-            squares += (src[j] - mean) * (src[j] - mean);
-        deviations[i] = std::sqrt(squares / period);
-    }
-    return deviations;
+    return usable(period) ? stdevOf(src.size(), [&](qsizetype i) { return src[i]; }, period) : QList<double>();
 }
 
 // ---- Scripts ----
@@ -210,6 +300,7 @@ IndicatorEngine::IndicatorEngine(const QString &statePath, const QString &userDi
 void IndicatorEngine::reloadScripts() {
     m_indicators.clear();
     m_engine.reset();
+    m_loaded = false;
     if (const auto paths = m_watcher.files() + m_watcher.directories(); !paths.isEmpty())
         m_watcher.removePaths(paths);
 
@@ -238,12 +329,21 @@ void IndicatorEngine::reloadScripts() {
 }
 
 void IndicatorEngine::ensureLoaded() {
-    if (m_engine)
+    if (m_loaded)
         return;
-    m_engine = std::make_unique<QJSEngine>();
-    m_ta.setEngine(m_engine.get());
-    for (Indicator &indicator : m_indicators)
+    m_loaded = true;
+    for (Indicator &indicator : m_indicators) {
+        if (!indicator.user) {
+            indicator.name = indicator.id.toUpper();
+            indicator.params = builtinParams(indicator.id);
+            continue;
+        }
+        if (!m_engine) {
+            m_engine = std::make_unique<QJSEngine>();
+            m_ta.setEngine(m_engine.get());
+        }
         load(indicator);
+    }
 }
 
 void IndicatorEngine::load(Indicator &indicator) {
@@ -319,23 +419,87 @@ QVector<IndicatorOutput> IndicatorEngine::evaluate(const QVector<CandleBar> &bar
         return {};
     ensureLoaded();
     QHash<QString, QList<double>> columns;
-    const auto column = [&](const char *name, auto field) {
-        QList<double> &values = columns[name];
-        values.reserve(bars.size());
-        for (const CandleBar &bar : bars)
-            values << double(bar.*field);
-    };
-    column("open", &CandleBar::open);
-    column("high", &CandleBar::high);
-    column("low", &CandleBar::low);
-    column("close", &CandleBar::close);
-    column("volume", &CandleBar::volume);
-    column("time", &CandleBar::timestamp);
+    if (std::any_of(m_indicators.cbegin(), m_indicators.cend(), [&](const Indicator &i) { return i.user && wanted(i); })) {
+        const auto column = [&](const char *name, auto field) {
+            QList<double> &values = columns[name];
+            values.reserve(bars.size());
+            for (const CandleBar &bar : bars)
+                values << double(bar.*field);
+        };
+        column("open", &CandleBar::open);
+        column("high", &CandleBar::high);
+        column("low", &CandleBar::low);
+        column("close", &CandleBar::close);
+        column("volume", &CandleBar::volume);
+        column("time", &CandleBar::timestamp);
+    }
     QVector<IndicatorOutput> outputs;
-    for (const Indicator &indicator : std::as_const(m_indicators))
-        if (wanted(indicator))
-            outputs << run(indicator, columns, bars.size());
+    for (const Indicator &indicator : std::as_const(m_indicators)) {
+        if (!wanted(indicator))
+            continue;
+        outputs << (indicator.user ? run(indicator, columns, bars.size()) : runBuiltin(indicator, bars));
+        // The engine doesn't see how much memory the lists it holds take.
+        if (indicator.user && ++m_jsRuns % 32 == 0)
+            m_engine->collectGarbage();
+    }
     return outputs;
+}
+
+QJsonObject IndicatorEngine::values(const Indicator &indicator) const {
+    QJsonObject values;
+    for (const QJsonValue &entry : indicator.params)
+        values[entry["key"].toString()] = value(indicator.id, entry.toObject());
+    return values;
+}
+
+IndicatorOutput IndicatorEngine::runBuiltin(const Indicator &indicator, const QVector<CandleBar> &bars) const {
+    IndicatorOutput output{indicator.id, indicator.name, {}, {}};
+    const QJsonObject params = values(indicator);
+    const auto close = [&](qsizetype i) { return bars[i].close; };
+    const auto add = [&](const QString &label, const QList<double> &values, const QJsonValue &color) -> IndicatorPlot & {
+        IndicatorPlot plot;
+        plot.label = label;
+        plot.values = values;
+        if (color.isDouble())
+            plot.colorIndex = color.toInt();
+        else
+            plot.color = hexColor(color.toString());
+        plot.width = params["width"].toDouble();
+        output.plots << plot;
+        return output.plots.last();
+    };
+    if (indicator.id == "ma") {
+        QList<int> periods;
+        output.error = readPeriods(params["periods"].toString(), periods);
+        if (!output.error.isEmpty())
+            return output;
+        const bool exponential = params["method"] == "EMA";
+        const QJsonArray colors = params["colors"].toArray();
+        for (qsizetype i = 0; i < periods.size(); ++i)
+            add((exponential ? "E" : "") + QString::number(periods[i]),
+                exponential ? emaOf(bars.size(), close, periods[i]) : smaOf(bars.size(), close, periods[i]), colors[i % colors.size()]);
+    } else {
+        const int period = params["period"].toInt();
+        const double multiplier = params["multiplier"].toDouble();
+        const QJsonValue color = params["color"];
+        const QList<double> mid = smaOf(bars.size(), close, period);
+        QList<double> upper = stdevOf(bars.size(), close, period);
+        QList<double> lower(bars.size());
+        for (qsizetype i = 0; i < bars.size(); ++i) {
+            const double distance = multiplier * upper[i];
+            upper[i] = mid[i] + distance;
+            lower[i] = mid[i] - distance;
+        }
+        IndicatorPlot &band = add({}, upper, color);
+        band.kind = IndicatorPlot::Kind::Band;
+        band.values2 = lower;
+        band.width = IndicatorPlot().width; // boll.js gives it none.
+        add("UP", upper, color);
+        add("MB", mid, color);
+        add("DN", lower, color);
+    }
+    hidePlots(output.plots, m_state[indicator.id]["hiddenSeries"].toArray());
+    return output;
 }
 
 IndicatorOutput IndicatorEngine::run(const Indicator &indicator, const QHash<QString, QList<double>> &columns, qsizetype size) {
@@ -346,21 +510,17 @@ IndicatorOutput IndicatorEngine::run(const Indicator &indicator, const QHash<QSt
     QJSValue bars = m_engine->newObject();
     for (auto column = columns.begin(); column != columns.end(); ++column)
         bars.setProperty(column.key(), m_engine->toScriptValue(column.value()));
-    QJsonObject params;
-    for (const QJsonValue &entry : indicator.params)
-        params[entry["key"].toString()] = value(indicator.id, entry.toObject());
 
     const auto fail = [&](const QString &error) {
         output.error = error;
         output.plots.clear();
         return output;
     };
-    const QJSValue result = indicator.compute.call({bars, m_engine->toScriptValue(params), m_engine->newQObject(&m_ta)});
+    const QJSValue result = indicator.compute.call({bars, m_engine->toScriptValue(values(indicator)), m_engine->newQObject(&m_ta)});
     if (result.isError())
         return fail(describe(result, indicator.id));
     if (!result.isArray())
         return fail("compute() has to return an array");
-    const QJsonArray hidden = std::as_const(m_state)[indicator.id]["hiddenSeries"].toArray();
     const quint32 count = result.property("length").toUInt();
     for (quint32 i = 0; i < count; ++i) {
         const QJSValue entry = result.property(i);
@@ -382,15 +542,9 @@ IndicatorOutput IndicatorEngine::run(const Indicator &indicator, const QHash<QSt
             plot.colorIndex = int(i % paletteSize);
         if (const double width = entry.property("width").toNumber(); std::isfinite(width))
             plot.width = std::clamp(width, 0.5, 4.0);
-        plot.hidden = !plot.label.isEmpty() && hidden.contains(plot.label);
         output.plots << plot;
     }
-    // A band has no label to hide it by, so it goes with the last of the lines.
-    const auto labelled = [](const IndicatorPlot &plot) { return !plot.label.isEmpty(); };
-    if (std::any_of(output.plots.cbegin(), output.plots.cend(), labelled)
-        && std::all_of(output.plots.cbegin(), output.plots.cend(), [&](const IndicatorPlot &plot) { return !labelled(plot) || plot.hidden; }))
-        for (IndicatorPlot &plot : output.plots)
-            plot.hidden = plot.hidden || plot.kind == IndicatorPlot::Kind::Band;
+    hidePlots(output.plots, std::as_const(m_state)[indicator.id]["hiddenSeries"].toArray());
     return output;
 }
 

@@ -660,10 +660,28 @@ ApplicationWindow {
 
                     // What is under the pointer, from the chart's inspectAt().
                     property var cursor: ({ valid: false })
+                    function sameCursor(a, b) {
+                        if (!a.valid || !b.valid)
+                            return a.valid === b.valid
+                        if (a.index !== b.index || a.timestamp !== b.timestamp || a.timeText !== b.timeText
+                                || a.open !== b.open || a.high !== b.high || a.low !== b.low || a.close !== b.close
+                                || a.volume !== b.volume || a.turnover !== b.turnover || a.avgPrice !== b.avgPrice
+                                || a.snapX !== b.snapX || a.snapY !== b.snapY || a.plotRight !== b.plotRight || a.plotBottom !== b.plotBottom
+                                || a.hasChange !== b.hasChange || a.changePercent !== b.changePercent)
+                            return false
+                        const mine = a.indicatorValues
+                        const other = b.indicatorValues
+                        if (mine?.length !== other?.length)
+                            return false
+                        for (let i = 0; i < (mine?.length ?? 0); ++i)
+                            if (mine[i] !== other[i])
+                                return false
+                        return true
+                    }
                     function inspect() {
                         const found = hover.hovered && !drag.active ? chart.inspectAt(hover.point.position.x) : { valid: false }
                         // Most moves stay on the same candle, and rebuild nothing.
-                        if (JSON.stringify(found) !== JSON.stringify(cursor))
+                        if (!sameCursor(found, cursor))
                             cursor = found
                     }
                     // Not while something is being dragged, which the crosshair would only blur.

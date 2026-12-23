@@ -5,7 +5,6 @@
 #include <QLinearGradient>
 #include <QLocale>
 #include <QPainter>
-#include <QPainterPath>
 #include <QQuickWindow>
 #include <limits>
 #include <map>
@@ -72,6 +71,14 @@ void paintFrame(QPainter *painter, const QRectF &rect, int line, const QColor &c
     painter->fillRect(rect, color);
     if (rect.width() > 2 * line && rect.height() > 2 * line)
         painter->fillRect(rect.adjusted(line, line, -line, -line), inside);
+}
+
+// In short pieces that share a point, since what a stroke costs the rasterizer
+// grows faster than its length.
+void paintLine(QPainter *painter, const QVector<QPointF> &points) {
+    constexpr qsizetype piece = 32;
+    for (qsizetype i = 0; i < points.size() - 1; i += piece)
+        painter->drawPolyline(points.constData() + i, int(std::min(piece + 1, points.size() - i)));
 }
 
 } // namespace
@@ -312,7 +319,9 @@ void CandleChartItem::setPeriod(int period) {
     if (period < int(ChartPeriod::Intraday) || period > int(ChartPeriod::Month) || period == int(m_period))
         return;
     assign(m_period, ChartPeriod(period), &CandleChartItem::periodChanged);
-    evaluateIndicators();
+    // The backend's bars of the new period are still to come, and evaluated then.
+    if (!m_backend)
+        evaluateIndicators();
     emit dataChanged();
 }
 
@@ -898,33 +907,45 @@ void CandleChartItem::paintIndicators(QPainter *painter, const Layout &area) con
 
     painter->save();
     painter->setClipRect(area.price);
-    painter->setRenderHint(QPainter::Antialiasing, true);
-    painter->setBrush(Qt::NoBrush);
-    // The bands first, so that no line is ever behind one.
+    QVector<QPointF> points;
+    // The bands first, so that no line is ever behind one. The lines along their
+    // edges are smooth, so these needn't be, which is a lot faster.
+    painter->setRenderHint(QPainter::Antialiasing, false);
+    painter->setPen(Qt::NoPen);
     eachPlot(IndicatorPlot::Kind::Band, [&](const IndicatorPlot &plot, const QColor &color) {
+        painter->setBrush(faded(color, 0.10));
         eachRun([&](qsizetype bar) { return has(plot.values[bar]) && has(plot.values2[bar]); },
                 [&](qsizetype from, qsizetype to) {
-                    QPolygonF band;
+                    points.clear();
+                    points.reserve(2 * (to - from));
                     for (qsizetype bar = from; bar < to; ++bar)
-                        band << QPointF(center(area, bar), area.y(plot.values[bar]));
+                        points << QPointF(center(area, bar), area.y(plot.values[bar]));
                     for (qsizetype bar = to - 1; bar >= from; --bar)
-                        band << QPointF(center(area, bar), area.y(plot.values2[bar]));
-                    QPainterPath path;
-                    path.addPolygon(band);
-                    path.closeSubpath();
-                    painter->fillPath(path, faded(color, 0.10));
+                        points << QPointF(center(area, bar), area.y(plot.values2[bar]));
+                    painter->drawPolygon(points.constData(), int(points.size()));
                 });
     });
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setBrush(Qt::NoBrush);
     eachPlot(IndicatorPlot::Kind::Line, [&](const IndicatorPlot &plot, const QColor &color) {
-        QPainterPath line;
+        const double width = plot.width * m_pixelRatio;
+        const double top = area.price.top() - width - 2;
+        const double bottom = area.price.bottom() + width + 2;
+        painter->setPen(QPen(faded(color, 0.85), width, Qt::SolidLine, Qt::FlatCap, Qt::BevelJoin));
         eachRun([&](qsizetype bar) { return has(plot.values[bar]); },
                 [&](qsizetype from, qsizetype to) {
-                    line.moveTo(center(area, from), area.y(plot.values[from]));
-                    for (qsizetype bar = from + 1; bar < to; ++bar)
-                        line.lineTo(center(area, bar), area.y(plot.values[bar]));
+                    points.clear();
+                    for (qsizetype bar = from; bar < to; ++bar) {
+                        const QPointF at(center(area, bar), area.y(plot.values[bar]));
+                        // Nothing of the way here shows.
+                        if (!points.isEmpty() && (std::max(points.last().y(), at.y()) < top || std::min(points.last().y(), at.y()) > bottom)) {
+                            paintLine(painter, points);
+                            points.clear();
+                        }
+                        points << at;
+                    }
+                    paintLine(painter, points);
                 });
-        painter->setPen(QPen(faded(color, 0.85), plot.width * m_pixelRatio));
-        painter->drawPath(line);
     });
     painter->restore();
 }
@@ -947,49 +968,46 @@ void CandleChartItem::paintIntraday(QPainter *painter, const Layout &area) const
         painter->drawLine(QPointF(area.price.left(), y), QPointF(area.price.right(), y));
     }
 
-    painter->setRenderHint(QPainter::Antialiasing, true);
-    QPainterPath line;
-    QPainterPath average;
-    bool joined = false;
-    for (qsizetype i = 0; i < area.count; ++i) {
-        const QPointF at(center(area, i), area.y(m_points[i].price));
-        if (i == 0)
-            line.moveTo(at);
-        else
-            line.lineTo(at);
-        if (!hasAverage(m_points[i])) {
-            joined = false;
-            continue;
-        }
-        const QPointF averageAt(center(area, i), area.y(m_points[i].avgPrice));
-        if (joined)
-            average.lineTo(averageAt);
-        else
-            average.moveTo(averageAt);
-        joined = true;
-    }
+    QVector<QPointF> points;
+    points.reserve(area.count + 2);
+    for (qsizetype i = 0; i < area.count; ++i)
+        points << QPointF(center(area, i), area.y(m_points[i].price));
 
     if (area.count == 1) {
+        painter->setRenderHint(QPainter::Antialiasing, true);
         painter->setPen(Qt::NoPen);
         painter->setBrush(m_foregroundColor);
-        painter->drawEllipse(line.currentPosition(), 2 * m_pixelRatio, 2 * m_pixelRatio);
+        painter->drawEllipse(points.first(), 2 * m_pixelRatio, 2 * m_pixelRatio);
         return;
     }
 
-    QPainterPath under = line;
-    under.lineTo(center(area, area.count - 1), area.price.bottom());
-    under.lineTo(center(area, 0), area.price.bottom());
-    under.closeSubpath();
+    // Its upper edge is under the line, which is smooth.
+    points << QPointF(points.last().x(), area.price.bottom()) << QPointF(points.first().x(), area.price.bottom());
     QLinearGradient shade(area.price.topLeft(), area.price.bottomLeft());
     shade.setColorAt(0, faded(m_foregroundColor, 0.1));
     shade.setColorAt(1, faded(m_foregroundColor, 0));
-    painter->fillPath(under, shade);
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(shade);
+    painter->drawPolygon(points.constData(), int(points.size()));
+    points.resize(area.count);
 
+    painter->setRenderHint(QPainter::Antialiasing, true);
     painter->setBrush(Qt::NoBrush);
-    painter->setPen(QPen(faded(m_accentColor, 0.75), m_pixelRatio));
-    painter->drawPath(average);
+    painter->setPen(QPen(faded(m_accentColor, 0.75), m_pixelRatio, Qt::SolidLine, Qt::FlatCap, Qt::BevelJoin));
+    QVector<QPointF> average;
+    average.reserve(area.count);
+    for (qsizetype i = 0; i < area.count; ++i) {
+        if (hasAverage(m_points[i])) {
+            average << QPointF(points[i].x(), area.y(m_points[i].avgPrice));
+            continue;
+        }
+        paintLine(painter, average);
+        average.clear();
+    }
+    paintLine(painter, average);
+    // Round, as this one is thick enough for a bevel to visibly cut its peaks.
     painter->setPen(QPen(m_foregroundColor, 1.5 * m_pixelRatio, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    painter->drawPath(line);
+    paintLine(painter, points);
 }
 
 void CandleChartItem::paintLabels(QPainter *painter, const Layout &area) const {

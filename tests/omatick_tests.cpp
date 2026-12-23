@@ -301,6 +301,16 @@ QVector<omatick::CandleBar> dailyBars(int count) {
     return bars;
 }
 
+// Both with a value in the same places, and the same one but for rounding.
+bool same(const QList<double> &a, const QList<double> &b) {
+    if (a.size() != b.size())
+        return false;
+    for (qsizetype i = 0; i < a.size(); ++i)
+        if (std::isnan(a[i]) != std::isnan(b[i]) || std::abs(a[i] - b[i]) > 1e-12)
+            return false;
+    return true;
+}
+
 // A minute apart from 09:30 on 2024-01-02 in Shanghai.
 QVector<omatick::IntradayPoint> intradayPoints(int count, double price, double average) {
     QVector<omatick::IntradayPoint> points;
@@ -1327,6 +1337,58 @@ private slots:
         QCOMPARE(chart.rightOffset(), -8);
     }
 
+    void adjustingComputesTheIndicatorsAnew() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setDebounceInterval(10);
+        backend.setChartPeriod(4);
+        backend.indicators()->toggle("ma");
+        backend.indicators()->setParam("ma", "periods", "5");
+        backend.indicators()->toggle("boll");
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setBackend(&backend);
+        backend.start();
+        QTRY_VERIFY(backend.currentCandles().size() >= 350);
+        // MA, UP, MB and DN of the closes there are now, at the bar under x.
+        const auto expected = [&](qreal x) {
+            QList<double> closes;
+            for (const auto &bar : backend.currentCandles())
+                closes << bar.close;
+            TaLibrary ta;
+            const int i = chart.inspectAt(x)["index"].toInt();
+            const double mid = ta.sma(closes, 20)[i], sd = ta.stdev(closes, 20)[i];
+            return QList<double>{ta.sma(closes, 5)[i], mid + 2 * sd, mid, mid - 2 * sd};
+        };
+        const auto shown = [&](qreal x) {
+            QList<double> values;
+            for (const QVariant &value : chart.inspectAt(x)["indicatorValues"].toList())
+                values << value.toDouble();
+            return values;
+        };
+        const qreal older = 400, newest = 1000;
+        const QVariant time = chart.inspectAt(older)["timestamp"];
+        const QList<double> forward = shown(older), latest = shown(newest);
+        const qsizetype loaded = backend.currentCandles().size();
+        QVERIFY(same(forward, expected(older)));
+
+        backend.setAdjustType(int(AdjustType::None));
+        // As many as before, so that only their prices tell them apart.
+        QTRY_COMPARE(backend.currentCandles().size(), loaded);
+        QCOMPARE(chart.inspectAt(older)["timestamp"], time);
+        QVERIFY(same(shown(older), expected(older)));
+        // The source has these a quarter higher, and the last 20 as they were.
+        for (int i = 0; i < 4; ++i)
+            QVERIFY(std::abs(shown(older)[i] - 1.25 * forward[i]) < 1e-9);
+        QVERIFY(std::abs(shown(newest)[0] - latest[0]) < 1e-9);
+
+        backend.setAdjustType(int(AdjustType::Forward));
+        QCOMPARE(chart.inspectAt(older)["timestamp"], time);
+        QVERIFY(same(shown(older), expected(older)));
+        for (int i = 0; i < 4; ++i)
+            QVERIFY(std::abs(shown(older)[i] - forward[i]) < 1e-9);
+    }
+
     void adjustingStaysAtTheSameCandle() {
         // The other prices were loaded before the newest candle began.
         for (int back : {1, 30}) {
@@ -1520,14 +1582,6 @@ private slots:
     void taComputes() {
         const double nan = std::numeric_limits<double>::quiet_NaN();
         const double inf = std::numeric_limits<double>::infinity();
-        const auto same = [](const QList<double> &a, const QList<double> &b) {
-            if (a.size() != b.size())
-                return false;
-            for (qsizetype i = 0; i < a.size(); ++i)
-                if (std::isnan(a[i]) != std::isnan(b[i]) || std::abs(a[i] - b[i]) > 1e-12)
-                    return false;
-            return true;
-        };
         TaLibrary ta;
         QVERIFY(same(ta.sma({1, 2, 3, 4, 5}, 3), {nan, nan, 2, 3, 4}));
         QVERIFY(same(ta.sma({1, 2}, 1), {1, 2}));
@@ -1552,6 +1606,105 @@ private slots:
             QVERIFY(error.isError());
             QCOMPARE(error.errorType(), QJSValue::RangeError);
         }
+    }
+
+    void slidingDeviationsStayAccurate() {
+        constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+        QList<double> offset, flattened;
+        for (int i = 0; i < 700; ++i) {
+            offset << 1e7 + 3 * std::sin(i / 9.0) + i % 7 * 0.01;
+            flattened << (i < 400 ? 100 + 40 * std::sin(i / 5.0) : 12.37);
+        }
+        QList<double> gapped = offset;
+        gapped[250] = nan;
+        TaLibrary ta;
+        for (const auto &series : {offset, flattened, gapped}) {
+            for (int period : {2, 20, 200}) {
+                const QList<double> found = ta.stdev(series, period);
+                QCOMPARE(found.size(), series.size());
+                for (int i = 0; i < series.size(); ++i) {
+                    if (i < period - 1) {
+                        QVERIFY(std::isnan(found[i]));
+                        continue;
+                    }
+                    // Each window by itself, in two passes; a gap makes it NaN.
+                    const long double first = series[i - period + 1];
+                    long double mean = 0, squares = 0;
+                    for (int j = i - period + 1; j <= i; ++j)
+                        mean += (series[j] - first) / period;
+                    for (int j = i - period + 1; j <= i; ++j)
+                        squares += (series[j] - first - mean) * (series[j] - first - mean);
+                    const double expected = double(std::sqrt(squares / period));
+                    QVERIFY2(std::isnan(expected) ? std::isnan(found[i]) : std::abs(found[i] - expected) <= 1e-11 * expected,
+                             qPrintable(QString("%1 over %2: %3, not %4").arg(i).arg(period).arg(found[i], 0, 'g', 17).arg(expected, 0, 'g', 17)));
+                }
+            }
+        }
+        // Nothing is left of what came before.
+        QCOMPARE(ta.stdev(flattened, 20).mid(419), QList<double>(281, 0.0));
+    }
+
+    // What is computed natively is what the scripts say, which are what the user
+    // gets to edit.
+    void builtInsMatchTheirScripts() {
+        QTemporaryDir dir;
+        for (const char *name : {"ma.js", "boll.js"})
+            QVERIFY(QFile::copy(QString(":/indicators/") + name, dir.filePath(name)));
+        IndicatorEngine native({}, {}), scripted({}, dir.path());
+        for (int i = 0; i < 2; ++i) {
+            const QVariantMap a = native.items()[i].toMap(), b = scripted.items()[i].toMap();
+            QVERIFY(!a["custom"].toBool() && b["custom"].toBool());
+            for (const char *key : {"id", "name", "error", "timeframes", "params"})
+                QCOMPARE(a[key], b[key]);
+        }
+        const auto both = [&](const auto &change) {
+            change(native);
+            change(scripted);
+        };
+        both([](IndicatorEngine &engine) {
+            engine.toggle("ma");
+            engine.toggle("boll");
+        });
+        const auto bars = dailyBars(300);
+        auto gapped = bars;
+        gapped[120].close = std::numeric_limits<double>::quiet_NaN();
+        // What differs, or nothing.
+        const auto difference = [&]() -> QString {
+            for (const auto &series : {bars, gapped, bars.first(10)}) {
+                const auto a = native.evaluate(series, ChartPeriod::Day), b = scripted.evaluate(series, ChartPeriod::Day);
+                if (a.size() != 2 || b.size() != 2)
+                    return "outputs";
+                for (int i = 0; i < 2; ++i) {
+                    // A script's error also has its line.
+                    if (a[i].id != b[i].id || a[i].name != b[i].name || a[i].error.isEmpty() != b[i].error.isEmpty()
+                        || !b[i].error.contains(a[i].error) || a[i].plots.size() != b[i].plots.size())
+                        return a[i].id + ": " + a[i].error + " / " + b[i].error;
+                    for (int j = 0; j < a[i].plots.size(); ++j) {
+                        const IndicatorPlot &p = a[i].plots[j], &q = b[i].plots[j];
+                        if (p.kind != q.kind || p.label != q.label || p.colorIndex != q.colorIndex || p.color != q.color
+                            || p.width != q.width || p.hidden != q.hidden || !same(p.values, q.values) || !same(p.values2, q.values2))
+                            return QString("%1: plot %2").arg(a[i].id).arg(j);
+                    }
+                }
+            }
+            return {};
+        };
+        QCOMPARE(difference(), QString());
+        const QList<std::tuple<const char *, const char *, QJsonValue>> settings{
+            {"ma", "colors", QJsonArray{5, "#102030"}}, {"ma", "width", 2.5}, {"ma", "periods", " 9，21, 007"},
+            {"ma", "method", "EMA"}, {"ma", "periods", "5\u300030"}, {"ma", "periods", "5,501"}, {"ma", "periods", "1e2"},
+            {"ma", "periods", " ， "}, {"boll", "period", 30}, {"boll", "multiplier", 2.5}, {"boll", "width", 3}, {"boll", "color", "#a0b0c0"},
+        };
+        for (const auto &[id, key, value] : settings) {
+            both([&](IndicatorEngine &engine) { engine.setParam(id, key, value); });
+            QVERIFY2(difference().isEmpty(), qPrintable(QString("%1 %2: %3").arg(id, key, difference())));
+        }
+        both([](IndicatorEngine &engine) { engine.setParam("ma", "periods", "5,10"); });
+        for (const auto &[id, label] : {std::pair("ma", "E5"), {"boll", "UP"}, {"boll", "MB"}, {"boll", "DN"}}) {
+            both([&](IndicatorEngine &engine) { engine.toggleSeries(id, label); });
+            QCOMPARE(difference(), QString());
+        }
+        QVERIFY(native.evaluate(bars, ChartPeriod::Day)[1].plots[0].hidden); // The band.
     }
 
     void builtInIndicators() {

@@ -38,7 +38,8 @@ private:
 };
 
 // Runs the indicator scripts, the built-in ones and the user's, and keeps which
-// are on and with what parameters. A script says what to draw; the chart knows
+// are on and with what parameters. The built-in ones are computed natively until
+// the user has a copy, so without scripts of the user's there is no QJSEngine. A script says what to draw; the chart knows
 // lines and bands, and no indicator by name.
 //
 // shortcut: scripts run on the main thread with no time limit, so an endless
@@ -62,7 +63,7 @@ public:
     // What the indicators that are on make of the bars on this period.
     QVector<omatick::IndicatorOutput> evaluate(const QVector<omatick::CandleBar> &bars, omatick::ChartPeriod period);
     // Not before an indicator is on, or the list is asked for.
-    bool isLoaded() const { return m_engine != nullptr; }
+    bool isLoaded() const { return m_loaded; }
     // Why the settings can't be read or saved, or nothing. For what went wrong
     // before anyone could listen to storageErrorChanged().
     QString storageError() const { return m_storageError; }
@@ -111,6 +112,9 @@ private:
     QJsonArray timeframes(const QString &id) const;
     bool timeframesContains(const QString &id, omatick::ChartPeriod period) const { return timeframes(id).contains(int(period)); }
     QJsonValue value(const QString &id, const QJsonObject &param) const;
+    QJsonObject values(const Indicator &indicator) const;
+    // What the built-in script would answer.
+    omatick::IndicatorOutput runBuiltin(const Indicator &indicator, const QVector<omatick::CandleBar> &bars) const;
     omatick::IndicatorOutput run(const Indicator &indicator, const QHash<QString, QList<double>> &columns, qsizetype size);
     QString userPath(const QString &id) const { return m_userDirectory + "/" + id + ".js"; }
     bool writeScript(const QString &path, const QByteArray &source);
@@ -131,8 +135,10 @@ private:
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
     std::function<bool(const QString &)> m_launchEditor;
+    bool m_loaded = false;
+    quint32 m_jsRuns = 0;
     // In this order, so that what belongs to the engine goes before it.
     TaLibrary m_ta;
-    std::unique_ptr<QJSEngine> m_engine;
+    std::unique_ptr<QJSEngine> m_engine; // Only while there are scripts of the user's.
     QVector<Indicator> m_indicators;
 };
