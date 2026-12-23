@@ -189,6 +189,48 @@ QImage render(CandleChartItem &chart) {
     return image;
 }
 
+// Bars at every step of the sessions of so many weekdays up to 2026-01-23.
+QVector<CandleBar> sessionBars(const QTimeZone &zone, int days, int minutes, const QList<std::pair<QTime, int>> &sessions) {
+    QVector<CandleBar> bars;
+    QDate day(2026, 1, 23);
+    for (int left = days - 1; left > 0; --left)
+        do
+            day = day.addDays(-1);
+        while (day.dayOfWeek() > 5);
+    for (; day <= QDate(2026, 1, 23); day = day.addDays(1)) {
+        if (day.dayOfWeek() > 5)
+            continue;
+        for (const auto &[open, length] : sessions)
+            for (int at = 0; at < length; at += minutes) {
+                const double price = 100 + 5 * std::sin(double(bars.size()) / 9);
+                bars << CandleBar{QDateTime(day, open.addSecs(at * 60), zone).toSecsSinceEpoch(), price, price + 1, price - 1, price + 0.5, 100, 1};
+            }
+    }
+    return bars;
+}
+
+QStringList textsOf(const QVector<CandleChartItem::TimeTick> &ticks) {
+    QStringList texts;
+    for (const auto &tick : ticks)
+        texts << tick.text;
+    return texts;
+}
+
+// What is wrong with where the ticks are, or nothing.
+QString crowded(const CandleChartItem &chart, double gap) {
+    const auto ticks = chart.timeTicks();
+    if (ticks.isEmpty())
+        return "no ticks";
+    const double right = chart.inspectAt(0)["plotRight"].toDouble();
+    for (int i = 0; i < ticks.size(); ++i) {
+        if (ticks[i].left < 0 || ticks[i].left + ticks[i].width > right)
+            return ticks[i].text + " is outside";
+        if (i > 0 && ticks[i].left < ticks[i - 1].left + ticks[i - 1].width + gap)
+            return ticks[i - 1].text + " crowds " + ticks[i].text;
+    }
+    return {};
+}
+
 QColor over(const QColor &color, double alpha, const QColor &paper) {
     const auto mix = [&](int a, int b) { return qRound(a * alpha + b * (1 - alpha)); };
     return QColor(mix(color.red(), paper.red()), mix(color.green(), paper.green()), mix(color.blue(), paper.blue()));
@@ -891,6 +933,31 @@ private slots:
         QVERIFY(backend.selectedHasChange());
     }
 
+    void appearanceIsRemembered() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("prefs.json");
+        QVERIFY(write(path, "{\"other\": true}"));
+        {
+            Backend backend(nullptr, dir.path());
+            QCOMPARE(backend.appearanceMode(), 0);
+            // The first switch is one the user can see, whatever the system has.
+            backend.toggleAppearance(false);
+            QCOMPARE(backend.appearanceMode(), 1);
+            backend.toggleAppearance(false);
+            QCOMPARE(backend.appearanceMode(), 2);
+            backend.resetAppearanceToAuto();
+            QCOMPARE(backend.appearanceMode(), 0);
+            backend.toggleAppearance(true);
+            QCOMPARE(backend.appearanceMode(), 2);
+        }
+        QCOMPARE(QJsonDocument::fromJson(read(path)).object(), (QJsonObject{{"other", true}, {"appearanceMode", 2}}));
+        QCOMPARE(Backend(nullptr, dir.path()).appearanceMode(), 2);
+        for (const char *broken : {"nonsense", "{\"appearanceMode\": 7}", "[1]"}) {
+            QVERIFY(write(path, broken));
+            QCOMPARE(Backend(nullptr, dir.path()).appearanceMode(), 0);
+        }
+    }
+
     void watchlistOrderIsKept() {
         QTemporaryDir dir;
         {
@@ -1576,6 +1643,143 @@ private slots:
         }
     }
 
+    void timeAxisStartsDaysAndHours() {
+        const QTimeZone hongKong("Asia/Hong_Kong");
+        const QList<std::pair<QTime, int>> sessions{{QTime(9, 30), 150}, {QTime(13, 0), 180}};
+        static const QRegularExpression natural("^((2026-)?[0-9]{2}-[0-9]{2}|[0-9]{2}:(00|15|30|45))$");
+        for (const auto &[period, minutes] : {std::pair{1, 5}, {2, 15}, {3, 60}}) {
+            CandleChartItem chart;
+            chart.setSize({1000, 500});
+            chart.setTimeZoneId("Asia/Hong_Kong");
+            chart.setPeriod(period);
+            const auto bars = sessionBars(hongKong, minutes == 5 ? 30 : 120, minutes, sessions);
+            chart.setCandles(bars);
+            for (double zoom : {0.0, 3.0, 4.0, -12.0, 2.0}) {
+                chart.zoomAt(500, zoom);
+                for (int drag = 0; drag < 25; ++drag) {
+                    // What stays in view while dragging stays labelled.
+                    QMap<qsizetype, double> before;
+                    for (const auto &tick : chart.timeTicks())
+                        before[tick.index] = tick.left;
+                    const int offset = chart.rightOffset();
+                    chart.pan(37);
+                    const QString wrong = crowded(chart, 28);
+                    QVERIFY2(wrong.isEmpty(), qPrintable(wrong));
+                    QSet<qsizetype> now;
+                    for (const auto &tick : chart.timeTicks()) {
+                        now << tick.index;
+                        QVERIFY2(natural.match(tick.text).hasMatch(), qPrintable(tick.text));
+                        // A date is where that day opens, and nowhere else.
+                        const auto time = QDateTime::fromSecsSinceEpoch(bars[tick.index].timestamp, hongKong);
+                        QCOMPARE(tick.text.contains('-'), time.time() == QTime(9, 30));
+                    }
+                    const double moved = (chart.rightOffset() - offset) * std::max(2, qRound(chart.barStep()));
+                    for (auto tick = before.cbegin(); tick != before.cend(); ++tick)
+                        if (tick.value() + moved < 860)
+                            QVERIFY(now.contains(tick.key()));
+                }
+                chart.pan(-1e6);
+            }
+        }
+
+        // Every day in view is there at the usual zoom, with round hours between.
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setTimeZoneId("Asia/Hong_Kong");
+        chart.setPeriod(1);
+        chart.setCandles(sessionBars(hongKong, 5, 5, sessions));
+        const QStringList texts = textsOf(chart.timeTicks());
+        QVERIFY2(texts.contains("01-23") && texts.contains("13:00") && texts.contains("11:00"), qPrintable(texts.join(' ')));
+        for (const QString &text : texts)
+            QVERIFY2(text.contains('-') || text.endsWith(":00"), qPrintable(texts.join(' ')));
+        // Halves join them only when there is room for each.
+        chart.zoomAt(1000, 3);
+        QVERIFY(textsOf(chart.timeTicks()).contains("14:30"));
+        chart.resetView();
+        // The readout still has it all.
+        QCOMPARE(chart.inspectAt(1000)["timeText"].toString(), QString("01-23 15:55"));
+
+        // A new year says so, by New York's calendar.
+        const QTimeZone newYork("America/New_York");
+        chart.setTimeZoneId("America/New_York");
+        chart.setPeriod(3);
+        chart.setCandles(sessionBars(newYork, 20, 60, {{QTime(9, 30), 390}}));
+        chart.pan(150);
+        const QString wrong = crowded(chart, 28);
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong));
+        QVERIFY2(textsOf(chart.timeTicks()).contains("2026-01-01"), qPrintable(textsOf(chart.timeTicks()).join(' ')));
+        // With days this narrow there are only dates, and with wide ones times too.
+        QVERIFY2(!textsOf(chart.timeTicks()).join(' ').contains(':'), qPrintable(textsOf(chart.timeTicks()).join(' ')));
+        chart.zoomAt(500, 9);
+        QVERIFY(textsOf(chart.timeTicks()).join(' ').contains(":30"));
+    }
+
+    void timeAxisOfADay() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setTimeZoneId("Asia/Shanghai");
+        QVector<IntradayPoint> points;
+        for (const auto &[open, length] : {std::pair{QTime(9, 30), 121}, {QTime(13, 0), 121}})
+            for (int i = 0; i < length; ++i)
+                points << IntradayPoint{QDateTime(QDate(2026, 1, 23), open.addSecs(i * 60), QTimeZone("Asia/Shanghai")).toSecsSinceEpoch(), 100, 100, 1, 1};
+        chart.setIntradayPoints(points);
+        QCOMPARE(crowded(chart, 32), QString());
+        const QStringList texts = textsOf(chart.timeTicks());
+        for (const char *time : {"09:30", "10:00", "11:00", "13:00", "14:00", "15:00"})
+            QVERIFY2(texts.contains(time), qPrintable(texts.join(' ')));
+        chart.setSize({300, 200});
+        QCOMPARE(crowded(chart, 32), QString());
+        // A minute after the open there is still something to read.
+        chart.setIntradayPoints(points.mid(3, 1));
+        QCOMPARE(textsOf(chart.timeTicks()), QStringList{"09:33"});
+    }
+
+    void timeAxisStartsMonthsAndYears() {
+        const auto from = [](const QDate &first, int count, auto next) {
+            QVector<CandleBar> bars;
+            QDate day = first;
+            for (int i = 0; i < count; ++i, day = next(day))
+                bars << CandleBar{QDateTime(day, QTime(0, 0), QTimeZone("Asia/Shanghai")).toSecsSinceEpoch(), 10, 12, 9, 11, 100, 1};
+            return bars;
+        };
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setTimeZoneId("Asia/Shanghai");
+        const auto check = [&](const char *pattern) {
+            const QString wrong = crowded(chart, 28);
+            if (!wrong.isEmpty())
+                return wrong;
+            for (const QString &text : textsOf(chart.timeTicks()))
+                if (!QRegularExpression(QRegularExpression::anchoredPattern(QLatin1String(pattern))).match(text).hasMatch())
+                    return text;
+            return QString();
+        };
+
+        chart.setPeriod(int(ChartPeriod::Day));
+        chart.setCandles(from(QDate(2025, 1, 2), 300, [](QDate day) { return day.addDays(day.dayOfWeek() == 5 ? 3 : 1); }));
+        QCOMPARE(check("[0-9]{4}(-[0-9]{2})?"), QString());
+        QCOMPARE(textsOf(chart.timeTicks()), (QStringList{"2025-10", "2025-11", "2025-12", "2026", "2026-02"}));
+        // Weeks come in when there is room for all of them, and start on Mondays.
+        chart.zoomAt(932, 5);
+        QCOMPARE(check("[0-9]{4}(-[0-9]{2})?|[0-9]{2}-[0-9]{2}"), QString());
+        QVERIFY(textsOf(chart.timeTicks()).contains("02-09"));
+        QCOMPARE(chart.inspectAt(1000)["timeText"].toString().size(), 10);
+
+        chart.resetView();
+        chart.setPeriod(int(ChartPeriod::Week));
+        chart.setCandles(from(QDate(2022, 1, 3), 220, [](QDate day) { return day.addDays(7); }));
+        QCOMPARE(check("[0-9]{4}(-(04|07|10))?"), QString());
+        QVERIFY(textsOf(chart.timeTicks()).contains("2025"));
+
+        chart.setPeriod(int(ChartPeriod::Month));
+        chart.setCandles(from(QDate(2010, 1, 1), 197, [](QDate day) { return day.addMonths(1); }));
+        QCOMPARE(check("[0-9]{4}"), QString());
+        QVERIFY(textsOf(chart.timeTicks()).contains("2026"));
+        chart.zoomAt(932, 5);
+        QCOMPARE(check("[0-9]{4}(-07)?"), QString());
+        QVERIFY(textsOf(chart.timeTicks()).contains("2025-07"));
+    }
+
     void chartKeepsItsPlace() {
         CandleChartItem chart;
         chart.setSize({1000, 500});
@@ -1926,6 +2130,28 @@ private slots:
         QTest::mouseDClick(window, Qt::LeftButton, {}, middle);
         QTRY_COMPARE(chart->rightOffset(), 0);
 
+        // The theme here is dark. Its light text isn't left on the light window.
+        QVERIFY(!chart->hollowRises());
+        QTest::keyClick(window, Qt::Key_T);
+        QCOMPARE(backend.appearanceMode(), 1);
+        QVERIFY(chart->hollowRises());
+        QCOMPARE(chart->backgroundColor(), QColor("#FFFFFF"));
+        QCOMPARE(window->color(), QColor("#FFFFFF"));
+        QCOMPARE(chart->foregroundColor(), QColor("#2F2F2F"));
+        QCOMPARE(item(root, "selectedPrice")->property("color").value<QColor>(), QColor("#2F2F2F"));
+        QTest::keyClick(window, Qt::Key_T);
+        QCOMPARE(backend.appearanceMode(), 2);
+        QCOMPARE(window->color(), QColor("#131313"));
+        auto *appearance = item(root, "appearance");
+        const auto onAppearance = appearance->mapToScene(QPointF(appearance->width() / 2, 6)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, onAppearance);
+        QCOMPARE(backend.appearanceMode(), 1);
+        QTest::mouseClick(window, Qt::RightButton, {}, onAppearance);
+        QCOMPARE(backend.appearanceMode(), 0);
+        QTest::keyClick(window, Qt::Key_T);
+        QTest::keyClick(window, Qt::Key_T, Qt::ShiftModifier);
+        QCOMPARE(backend.appearanceMode(), 0);
+
         QTest::keyClick(window, Qt::Key_L);
         QVERIFY(chart->logScale());
         QTest::keyClick(window, Qt::Key_L);
@@ -1960,11 +2186,12 @@ private slots:
         };
         QTest::keyClick(window, Qt::Key_Slash);
         QTRY_VERIFY(search->property("opened").toBool());
-        type("r/q 000001");
+        type("tr/q 000001");
         auto *field = window->findChild<QQuickItem *>("searchField");
         QVERIFY(field);
-        QCOMPARE(field->property("text").toString(), QString("r/q 000001"));
+        QCOMPARE(field->property("text").toString(), QString("tr/q 000001"));
         QCOMPARE(backend.chartPeriod(), 4);
+        QCOMPARE(backend.appearanceMode(), 0);
         field->setProperty("text", "920047");
         QVERIFY(backend.searchHint().contains("Beijing"));
         // The second of the two 000001s.

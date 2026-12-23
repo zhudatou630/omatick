@@ -46,6 +46,9 @@ class Backend : public QObject {
     Q_PROPERTY(QVector<omatick::IntradayPoint> currentIntraday READ currentIntraday NOTIFY chartDataChanged)
     Q_PROPERTY(quint64 chartRevision READ chartRevision NOTIFY chartDataChanged)
 
+    // 0 follows the system, 1 is light and 2 is dark.
+    Q_PROPERTY(int appearanceMode READ appearanceMode NOTIFY appearanceModeChanged)
+
     Q_PROPERTY(int connectionState READ connectionState NOTIFY connectionStateChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY connectionStateChanged)
     // The markets the account gets realtime quotes for, in Longbridge's words.
@@ -85,6 +88,7 @@ public:
     QVector<omatick::IntradayPoint> currentIntraday() const { return m_intraday.value(m_selected); }
     quint64 chartRevision() const { return m_chartRevision; }
 
+    int appearanceMode() const { return m_appearance; }
     int connectionState() const { return int(m_state); }
     QString statusMessage() const;
     QStringList quotePackages() const { return m_quotePackages; }
@@ -109,6 +113,10 @@ public:
     Q_INVOKABLE void openSearch();
     Q_INVOKABLE void closeSearch();
     bool isCatalogLoaded() const { return m_catalog.isLoaded(); }
+    // To the opposite of what is shown now, which while following the system is
+    // the system's.
+    Q_INVOKABLE void toggleAppearance(bool systemIsLight);
+    Q_INVOKABLE void resetAppearanceToAuto() { setAppearance(0); }
     // Finds the input in the catalog by code, name or pinyin initials. Without a
     // catalog, or when it lacks the code, the watchlist is searched and the input
     // looked up as a symbol. Looked-up candidates come first; searchHint is empty once the
@@ -144,6 +152,7 @@ signals:
     void chartPeriodChanged();
     void chartDataChanged();
     void connectionStateChanged();
+    void appearanceModeChanged();
     void errorMessageChanged();
     void quotePackagesChanged();
     void searchChanged();
@@ -163,6 +172,7 @@ private:
 
     void loadWatchlist(const QString &legacyPath);
     void saveWatchlist();
+    void setAppearance(int mode);
     void selectOffset(int offset);
     void addSymbol(const omatick::SymbolCandidate &found);
     void lookUp();
@@ -206,6 +216,8 @@ private:
 
     QPointer<QuoteSource> m_source;
     QString m_dataDirectory;
+    QString m_preferencesPath; // Empty to keep them in memory only.
+    int m_appearance = 0;
     WatchlistModel m_watchlist;
     QString m_selected;
     omatick::ConnectionState m_state = omatick::ConnectionState::Disconnected;

@@ -24,6 +24,11 @@ constexpr int compareCount = 2;
 // A chart request unanswered for this long is taken for lost.
 constexpr qint64 lostRequestMs = 15000;
 
+QJsonObject readPreferences(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+}
+
 } // namespace
 
 Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QString &legacyWatchlist, QObject *parent)
@@ -69,8 +74,12 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
         connect(m_source, &QuoteSource::securityCatalogReady, this, &Backend::onCatalogReady);
         connect(m_source, &QuoteSource::requestFailed, this, &Backend::onRequestFailed);
     }
-    if (!m_dataDirectory.isEmpty())
+    if (!m_dataDirectory.isEmpty()) {
         m_catalogPath = m_dataDirectory + "/catalog.tsv";
+        m_preferencesPath = m_dataDirectory + "/prefs.json";
+        const int saved = readPreferences(m_preferencesPath)["appearanceMode"].toInt();
+        m_appearance = saved == 1 || saved == 2 ? saved : 0;
+    }
     loadWatchlist(legacyWatchlist.isEmpty() ? m_dataDirectory + "/watchlist.json" : legacyWatchlist);
     m_selected = m_watchlist.symbols().value(0);
 }
@@ -448,6 +457,27 @@ void Backend::saveWatchlist() {
         setStorageError(tr("The watchlist can't be saved: %1").arg(file.errorString()));
     else
         setStorageError({});
+}
+
+void Backend::toggleAppearance(bool systemIsLight) {
+    const bool light = m_appearance == 0 ? systemIsLight : m_appearance == 1;
+    setAppearance(light ? 2 : 1);
+}
+
+void Backend::setAppearance(int mode) {
+    if (mode == m_appearance)
+        return;
+    m_appearance = mode;
+    emit appearanceModeChanged();
+    if (m_preferencesPath.isEmpty())
+        return;
+    QJsonObject preferences = readPreferences(m_preferencesPath);
+    preferences["appearanceMode"] = mode;
+    QDir().mkpath(QFileInfo(m_preferencesPath).path());
+    QSaveFile file(m_preferencesPath);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly) || file.write(QJsonDocument(preferences).toJson()) < 0 || !file.commit())
+        setStorageError(tr("The settings can't be saved: %1").arg(file.errorString()));
 }
 
 void Backend::selectSymbol(const QString &symbol) {

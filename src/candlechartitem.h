@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QColor>
+#include <QDateTime>
+#include <QFont>
 #include <QPointer>
 #include <QQuickPaintedItem>
 #include <QTimeZone>
@@ -8,6 +10,7 @@
 #include <QVector>
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 
 #include "backend.h"
 #include "markettypes.h"
@@ -76,6 +79,17 @@ public:
     // How many candles are off the right edge.
     int rightOffset() const { return int(std::lround(m_rightOffset)); }
     double barStep() const { return m_barStep; }
+
+    // A label under the chart, in QML's pixels.
+    struct TimeTick {
+        qsizetype index;
+        QString text;
+        double left;
+        double width;
+    };
+    // Where years, months, days and round hours begin, as many as fit. Which
+    // ones doesn't depend on the view, so they stick to their candles in a drag.
+    QVector<TimeTick> timeTicks() const;
 
     void paint(QPainter *painter) override;
 
@@ -195,6 +209,16 @@ private:
     bool hasAverage(const omatick::IntradayPoint &point) const;
     Layout layout() const;
     QString timeText(qint64 timestamp) const;
+    QFont labelFont() const;
+    // An entry that begins something, the more important the higher its weight.
+    struct Mark {
+        qsizetype index;
+        int weight;
+        const char *format;
+        int every; // Only shown when this many candles leave room for a label, 0 for always.
+    };
+    Mark markOf(qsizetype index, const QDateTime &time, const QDateTime &before) const;
+    const QVector<Mark> &marks() const;
     void paintCandles(QPainter *painter, const Layout &layout) const;
     void paintIntraday(QPainter *painter, const Layout &layout) const;
     void paintLabels(QPainter *painter, const Layout &layout) const;
@@ -226,4 +250,8 @@ private:
     QString m_fontFamily;
     int m_labelPixelSize = 11;
     int m_paintCount = 0;
+    // Finding the marks takes a time zone lookup for every entry, so they are
+    // kept until the entries change by more than their prices.
+    mutable QVector<Mark> m_marks;
+    mutable std::tuple<int, QString, qsizetype, qint64, qint64> m_marksOf;
 };

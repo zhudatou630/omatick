@@ -15,20 +15,25 @@ ApplicationWindow {
     color: paper
     font.pixelSize: theme.textSize
 
-    Material.theme: theme.light ? Material.Light : Material.Dark
+    Material.theme: isLight ? Material.Light : Material.Dark
     Material.accent: theme.accent
     Material.background: paper
-    Material.foreground: theme.foreground
+    Material.foreground: ink
 
-    // One surface for the whole window. This and the candles are the app's own;
-    // whether it is light or dark, the text and the accent follow the theme.
-    readonly property color paper: theme.light ? "#FFFFFF" : "#131313"
+    // Light or dark as the theme is, unless the user picked one here.
+    readonly property bool isLight: backend.appearanceMode === 0 ? theme.light : backend.appearanceMode === 1
+    // One surface for the whole window. This and the candles are the app's own.
+    readonly property color paper: isLight ? "#FFFFFF" : "#131313"
+    // The theme's text and accent are made for its own background, so on the
+    // opposite one they give way to colors that read there.
+    readonly property color ink: isLight === theme.light ? theme.foreground : isLight ? "#2F2F2F" : "#E5E5E5"
+    readonly property color accentInk: isLight === theme.light ? theme.accent : ink
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     // Fading the foreground, unlike a theme's muted color, is sure to read on
     // both light and dark backgrounds.
-    readonly property color faint: Qt.alpha(theme.foreground, 0.75)
-    readonly property color line: Qt.alpha(theme.foreground, 0.12)
-    readonly property color highlight: Qt.alpha(theme.foreground, 0.12)
+    readonly property color faint: Qt.alpha(win.ink, 0.75)
+    readonly property color line: Qt.alpha(win.ink, 0.12)
+    readonly property color highlight: Qt.alpha(win.ink, 0.12)
     // A binding `backend: backend` on the chart would refer to itself.
     readonly property QtObject source: backend
     readonly property bool connected: backend.connectionState === 2
@@ -68,7 +73,7 @@ ApplicationWindow {
         return number(value, 0)
     }
     // A fall is quieter than a rise, as on the chart; the sign says the rest.
-    function changeColor(change) { return change < 0 ? faint : theme.foreground }
+    function changeColor(change) { return change < 0 ? faint : win.ink }
     function tag(symbol) { return symbol.slice(symbol.lastIndexOf(".") + 1) }
     function code(symbol) { return symbol.slice(0, symbol.lastIndexOf(".")) }
 
@@ -102,6 +107,8 @@ ApplicationWindow {
     Shortcut { sequence: "5"; enabled: !win.busy; onActivated: backend.setChartPeriod(4) }
     Shortcut { sequence: "6"; enabled: !win.busy; onActivated: backend.setChartPeriod(5) }
     Shortcut { sequence: "7"; enabled: !win.busy; onActivated: backend.setChartPeriod(6) }
+    Shortcut { sequence: "T"; enabled: !win.busy; onActivated: backend.toggleAppearance(theme.light) }
+    Shortcut { sequence: "Shift+T"; enabled: !win.busy; onActivated: backend.resetAppearanceToAuto() }
     Shortcut { sequence: "R"; enabled: !win.busy; onActivated: backend.retryConnection() }
     Shortcut { sequence: "Delete"; enabled: !win.busy; onActivated: backend.removeSymbol(backend.selectedSymbol) }
     Shortcut { sequence: "Q"; enabled: !win.busy; onActivated: Qt.quit() }
@@ -111,7 +118,7 @@ ApplicationWindow {
         id: pick
         required property bool chosen
         signal picked()
-        color: chosen ? theme.foreground : win.faint
+        color: chosen ? win.ink : win.faint
         bottomPadding: 4
         Accessible.role: Accessible.Button
         Accessible.checked: chosen
@@ -120,7 +127,7 @@ ApplicationWindow {
         Rectangle {
             anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
             height: 1
-            color: theme.accent
+            color: win.accentInk
             visible: pick.chosen
         }
         TapHandler { margin: 5; onTapped: pick.picked() }
@@ -149,7 +156,7 @@ ApplicationWindow {
                     anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
                     height: theme.textSize + 20
                     radius: Math.min(4, theme.radius)
-                    color: Qt.alpha(theme.foreground, searchHover.hovered ? 0.1 : 0.05)
+                    color: Qt.alpha(win.ink, searchHover.hovered ? 0.1 : 0.05)
                     Accessible.role: Accessible.Button
                     Accessible.name: searchCaption.text
                     Accessible.onPressAction: search.open()
@@ -287,6 +294,36 @@ ApplicationWindow {
                             chosen: win.logScale && backend.chartPeriod > 0
                             onPicked: win.logScale = !win.logScale
                         }
+                        Pick {
+                            id: appearance
+                            objectName: "appearance"
+                            // What it switches to.
+                            text: win.isLight ? qsTr("Dark") : qsTr("Light")
+                            chosen: false
+                            onPicked: backend.toggleAppearance(theme.light)
+                            TapHandler {
+                                acceptedButtons: Qt.RightButton
+                                margin: 5
+                                onTapped: backend.resetAppearanceToAuto()
+                            }
+                            HoverHandler { id: appearanceHover }
+
+                            // Material's own colors can't be read with a custom window color.
+                            ToolTip {
+                                id: appearanceTip
+                                visible: appearanceHover.hovered
+                                delay: 600
+                                text: qsTr("Click to switch, right-click to follow the system")
+                                y: appearance.height + 6
+                                padding: 8
+                                background: Rectangle {
+                                    color: win.paper
+                                    border.color: win.line
+                                    radius: Math.min(4, theme.radius)
+                                }
+                                contentItem: Label { text: appearanceTip.text; color: win.ink }
+                            }
+                        }
                     }
                 }
 
@@ -342,7 +379,7 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     visible: backend.connectionState >= 3 || backend.errorMessage !== ""
                     implicitHeight: problem.implicitHeight + 20
-                    color: Qt.alpha(theme.foreground, 0.05)
+                    color: Qt.alpha(win.ink, 0.05)
                     radius: Math.min(4, theme.radius)
 
                     RowLayout {
@@ -425,11 +462,11 @@ ApplicationWindow {
                         backend: win.source
                         logScale: win.logScale
                         backgroundColor: win.paper
-                        foregroundColor: theme.foreground
+                        foregroundColor: win.ink
                         mutedColor: win.faint
-                        upColor: theme.light ? "#2F2F2F" : "#B5B5B5"
-                        downColor: theme.light ? "#2F2F2F" : "#28579C"
-                        hollowRises: theme.light
+                        upColor: win.isLight ? "#2F2F2F" : "#B5B5B5"
+                        downColor: win.isLight ? "#2F2F2F" : "#28579C"
+                        hollowRises: win.isLight
                         accentColor: theme.accent
                         accentForegroundColor: theme.accentForeground
                         cornerRadius: Math.min(4, theme.radius)
@@ -474,7 +511,7 @@ ApplicationWindow {
                         y: chart.y
                         width: 1 / chart.pixelRatio
                         height: visible ? chart.height - theme.textSize - 8 : 0
-                        color: Qt.alpha(theme.foreground, 0.45)
+                        color: Qt.alpha(win.ink, 0.45)
                     }
                     Rectangle {
                         visible: chartArea.cursor.valid
@@ -482,7 +519,7 @@ ApplicationWindow {
                         y: visible ? chart.y + Math.floor(chartArea.cursor.snapY * chart.pixelRatio) / chart.pixelRatio : 0
                         width: visible ? chartArea.cursor.plotRight : 0
                         height: 1 / chart.pixelRatio
-                        color: Qt.alpha(theme.foreground, 0.45)
+                        color: Qt.alpha(win.ink, 0.45)
                     }
 
                     Rectangle {
@@ -530,7 +567,7 @@ ApplicationWindow {
                                     Label { text: entry.modelData[0]; color: win.faint; Layout.fillWidth: true }
                                     Label {
                                         text: entry.modelData[1]
-                                        color: entry.modelData[2] ?? theme.foreground
+                                        color: entry.modelData[2] ?? win.ink
                                         font.features: ({ "tnum": 1 })
                                     }
                                 }
@@ -556,6 +593,7 @@ ApplicationWindow {
         faint: win.faint
         highlight: win.highlight
         paper: win.paper
+        ink: win.ink
         tags: win.tag
     }
 
@@ -592,6 +630,8 @@ ApplicationWindow {
                     { keys: "[", action: qsTr("Show or hide the watchlist") },
                     { keys: "Alt+↑  Alt+↓", action: qsTr("Move the symbol up or down") },
                     { keys: "Delete", action: qsTr("Remove the symbol from the list") },
+                    { keys: "T", action: qsTr("Switch between light and dark") },
+                    { keys: "Shift+T", action: qsTr("Follow the system's light or dark") },
                     { keys: "R", action: qsTr("Connect again") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit") }
@@ -604,7 +644,7 @@ ApplicationWindow {
                     Label {
                         Layout.preferredWidth: theme.textSize * 8
                         text: shortcutRow.modelData.keys
-                        color: theme.accent
+                        color: win.accentInk
                         font.bold: true
                         horizontalAlignment: Text.AlignLeft
                     }

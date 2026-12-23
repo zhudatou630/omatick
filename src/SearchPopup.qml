@@ -10,6 +10,7 @@ Popup {
     required property color faint
     required property color highlight
     required property color paper
+    required property color ink
     required property var tags
 
     // Until the lookup answers, the list may not hold what was typed yet, so
@@ -63,7 +64,7 @@ Popup {
             objectName: "searchField"
             Layout.fillWidth: true
             Layout.margins: 16
-            color: theme.foreground
+            color: popup.ink
             selectionColor: theme.accent
             selectedTextColor: theme.accentForeground
             font.pixelSize: theme.textSize + 4
