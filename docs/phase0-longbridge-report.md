@@ -1,7 +1,7 @@
 # Phase 0B 实测报告 — Longbridge OpenAPI vs FutuOpenD
 
 > **测试时间**：2026-12-23 12:13–13:04 CST（13:02–13:04 覆盖 A 股、港股午后盘中 + 美股夜盘同时交易）  
-> **测试环境**：上海电信直连（`.cn` 网关）、电源档位 `balanced`、Longbridge SDK 5.8.0（原生 C++ + Python 对照）  
+> **测试环境**：中国大陆直连（`.cn` 网关）、电源档位 `balanced`、Longbridge SDK 5.8.0（原生 C++ + Python 对照）  
 > **脱敏声明**：所有 App Key / Secret / Access Token 及账号信息均未记录。
 
 ---
