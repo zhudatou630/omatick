@@ -1,20 +1,228 @@
 #pragma once
 
+#include <QElapsedTimer>
+#include <QHash>
 #include <QObject>
+#include <QPointer>
+#include <QSet>
+#include <QTimer>
+#include <QVariantList>
+#include <QVector>
+#include <QWindow>
+#include <algorithm>
 
+#include "markettypes.h"
+#include "quotesource.h"
+#include "watchlistmodel.h"
+
+// The app's state: the watchlist, the selected symbol with its charts, and the
+// connection to the quote source.
 class Backend : public QObject {
     Q_OBJECT
-    Q_PROPERTY(int count READ count NOTIFY countChanged)
+    Q_PROPERTY(WatchlistModel *watchlist READ watchlist CONSTANT)
+
+    Q_PROPERTY(QString selectedSymbol READ selectedSymbol NOTIFY selectedSymbolChanged)
+    Q_PROPERTY(QString selectedName READ selectedName NOTIFY selectedQuoteChanged)
+    Q_PROPERTY(double selectedPrice READ selectedPrice NOTIFY selectedQuoteChanged)
+    Q_PROPERTY(double selectedPrevClose READ selectedPrevClose NOTIFY selectedQuoteChanged)
+    Q_PROPERTY(double selectedChange READ selectedChange NOTIFY selectedQuoteChanged)
+    Q_PROPERTY(double selectedChangePercent READ selectedChangePercent NOTIFY selectedQuoteChanged)
+    Q_PROPERTY(QString selectedSessionLabel READ selectedSessionLabel NOTIFY selectedQuoteChanged)
+    Q_PROPERTY(bool selectedHasExtended READ selectedHasExtended NOTIFY selectedQuoteChanged)
+    Q_PROPERTY(double selectedExtendedPrice READ selectedExtendedPrice NOTIFY selectedQuoteChanged)
+    Q_PROPERTY(double selectedExtendedChangePercent READ selectedExtendedChangePercent NOTIFY selectedQuoteChanged)
+    Q_PROPERTY(int selectedPriceDecimals READ selectedPriceDecimals NOTIFY selectedQuoteChanged)
+    Q_PROPERTY(bool selectedIsIndex READ selectedIsIndex NOTIFY selectedQuoteChanged)
+    // Without a known previous close the change is 0 and means nothing.
+    Q_PROPERTY(bool selectedHasChange READ selectedHasChange NOTIFY selectedQuoteChanged)
+    // Whether quotes are pushed; a connection alone doesn't promise that.
+    Q_PROPERTY(bool selectedSubscribed READ selectedSubscribed NOTIFY selectedQuoteChanged)
+    Q_PROPERTY(bool selectedHasQuote READ selectedHasQuote NOTIFY selectedQuoteChanged)
+
+    Q_PROPERTY(int chartMode READ chartMode WRITE setChartMode NOTIFY chartModeChanged)
+    Q_PROPERTY(QVector<omatick::CandleBar> currentCandles READ currentCandles NOTIFY chartDataChanged)
+    Q_PROPERTY(QVector<omatick::IntradayPoint> currentIntraday READ currentIntraday NOTIFY chartDataChanged)
+    Q_PROPERTY(quint64 chartRevision READ chartRevision NOTIFY chartDataChanged)
+
+    Q_PROPERTY(int connectionState READ connectionState NOTIFY connectionStateChanged)
+    Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY connectionStateChanged)
+    // The markets the account gets realtime quotes for, in Longbridge's words.
+    Q_PROPERTY(QStringList quotePackages READ quotePackages NOTIFY quotePackagesChanged)
+    Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged)
+
+    Q_PROPERTY(QVariantList searchCandidates READ searchCandidates NOTIFY searchChanged)
+    Q_PROPERTY(QString searchHint READ searchHint NOTIFY searchChanged)
 
 public:
-    explicit Backend(QObject *parent = nullptr) : QObject(parent) {}
+    // The source must outlive the backend. Without a data directory the
+    // watchlist lives in memory only. The old omatick's watchlist is only ever
+    // read, from the data directory's watchlist.json unless told otherwise.
+    explicit Backend(QuoteSource *source = nullptr, const QString &dataDirectory = {},
+                     const QString &legacyWatchlist = {}, QObject *parent = nullptr);
 
-    int count() const { return m_count; }
-    Q_INVOKABLE void primaryAction();
+    WatchlistModel *watchlist() { return &m_watchlist; }
+
+    QString selectedSymbol() const { return m_selected; }
+    QString selectedName() const { return selected(WatchlistModel::NameRole).toString(); }
+    double selectedPrice() const { return selected(WatchlistModel::LastPriceRole).toDouble(); }
+    double selectedPrevClose() const { return selected(WatchlistModel::PrevCloseRole).toDouble(); }
+    double selectedChange() const { return selected(WatchlistModel::ChangeRole).toDouble(); }
+    double selectedChangePercent() const { return selected(WatchlistModel::ChangePercentRole).toDouble(); }
+    QString selectedSessionLabel() const { return selected(WatchlistModel::SessionLabelRole).toString(); }
+    bool selectedHasExtended() const { return selected(WatchlistModel::HasExtendedRole).toBool(); }
+    double selectedExtendedPrice() const { return selected(WatchlistModel::ExtendedPriceRole).toDouble(); }
+    double selectedExtendedChangePercent() const { return selected(WatchlistModel::ExtendedChangePercentRole).toDouble(); }
+    int selectedPriceDecimals() const { return selected(WatchlistModel::PriceDecimalsRole).toInt(); }
+    bool selectedIsIndex() const { return selected(WatchlistModel::IsIndexRole).toBool(); }
+    bool selectedHasChange() const { return selected(WatchlistModel::HasChangeRole).toBool(); }
+    bool selectedSubscribed() const { return selected(WatchlistModel::SubscribedRole).toBool(); }
+    bool selectedHasQuote() const { return selected(WatchlistModel::HasValidQuoteRole).toBool(); }
+
+    int chartMode() const { return int(m_chartMode); }
+    QVector<omatick::CandleBar> currentCandles() const { return m_daily.value(m_selected); }
+    QVector<omatick::IntradayPoint> currentIntraday() const { return m_intraday.value(m_selected); }
+    quint64 chartRevision() const { return m_chartRevision; }
+
+    int connectionState() const { return int(m_state); }
+    QString statusMessage() const;
+    QStringList quotePackages() const { return m_quotePackages; }
+    QString errorMessage() const { return m_storageError.isEmpty() ? m_error : m_storageError; }
+
+    QVariantList searchCandidates() const { return m_candidates; }
+    QString searchHint() const { return m_hint; }
+
+    Q_INVOKABLE void start();
+    Q_INVOKABLE void selectSymbol(const QString &symbol);
+    Q_INVOKABLE void selectNext() { selectOffset(1); }
+    Q_INVOKABLE void selectPrevious() { selectOffset(-1); }
+    Q_INVOKABLE void toggleChartMode();
+    Q_INVOKABLE void setChartMode(int mode);
+    // Finds the input in the watchlist by code or name, and looks it up as a
+    // symbol. Looked-up candidates come first; searchHint is empty once the
+    // candidates are the answer.
+    Q_INVOKABLE void querySymbolInput(const QString &input);
+    // Adds a symbol once the source confirms it exists, and selects it. Input
+    // that fits two symbols is looked up instead, for the user to choose.
+    Q_INVOKABLE void addAndSelectSymbol(const QString &input);
+    Q_INVOKABLE void removeSymbol(const QString &symbol);
+    Q_INVOKABLE void retryConnection();
+    Q_INVOKABLE void setWindowState(bool visible, bool active);
+    // Keeps the window state current. QML can't do this itself: on a hidden
+    // workspace a window stays visible, and only stops being exposed.
+    Q_INVOKABLE void followWindow(QWindow *window);
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    // Texts made in C++, again after a language switch.
+    void retranslate();
+
+    void setDebounceInterval(int ms);
+    void setProbeIntervals(int idleMs, int timeoutMs);
+    // How long to wait before each further try; the last one repeats.
+    void setRetryDelays(const QList<int> &ms) { m_retryDelays = ms; }
 
 signals:
-    void countChanged();
+    void selectedSymbolChanged();
+    void selectedQuoteChanged();
+    void chartModeChanged();
+    void chartDataChanged();
+    void connectionStateChanged();
+    void errorMessageChanged();
+    void quotePackagesChanged();
+    void searchChanged();
+    void symbolAdded(const QString &symbol);
 
 private:
-    int m_count = 0;
+    QVariant selected(WatchlistModel::Role role) const { return m_watchlist.value(m_selected, role); }
+    bool online() const;
+    void setState(omatick::ConnectionState state);
+    // The context is what failed, so the same thing succeeding clears it.
+    void setError(const QString &error, const QString &context = {});
+    void clearError(const QString &context);
+    void setStorageError(const QString &error);
+    int retryDelay(int tries) const { return m_retryDelays.at(std::min<qsizetype>(tries, m_retryDelays.size() - 1)); }
+    void showSearch(const QVariantList &found, const QString &hint);
+    void setSearch(const QVariantList &candidates, const QString &hint);
+
+    void loadWatchlist(const QString &legacyPath);
+    void saveWatchlist();
+    void selectOffset(int offset);
+    void addSymbol(const omatick::SymbolCandidate &found);
+    void lookUp();
+
+    void onSourceState(omatick::ConnectionState state, const QString &message);
+    void onQuotes(const QVector<omatick::QuoteSnapshot> &quotes);
+    void onPush(const omatick::QuoteSnapshot &push);
+    void onStaticInfo(const QVector<omatick::StaticSecurityInfo> &infos, quint64 request);
+    void onDailyCandles(const QString &symbol, const QVector<omatick::CandleBar> &bars);
+    void onIntraday(const QString &symbol, const QVector<omatick::IntradayPoint> &points);
+    void onRequestFailed(const QString &context, const QString &message);
+
+    void subscribe(const QStringList &symbols);
+    void subscribeMissing();
+    void settleSubscriptions();
+    void onSubscribed(const QStringList &symbols);
+    void refreshStaleCloses();
+    void heardFromSource();
+    void scheduleProbe();
+    void probe();
+
+    void requestChart();
+    void reloadCharts();
+    bool claim(QHash<QString, qint64> &pending, const QString &symbol);
+    void fetchDaily(const QString &symbol);
+    bool fetchIntraday(const QString &symbol);
+    void updateDailyTail(const QString &symbol);
+    void updateIntradayTail(std::int64_t timestamp);
+    void chartChanged();
+    void showChart();
+
+    QPointer<QuoteSource> m_source;
+    QString m_dataDirectory;
+    WatchlistModel m_watchlist;
+    QString m_selected;
+    omatick::ConnectionState m_state = omatick::ConnectionState::Disconnected;
+    QString m_error;
+    QString m_errorContext;
+    QString m_storageError; // About the watchlist file, which no reply clears.
+    QStringList m_quotePackages;
+    QList<int> m_retryDelays{2000, 5000, 15000, 30000};
+
+    // Kept here because the SDK's own list still names symbols it has dropped.
+    QSet<QString> m_subscribed;
+    QSet<QString> m_subscribing; // Asked for and not answered yet.
+    QTimer m_resubscribe;
+    int m_subscribeTries = 0;
+    // Traded on a new day, and their previous close isn't known yet.
+    QSet<QString> m_staleClose;
+    QTimer m_refreshCloses;
+    int m_closeTries = 0;
+
+    omatick::ChartMode m_chartMode = omatick::ChartMode::Intraday;
+    QHash<QString, QVector<omatick::CandleBar>> m_daily;
+    QHash<QString, QVector<omatick::IntradayPoint>> m_intraday;
+    QHash<QString, qint64> m_dailyPending; // Asked when, on m_clock.
+    QHash<QString, qint64> m_intradayPending;
+    QHash<QString, qint64> m_dailyRefetched; // When, on m_clock.
+    std::int64_t m_intradayMinute = 0;       // The last minute asked for.
+    quint64 m_chartRevision = 0;
+    bool m_chartDirty = false;
+    QTimer m_chartFetch;   // Waits until the selection settles.
+    QTimer m_chartRefresh; // Limits how often pushes redraw the chart.
+    qint64 m_chartShown = 0;
+    QElapsedTimer m_clock;
+
+    QPointer<QWindow> m_window;
+    bool m_windowVisible = true;
+    bool m_windowActive = true;
+    QTimer m_idle;
+    QTimer m_probeTimeout;
+    int m_idleMs = 30000;
+    qint64 m_lastHeard = 0;
+
+    QVariantList m_candidates;
+    QString m_hint;
+    QVariantList m_matches; // The watchlist's own.
+    QStringList m_lookingUp;
+    QString m_adding; // The symbol to add once a lookup confirms it.
+    QTimer m_lookUp;
+    quint64 m_query = 0; // Tells the current lookup's reply from an older one's.
 };

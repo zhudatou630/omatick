@@ -1,0 +1,29 @@
+#pragma once
+
+#include <QCoreApplication>
+#include <QDate>
+#include <QStringList>
+
+#include "markettypes.h"
+
+// Turns what the user types into Longbridge symbols, such as 700.HK.
+class SymbolResolver {
+    Q_DECLARE_TR_FUNCTIONS(SymbolResolver)
+
+public:
+    struct Result {
+        QStringList symbols; // Two when the code exists in both Shanghai and Shenzhen.
+        QString error;       // Set when the input can't be a supported symbol.
+    };
+    static Result resolve(const QString &input);
+
+    // The old omatick's sh600519 as 600519.SH, or empty when it isn't one.
+    static QString convertLegacyWatchlistCode(const QString &legacy);
+
+    static omatick::Market market(const QString &symbol);
+    static QByteArray timeZoneId(const QString &symbol);
+    // How many decimals the exchange quotes a price with.
+    static int priceDecimals(const QString &symbol, double price);
+    // The day a Unix time falls on at the symbol's exchange.
+    static QDate exchangeDate(const QString &symbol, std::int64_t timestamp);
+};

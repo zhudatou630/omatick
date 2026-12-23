@@ -57,6 +57,8 @@ struct QuoteSnapshot {
     TradeSession extendedSession = TradeSession::Regular;
 
     bool hasValidQuote = false;
+
+    bool operator==(const QuoteSnapshot &) const = default;
 };
 
 struct StaticSecurityInfo {
@@ -76,6 +78,8 @@ struct CandleBar {
     double close = 0.0;
     std::int64_t volume = 0;
     double turnover = 0.0;
+
+    bool operator==(const CandleBar &) const = default;
 };
 
 struct IntradayPoint {

@@ -77,12 +77,12 @@
 ### Phase 0 — 关键假设实测（已完成）
 - 已完成 `FutuOpenD` 底噪剖析（`docs/phase0-report.md`）、Qt Quick 本机 Wayland 基线，以及 `Longbridge OpenAPI` 同台实测对比（`docs/phase0-longbridge-report.md`），正式拍板切至长桥单进程方案。
 
-### Phase 1 — 每日可用的最小单进程看盘闭环
+### Phase 1 — 每日可用的最小单进程看盘闭环（已完成）
 即使停在这一阶段，也已是全面超越旧 `omatick`、可替代日常看盘的实用工具：
 - 按 `omarchy-make-app` 规范搭建 `omatick` 项目骨架（升级 **C++20**，主题、圆角、字号、语言、键盘与 offscreen 测试），打通 Longbridge C++ 预编译库 CMake 集成与 RPATH。
-- 实现 `QuoteSource` 抽象 + `LongbridgeQuoteSource`（强制直连、异步回调安全切主线程、订阅/退订、基础信息、分时与日 K 拉取、连接/权限/缺失凭证状态反馈）。
-- 实现自选股本地原子持久化（`QSaveFile`）、精确代码输入添加与切换（智能识别 `700`/`00700`→`700.HK`、`600519`→`600519.SH`、`AAPL`→`AAPL.US`）、三地实时报价列表（含盘前/盘后/夜盘会话标记）。
-- 实现当前标的**分时图 + 日 K**（`QQuickPaintedItem` 4–5 Hz 行情合批 + 独立十字光标 HUD、单色/配色切换、成交量），落地三态刷新与 `FakeQuoteSource` 离线测试（驱动真实 `Main.qml` 零警告）；实测完整单进程 PSS 与盘中/隐藏 CPU，并补验美股常规盘。
+- 实现 `QuoteSource` 抽象 + `LongbridgeQuoteSource`（强制直连 `.cn` 网关、异步回调安全切主线程、订阅/退订、基础信息、分时与日 K 拉取、连接/权限/缺失凭证状态反馈）。
+- 实现自选股本地原子持久化（`QSaveFile` 写 `symbols.json` + 只读导入旧 `watchlist.json`，保护 500 上限）、精确代码输入添加与切换（智能识别 `700`/`00700`→`700.HK`、`600519`→`600519.SH`、`000xxx` 双候选、`AAPL`/`BRK.B`→`.US`、拦截北交所）、三地实时报价列表（含盘前/盘后/夜盘会话标记）。
+- 实现当前标的**分时图 + 日 K**（`QQuickPaintedItem` 5 Hz / 2 Hz / 隐藏三态刷新 + 独立十字光标 HUD、纯粹 Omarchy 主题单色极简美学、成交量），落地 `FakeQuoteSource` 离线测试（驱动真实 `Main.qml` 零警告，69 项单测全绿）；已在本机真实 Wayland 实测完整单进程 PSS 105.2 MB、盘中可见 0.95% CPU、隐藏 0.30% CPU / 16 唤醒/s / 0 重绘。
 
 ### Phase 2 — 核心看盘体验补齐
 - 接入多周期 K 线（1m / 5m / 15m / 60m / 日 / 周 / 月）、缩放/拖拽、常用 MA 均线、对数坐标（过滤非正前复权值）。

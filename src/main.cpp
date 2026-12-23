@@ -1,6 +1,8 @@
 // omatick — a light multi-market (A-share, US, HK) quote viewer.
 
 #include <cstdlib>
+#include <malloc.h>
+#include <memory>
 
 #include <QGuiApplication>
 #include <QIcon>
@@ -9,10 +11,14 @@
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
 
 #include "backend.h"
+#include "candlechartitem.h"
+#include "fakequotesource.h"
+#include "longbridgequotesource.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -22,7 +28,19 @@ int main(int argc, char *argv[]) {
     // because changing the environment isn't thread-safe.
     for (const char *name : {"http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"})
         unsetenv(name);
-    setenv("LONGBRIDGE_REGION", "cn", 0); // 0 keeps a region the user set.
+    // The SDK also loads a .env file from the working directory, which could
+    // bring a proxy back; this one wins over it.
+    setenv("no_proxy", "*", 1);
+    setenv("NO_PROXY", "*", 1);
+    setenv("LONGBRIDGE_REGION", "cn", 1);
+    // The SDK reads each of its settings under both names.
+    for (const char *name : {"LONGBRIDGE_HTTP_URL", "LONGPORT_HTTP_URL", "LONGBRIDGE_QUOTE_WS_URL", "LONGPORT_QUOTE_WS_URL",
+                             "LONGBRIDGE_LOG_PATH", "LONGPORT_LOG_PATH"})
+        unsetenv(name);
+
+    // The SDK starts a thread per core and glibc would give each its own heap,
+    // which measured 3 to 6 MB more for a process that is mostly idle.
+    mallopt(M_ARENA_MAX, 2);
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("omatick");
@@ -35,6 +53,7 @@ int main(int argc, char *argv[]) {
     app.setWindowIcon(QIcon::fromTheme("omatick", QIcon(":/omatick.svg")));
 
     QQuickStyle::setStyle("Material");
+    qmlRegisterType<CandleChartItem>("Omatick", 1, 0, "CandleChartItem");
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.
@@ -42,7 +61,19 @@ int main(int argc, char *argv[]) {
     app.installTranslator(&translator);
 
     Theme theme;
-    Backend backend;
+
+    // A screenshot shows made-up quotes, and with them the watchlist stays in
+    // memory, so neither the network nor the user's own list is touched.
+    // OMATICK_FAKE_SCENARIO is a FakeQuoteSource::Scenario by number.
+    const bool fake = qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT") || app.arguments().contains("--fake");
+    std::unique_ptr<QuoteSource> source;
+    if (fake)
+        source = std::make_unique<FakeQuoteSource>(FakeQuoteSource::Scenario(qEnvironmentVariableIntValue("OMATICK_FAKE_SCENARIO")));
+    else
+        source = std::make_unique<LongbridgeQuoteSource>();
+    Backend backend(source.get(),
+                    fake ? QString() : QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/omatick");
+    QObject::connect(&translator, &Translator::changed, &backend, &Backend::retranslate);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
@@ -52,6 +83,8 @@ int main(int argc, char *argv[]) {
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+    // Once the event loop runs, so the window never waits for the network.
+    QTimer::singleShot(0, &backend, &Backend::start);
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
