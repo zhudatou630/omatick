@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Omatick
+Comment=Watch A-share, US and Hong Kong quotes
+Exec=omatick
+Icon=omatick
+Terminal=false
+Categories=Utility;
+StartupWMClass=omatick
