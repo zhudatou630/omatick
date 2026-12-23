@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+build-*/
+CMakeUserPresets.json
+
+# IDE & editor files
+.vscode/
+.idea/
+.cache/
+compile_commands.json
+*.swp
+*.swo
+*~
+
+# Local runtime data & secrets
+*.db
+*.sqlite
+*.log
+FutuOpenD.xml
+*.rsa
+*.key
+*.pem
