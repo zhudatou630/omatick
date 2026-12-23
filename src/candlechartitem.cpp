@@ -85,6 +85,7 @@ void paintLine(QPainter *painter, const QVector<QPointF> &points) {
 
 CandleChartItem::CandleChartItem(QQuickItem *parent) : QQuickPaintedItem(parent) {
     setSmooth(false);
+    setOpaquePainting(true); // paint() fills the whole item, and every backgroundColor in use is opaque.
     const auto moved = [this] {
         ++m_layoutRevision;
         emit layoutChanged();

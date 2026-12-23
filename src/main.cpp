@@ -42,6 +42,10 @@ int main(int argc, char *argv[]) {
     // The SDK starts a thread per core and glibc would give each its own heap,
     // which measured 3 to 6 MB more for a process that is mostly idle.
     mallopt(M_ARENA_MAX, 2);
+    // Fix the mmap threshold so multi-megabyte buffers (chart backing images
+    // replaced on a tiled resize, the search catalog) munmap back to the OS
+    // instead of staying trapped in the render or main arena.
+    mallopt(M_MMAP_THRESHOLD, 1 << 20);
 
     QGuiApplication app(argc, argv);
     app.setApplicationName("omatick");
