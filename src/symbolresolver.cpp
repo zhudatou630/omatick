@@ -94,7 +94,10 @@ int SymbolResolver::priceDecimals(const QString &symbol, double price) {
 }
 
 QDateTime SymbolResolver::exchangeTime(const QString &symbol, std::int64_t timestamp) {
-    return QDateTime::fromSecsSinceEpoch(timestamp, QTimeZone(timeZoneId(symbol)));
+    // Making a zone from its name is most of the work, and each push asks twice.
+    static const QTimeZone newYork("America/New_York"), hongKong("Asia/Hong_Kong"), shanghai("Asia/Shanghai");
+    const Market where = market(symbol);
+    return QDateTime::fromSecsSinceEpoch(timestamp, where == Market::US ? newYork : where == Market::HK ? hongKong : shanghai);
 }
 
 QDate SymbolResolver::exchangeDate(const QString &symbol, std::int64_t timestamp) {

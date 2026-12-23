@@ -1075,6 +1075,7 @@ void Backend::setWindowState(bool visible, bool active) {
     const bool shown = visible && !m_windowVisible;
     m_windowVisible = visible;
     m_windowActive = active;
+    m_watchlist.setNotificationsPaused(!visible);
     if (!visible)
         m_chartRefresh.stop();
     else if (shown && m_chartDirty)

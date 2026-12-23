@@ -2299,6 +2299,124 @@ private slots:
         QCOMPARE(changes[0][1].toModelIndex().row(), 1);
     }
 
+    void onlyChangedRolesAreAnnounced() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.start();
+        QTRY_VERIFY(backend.selectedHasQuote() && backend.selectedSubscribed());
+        QSignalSpy changes(backend.watchlist(), &QAbstractItemModel::dataChanged);
+        QSignalSpy selected(&backend, &Backend::selectedQuoteChanged);
+
+        // No role shows these, but the quote has them.
+        QuoteSnapshot push = source.snapshot("700.HK");
+        push.volume += 100;
+        push.turnover += 100;
+        push.highPrice += 1;
+        ++push.timestamp;
+        source.emitPush(push);
+        QCOMPARE(backend.watchlist()->quote("700.HK").volume, push.volume);
+        QCOMPARE(backend.watchlist()->quote("700.HK").timestamp, push.timestamp);
+        QCOMPARE(changes.size(), 0);
+        QCOMPARE(selected.size(), 0);
+
+        push.lastPrice += 1;
+        source.emitPush(push);
+        QCOMPARE(changes.size(), 1);
+        QCOMPARE(selected.size(), 1);
+        QCOMPARE(changes[0][2].value<QList<int>>(),
+                 (QList<int>{WatchlistModel::LastPriceRole, WatchlistModel::ChangeRole, WatchlistModel::ChangePercentRole}));
+    }
+
+    void hiddenRowsAreAnnouncedOnceShown() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.start();
+        QTRY_VERIFY(backend.selectedHasQuote() && backend.selectedSubscribed());
+        QSignalSpy changes(backend.watchlist(), &QAbstractItemModel::dataChanged);
+        QSignalSpy selected(&backend, &Backend::selectedQuoteChanged);
+
+        backend.setWindowState(false, false);
+        QuoteSnapshot push = source.snapshot("700.HK");
+        for (int i = 0; i < 3; ++i) {
+            push.lastPrice += 1;
+            source.emitPush(push);
+        }
+        push.volume += 100; // Doesn't make it forget the price.
+        source.emitPush(push);
+        QCOMPARE(backend.selectedPrice(), push.lastPrice);
+        QCOMPARE(backend.watchlist()->quote("700.HK").volume, push.volume);
+        backend.retranslate();
+        QVERIFY(backend.watchlist()->move("700.HK", 1)); // What waits moves along.
+        QCOMPARE(changes.size(), 0);
+        QCOMPARE(selected.size(), 0);
+
+        backend.setWindowState(true, true);
+        QCOMPARE(changes.size(), 3); // The labels of all three rows.
+        QCOMPARE(selected.size(), 1);
+        QCOMPARE(changes[0][2].value<QList<int>>(), QList<int>{WatchlistModel::SessionLabelRole});
+        QCOMPARE(changes[1][0].toModelIndex().row(), 1);
+        QCOMPARE(changes[1][2].value<QList<int>>(),
+                 (QList<int>{WatchlistModel::LastPriceRole, WatchlistModel::ChangeRole, WatchlistModel::ChangePercentRole,
+                             WatchlistModel::SessionLabelRole}));
+        backend.setWindowState(true, false);
+        QCOMPARE(changes.size(), 3);
+    }
+
+    void slotsMayChangeTheRowsWhileResuming() {
+        const QStringList symbols{"A.US", "B.US", "C.US"};
+        for (const bool pauseAgain : {false, true}) {
+            WatchlistModel model;
+            for (const QString &symbol : symbols)
+                QVERIFY(model.append(symbol));
+            model.setNotificationsPaused(true);
+            model.setSubscribed(symbols, true);
+            QStringList announced;
+            connect(&model, &QAbstractItemModel::dataChanged, this, [&](const QModelIndex &at) {
+                announced << at.data(WatchlistModel::SymbolRole).toString();
+                if (announced.size() > 1)
+                    return;
+                if (pauseAgain)
+                    model.setNotificationsPaused(true);
+                else
+                    model.remove("A.US");
+            });
+            model.setNotificationsPaused(false);
+            if (pauseAgain) {
+                QCOMPARE(announced, QStringList{"A.US"});
+                model.setNotificationsPaused(false);
+            }
+            QCOMPARE(announced, symbols);
+        }
+    }
+
+    void rowsAreFoundAfterTheyMove() {
+        WatchlistModel model;
+        const auto matches = [&] {
+            const QStringList symbols = model.symbols();
+            for (int i = 0; i < symbols.size(); ++i)
+                if (model.indexOf(symbols[i]) != i || model.quote(symbols[i]).symbol != symbols[i])
+                    return false;
+            return symbols.size() == model.rowCount();
+        };
+        for (const char *symbol : {"A.US", "B.US", "C.US", "D.US", "E.US"})
+            QVERIFY(model.append(symbol));
+        QVERIFY(!model.append("C.US"));
+        QVERIFY(matches());
+        QVERIFY(model.move("B.US", 1));
+        QVERIFY(matches());
+        QVERIFY(model.move("E.US", -1));
+        QVERIFY(matches());
+        QVERIFY(model.move("A.US", 3));
+        QVERIFY(matches());
+        QCOMPARE(model.symbols(), (QStringList{"C.US", "B.US", "E.US", "A.US", "D.US"}));
+        QVERIFY(model.remove("B.US"));
+        QVERIFY(matches());
+        QCOMPARE(model.indexOf("B.US"), -1);
+        QVERIFY(model.append("B.US"));
+        QCOMPARE(model.indexOf("B.US"), 4);
+        QVERIFY(matches());
+    }
+
     void refusedSubscriptionIsShownAndTriedAgain() {
         FakeQuoteSource source;
         Backend backend(&source);

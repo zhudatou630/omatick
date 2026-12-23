@@ -1,5 +1,8 @@
 #include "watchlistmodel.h"
 
+#include <algorithm>
+#include <utility>
+
 #include "symbolresolver.h"
 
 using omatick::QuoteSnapshot;
@@ -11,6 +14,19 @@ bool sameDay(const QString &symbol, std::int64_t a, std::int64_t b) {
     return SymbolResolver::exchangeDate(symbol, a) == SymbolResolver::exchangeDate(symbol, b);
 }
 
+static_assert(WatchlistModel::SubscribedRole - WatchlistModel::SymbolRole < 32);
+constexpr quint32 roleBit(int role) {
+    return 1u << (role - WatchlistModel::SymbolRole);
+}
+
+QList<int> rolesFromMask(quint32 mask) {
+    QList<int> roles;
+    for (int role = WatchlistModel::SymbolRole; role <= WatchlistModel::SubscribedRole; ++role)
+        if (mask & roleBit(role))
+            roles << role;
+    return roles;
+}
+
 } // namespace
 
 int WatchlistModel::rowCount(const QModelIndex &parent) const {
@@ -20,7 +36,10 @@ int WatchlistModel::rowCount(const QModelIndex &parent) const {
 QVariant WatchlistModel::data(const QModelIndex &index, int role) const {
     if (!index.isValid() || index.row() >= m_rows.size())
         return {};
-    const Row &row = m_rows[index.row()];
+    return roleData(m_rows[index.row()], role);
+}
+
+QVariant WatchlistModel::roleData(const Row &row, int role) {
     const QuoteSnapshot &q = row.quote;
     const auto percent = [](double price, double base) { return base > 0 ? (price - base) / base * 100 : 0.0; };
     const bool comparable = q.hasValidQuote && q.prevClose > 0;
@@ -82,10 +101,12 @@ QStringList WatchlistModel::symbols() const {
 }
 
 int WatchlistModel::indexOf(const QString &symbol) const {
-    for (int i = 0; i < m_rows.size(); ++i)
-        if (m_rows[i].quote.symbol == symbol)
-            return i;
-    return -1;
+    return m_rowBySymbol.value(symbol, -1);
+}
+
+void WatchlistModel::reindex(int first, int last) {
+    for (int i = first; i <= last; ++i)
+        m_rowBySymbol[m_rows[i].quote.symbol] = i;
 }
 
 QuoteSnapshot WatchlistModel::quote(const QString &symbol) const {
@@ -104,6 +125,8 @@ bool WatchlistModel::append(const QString &symbol) {
     Row row;
     row.quote.symbol = symbol;
     m_rows << row;
+    m_dirtyRoles << 0;
+    m_rowBySymbol[symbol] = int(m_rows.size()) - 1;
     endInsertRows();
     return true;
 }
@@ -113,7 +136,10 @@ bool WatchlistModel::remove(const QString &symbol) {
     if (row < 0)
         return false;
     beginRemoveRows({}, row, row);
+    m_rowBySymbol.remove(m_rows[row].quote.symbol);
     m_rows.removeAt(row);
+    m_dirtyRoles.removeAt(row);
+    reindex(row, int(m_rows.size()) - 1);
     endRemoveRows();
     return true;
 }
@@ -126,6 +152,8 @@ bool WatchlistModel::move(const QString &symbol, int offset) {
     // Qt counts the destination before the row is taken out.
     beginMoveRows({}, from, from, {}, offset > 0 ? to + 1 : to);
     m_rows.move(from, to);
+    m_dirtyRoles.move(from, to);
+    reindex(std::min(from, to), std::max(from, to));
     endMoveRows();
     return true;
 }
@@ -223,13 +251,42 @@ void WatchlistModel::setSubscribed(const QStringList &symbols, bool subscribed) 
 }
 
 void WatchlistModel::retranslate() {
-    if (!m_rows.isEmpty())
+    if (m_notificationsPaused) {
+        for (quint32 &dirty : m_dirtyRoles)
+            dirty |= roleBit(SessionLabelRole);
+    } else if (!m_rows.isEmpty()) {
         emit dataChanged(index(0), index(int(m_rows.size()) - 1), {SessionLabelRole});
+    }
+}
+
+void WatchlistModel::setNotificationsPaused(bool paused) {
+    if (m_notificationsPaused == paused)
+        return;
+    m_notificationsPaused = paused;
+    if (paused)
+        return;
+    // From the top each time, as a slot may move or remove rows, or pause again.
+    while (!m_notificationsPaused) {
+        const auto it = std::find_if(m_dirtyRoles.cbegin(), m_dirtyRoles.cend(),
+                                     [](quint32 dirty) { return dirty != 0; });
+        if (it == m_dirtyRoles.cend())
+            break;
+        const int row = int(it - m_dirtyRoles.cbegin());
+        const quint32 dirty = std::exchange(m_dirtyRoles[row], 0);
+        emit dataChanged(index(row), index(row), rolesFromMask(dirty));
+    }
 }
 
 void WatchlistModel::update(int row, const Row &next) {
     if (m_rows[row] == next)
         return;
+    quint32 changed = 0;
+    for (int role = SymbolRole; role <= SubscribedRole; ++role)
+        if (roleData(m_rows[row], role) != roleData(next, role))
+            changed |= roleBit(role);
     m_rows[row] = next;
-    emit dataChanged(index(row), index(row));
+    if (m_notificationsPaused)
+        m_dirtyRoles[row] |= changed;
+    else if (changed) // Without roles the signal would mean all of them.
+        emit dataChanged(index(row), index(row), rolesFromMask(changed));
 }

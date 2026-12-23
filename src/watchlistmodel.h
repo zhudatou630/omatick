@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QHash>
 
 #include "markettypes.h"
 
@@ -56,6 +57,9 @@ public:
     void setSubscribed(const QStringList &symbols, bool subscribed);
     // The session labels, again after a language switch.
     void retranslate();
+    // Paused, while nobody sees the rows, they keep changing but dataChanged
+    // waits; resuming emits it once for each row that has changed since.
+    void setNotificationsPaused(bool paused);
 
 private:
     struct Row {
@@ -64,7 +68,13 @@ private:
         bool subscribed = false;
         bool operator==(const Row &) const = default;
     };
+    static QVariant roleData(const Row &row, int role);
     void update(int row, const Row &next);
+    // Brings the index up to date for the rows from first to last.
+    void reindex(int first, int last);
 
     QVector<Row> m_rows;
+    QVector<quint32> m_dirtyRoles; // For each row, what changed while paused, a bit per role.
+    QHash<QString, int> m_rowBySymbol;
+    bool m_notificationsPaused = false;
 };
