@@ -242,8 +242,8 @@ QColor over(const QColor &color, double alpha, const QColor &paper) {
 QString blurIn(const QImage &image, const QRect &area, const CandleChartItem &chart) {
     const QColor paper = chart.backgroundColor();
     const QList<QColor> palette{paper, chart.upColor(), chart.downColor(),
-                                over(chart.upColor(), 0.45, paper), over(chart.downColor(), 0.85, paper),
-                                over(chart.downColor(), 0.5, paper)};
+                                over(chart.upColor(), (chart.hollowRises() ? 44 : 64) / 255.0, paper),
+                                over(chart.downColor(), (chart.hollowRises() ? 92 : 138) / 255.0, paper)};
     for (int y = area.top(); y <= area.bottom(); ++y) {
         for (int x = area.left(); x <= area.right(); ++x) {
             const QColor pixel = image.pixelColor(x, y);
@@ -1778,6 +1778,36 @@ private slots:
         chart.zoomAt(932, 5);
         QCOMPARE(check("[0-9]{4}(-07)?"), QString());
         QVERIFY(textsOf(chart.timeTicks()).contains("2025-07"));
+    }
+
+    void volumeStaysBehindThePrices() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        auto bars = dailyBars(100);
+        // The lowest candle of all has the most volume, which reaches up to it.
+        bars[99] = {bars[99].timestamp, 84, 85, 80, 81, 1000000, 1};
+        for (bool hollow : {false, true}) {
+            chart.setHollowRises(hollow);
+            bars[99].close = hollow ? 84.5 : 81; // Rising, and so see-through, or falling.
+            chart.setCandles(bars);
+            const QImage image = render(chart);
+            const QVariantMap last = chart.inspectAt(1000);
+            const int x = int(last["snapX"].toDouble());
+            const double bottom = last["plotBottom"].toDouble();
+            QCOMPARE(bottom, 480.0); // Down to the time axis.
+            // Up to its top, a solid bar without an outline.
+            const QColor volume = image.pixelColor(x, int(bottom) - 1);
+            QVERIFY(volume != chart.backgroundColor());
+            for (int y = int(bottom - 0.2 * bottom); y < int(bottom); ++y)
+                if (image.pixelColor(x, y) != chart.downColor() && image.pixelColor(x, y) != chart.upColor())
+                    QCOMPARE(image.pixelColor(x, y), volume);
+            QCOMPARE(image.pixelColor(x - 2, int(bottom) - 1), volume);
+            QCOMPARE(image.pixelColor(x, int(bottom - 0.225 * bottom)) == volume, false);
+            // The prices end above the room left for it, and the wick is over it.
+            const double low = 0.83 * bottom;
+            QCOMPARE(image.pixelColor(x, int(low) - 2), hollow ? chart.upColor() : chart.downColor());
+        }
     }
 
     void chartKeepsItsPlace() {

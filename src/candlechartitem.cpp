@@ -23,7 +23,11 @@ namespace {
 constexpr double MinimumStep = 3;
 constexpr double MaximumStep = 32;
 constexpr double DefaultStep = 8;
-constexpr double PaneGap = 6;
+// Volume stands behind the prices, at the foot of the same pane. The room the
+// prices leave there keeps all but the tallest of its bars clear of them.
+constexpr double VolumeShare = 0.21;
+constexpr double RoomAbove = 0.055;
+constexpr double RoomBelow = 0.17;
 constexpr double MinimumPane = 8;
 // Older candles are asked for while this many are still to the left.
 constexpr qsizetype OlderMargin = 20;
@@ -208,13 +212,12 @@ CandleChartItem::Layout CandleChartItem::layout() const {
     // The margins fit the default 11 px labels and grow with larger ones.
     const double textScale = std::max(1.0, m_labelPixelSize / 11.0) * m_pixelRatio;
     const double plotWidth = std::floor(width() * m_pixelRatio + 0.001) - std::round(68 * textScale);
-    const double gap = std::round(PaneGap * m_pixelRatio);
-    const double plotHeight = std::floor(height() * m_pixelRatio + 0.001) - std::round(20 * textScale) - gap;
-    const double priceHeight = std::round(plotHeight * 0.81);
-    if (!(plotWidth >= MinimumPane) || !(plotHeight - priceHeight >= 1))
+    const double plotHeight = std::floor(height() * m_pixelRatio + 0.001) - std::round(20 * textScale);
+    const double volumeHeight = std::round(plotHeight * VolumeShare);
+    if (!(plotWidth >= MinimumPane) || !(volumeHeight >= 1))
         return result;
-    result.price = QRectF(0, 0, plotWidth, priceHeight);
-    result.volume = QRectF(0, priceHeight + gap, plotWidth, plotHeight - priceHeight);
+    result.price = QRectF(0, 0, plotWidth, plotHeight);
+    result.volume = QRectF(0, plotHeight - volumeHeight, plotWidth, volumeHeight);
     result.line = std::max(1, qRound(m_pixelRatio));
 
     double low = std::numeric_limits<double>::max();
@@ -262,9 +265,14 @@ CandleChartItem::Layout CandleChartItem::layout() const {
         return result;
 
     // A flat day still needs a range to divide by.
-    const double padding = high > low ? (high - low) * 0.05 : result.log ? 0.01 : std::max(std::abs(high) * 0.01, 0.01);
-    result.low = low - padding;
-    result.high = high + padding;
+    if (!(high > low)) {
+        const double some = result.log ? 0.01 : std::max(std::abs(high) * 0.01, 0.01);
+        low -= some;
+        high += some;
+    }
+    const double range = (high - low) / (1 - RoomAbove - RoomBelow);
+    result.low = low - range * RoomBelow;
+    result.high = high + range * RoomAbove;
     return result;
 }
 
@@ -515,19 +523,16 @@ void CandleChartItem::paint(QPainter *painter) {
 void CandleChartItem::paintCandles(QPainter *painter, const Layout &area) const {
     painter->setRenderHint(QPainter::Antialiasing, false);
     const double largest = largestVolume(m_bars, area.first, area.count);
-    // The dark falling color needs more of itself to show as volume.
-    const QColor fallenVolume = faded(m_downColor, m_hollowRises ? 0.5 : 0.85);
-    const QColor risenVolume = m_hollowRises ? m_upColor : faded(m_upColor, 0.45);
+    // All of the volume first, so that no candle is ever behind any of it.
+    const QColor risenVolume = faded(m_upColor, (m_hollowRises ? 44 : 64) / 255.0);
+    const QColor fallenVolume = faded(m_downColor, (m_hollowRises ? 92 : 138) / 255.0);
+    for (qsizetype i = area.first; i < area.first + area.count; ++i)
+        painter->fillRect(volumeBar(area.volume, area.barLeft(i), area.body, m_bars[i].volume, largest, area.line),
+                          m_bars[i].close >= m_bars[i].open ? risenVolume : fallenVolume);
     for (qsizetype i = area.first; i < area.first + area.count; ++i) {
         const CandleBar &bar = m_bars[i];
         const bool up = bar.close >= bar.open;
-        const bool hollow = up && m_hollowRises;
         const double left = area.barLeft(i);
-        const QRectF volume = volumeBar(area.volume, left, area.body, bar.volume, largest, area.line);
-        if (hollow)
-            paintFrame(painter, volume, area.line, risenVolume, m_backgroundColor);
-        else
-            painter->fillRect(volume, up ? risenVolume : fallenVolume);
         if (!drawable(bar, area.log))
             continue;
 
@@ -539,7 +544,7 @@ void CandleChartItem::paintCandles(QPainter *painter, const Layout &area) const 
         const double low = std::max(bottom, std::round(area.y(bar.low)));
         painter->fillRect(QRectF(wick, high, area.line, low - high), color);
         const QRectF body(left, top, area.body, bottom - top);
-        if (hollow)
+        if (up && m_hollowRises)
             paintFrame(painter, body, area.line, color, m_backgroundColor);
         else
             painter->fillRect(body, color);
@@ -553,7 +558,7 @@ void CandleChartItem::paintIntraday(QPainter *painter, const Layout &area) const
     for (qsizetype i = 0; i < area.count; ++i)
         painter->fillRect(volumeBar(area.volume, std::round(center(area, i) - barWidth / 2), barWidth, m_points[i].volume,
                                     largest, area.line),
-                          faded(m_foregroundColor, 0.3));
+                          faded(m_upColor, (m_hollowRises ? 58 : 68) / 255.0));
 
     if (m_prevClose > 0) {
         const double y = std::floor(area.y(m_prevClose)) + area.line / 2.0;
@@ -623,16 +628,19 @@ void CandleChartItem::paintLabels(QPainter *painter, const Layout &area) const {
     const double atLast = area.log && last <= 0 ? plotBottom : area.y(last) / m_pixelRatio;
     const double lastY = std::clamp(atLast, labelHeight / 2, std::max(labelHeight / 2, plotBottom - labelHeight / 2));
 
-    // Five prices, the middle one being prevClose on the intraday chart. Those
+    // Five prices down the whole pane. Those
     // crowding the last price, or that round to the one before, are left out.
     const double clearance = std::max(16.0, labelHeight + 4);
+    // The room below a cheap share's prices may reach under zero, which has none.
+    const bool positive = area.low + RoomBelow * (area.high - area.low) > 0;
     painter->setPen(m_mutedColor);
     QString previous;
     double previousY = -labelHeight;
     for (double at : {0.1, 0.3, 0.5, 0.7, 0.9}) {
         const double y = at * plotBottom;
-        const QString text = QLocale().toString(area.priceAt(at * area.price.bottom()), 'f', m_priceDecimals);
-        if (text == previous || std::abs(y - lastY) < clearance || y - previousY < labelHeight)
+        const double price = area.priceAt(at * area.price.bottom());
+        const QString text = QLocale().toString(price, 'f', m_priceDecimals);
+        if ((positive && !area.log && price <= 0) || text == previous || std::abs(y - lastY) < clearance || y - previousY < labelHeight)
             continue;
         painter->drawText(QRectF(left, y - labelHeight / 2, labelWidth, labelHeight), Qt::AlignCenter, text);
         previous = text;
