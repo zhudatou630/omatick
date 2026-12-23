@@ -241,7 +241,7 @@ QColor over(const QColor &color, double alpha, const QColor &paper) {
 // to be equally wide. The area is of the price and volume panes, in pixels.
 QString blurIn(const QImage &image, const QRect &area, const CandleChartItem &chart) {
     const QColor paper = chart.backgroundColor();
-    const int step = std::max(1, qRound(chart.barStep() * chart.pixelRatio()));
+    const int step = std::max(2, qRound(chart.barStep() * chart.pixelRatio()));
     const double densityFade = step <= 2 ? 0.55 : step <= 4 ? 0.75 : 1.0;
     QList<QColor> palette{paper, chart.upColor(), chart.downColor(),
                           over(chart.upColor(), (chart.hollowRises() ? 44 : 64) / 255.0 * densityFade, paper),
@@ -1672,6 +1672,16 @@ private slots:
             }
         }
         QVERIFY(sawUp && sawDown);
+        // Zooming back in from all the way out shows at once.
+        const auto visible = [&] { return chart.inspectAt(1000)["index"].toInt() - chart.inspectAt(0)["index"].toInt() + 1; };
+        for (double ratio : {1.6, 1.0}) {
+            chart.setPixelRatio(ratio);
+            chart.resetView();
+            chart.zoomAt(500, -50.0);
+            const int out = visible();
+            chart.zoomAt(500, 2.0);
+            QVERIFY2(visible() < out, qPrintable(QString("%1x: %2 of %3").arg(ratio).arg(visible()).arg(out)));
+        }
     }
 
     void timeAxisStartsDaysAndHours() {
@@ -1704,7 +1714,7 @@ private slots:
                         const auto time = QDateTime::fromSecsSinceEpoch(bars[tick.index].timestamp, hongKong);
                         QCOMPARE(tick.text.contains('-'), time.time() == QTime(9, 30));
                     }
-                    const double moved = (chart.rightOffset() - offset) * std::max(1, qRound(chart.barStep()));
+                    const double moved = (chart.rightOffset() - offset) * std::max(2, qRound(chart.barStep()));
                     for (auto tick = before.cbegin(); tick != before.cend(); ++tick)
                         if (tick.value() + moved < 860)
                             QVERIFY(now.contains(tick.key()));

@@ -130,7 +130,9 @@ void CandleChartItem::zoomAt(qreal x, qreal steps) {
     if (!candles() || area.count == 0 || !std::isfinite(x) || !std::isfinite(steps))
         return;
     const double fromRight = area.price.right() - std::clamp(x * m_pixelRatio, 0.0, area.price.right());
-    m_barStep = std::clamp(m_barStep * std::pow(1.15, steps), MinimumStep, MaximumStep);
+    // Candles are never drawn narrower than 2 device pixels; going below would only make zooming back in lag.
+    const double minStep = std::max(MinimumStep, 2.0 / m_pixelRatio);
+    m_barStep = std::clamp(m_barStep * std::pow(1.15, steps), minStep, MaximumStep);
     // The rounded steps are what is on screen, so the anchor goes by them.
     m_rightOffset = std::clamp(m_rightOffset, 0.0, double(m_bars.size()));
     m_rightOffset += fromRight / area.step - fromRight / layout().step;
