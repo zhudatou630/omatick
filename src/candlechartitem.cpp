@@ -20,7 +20,7 @@ using omatick::IntradayPoint;
 
 namespace {
 
-constexpr double MinimumStep = 3;
+constexpr double MinimumStep = 1.0;
 constexpr double MaximumStep = 32;
 constexpr double DefaultStep = 8;
 // Volume stands behind the prices, at the foot of the same pane. The room the
@@ -35,6 +35,11 @@ constexpr qsizetype OlderMargin = 20;
 QColor faded(QColor color, double alpha) {
     color.setAlphaF(float(color.alphaF() * alpha));
     return color;
+}
+
+QColor blended(const QColor &color, double alpha, const QColor &paper) {
+    const auto mix = [&](int a, int b) { return qRound(a * alpha + b * (1.0 - alpha)); };
+    return QColor(mix(color.red(), paper.red()), mix(color.green(), paper.green()), mix(color.blue(), paper.blue()));
 }
 
 double finiteOrZero(double value) {
@@ -218,7 +223,7 @@ CandleChartItem::Layout CandleChartItem::layout() const {
         return result;
     result.price = QRectF(0, 0, plotWidth, plotHeight);
     result.volume = QRectF(0, plotHeight - volumeHeight, plotWidth, volumeHeight);
-    result.line = std::max(1, qRound(m_pixelRatio));
+    result.line = candles() ? 1 : std::max(1, qRound(m_pixelRatio));
 
     double low = std::numeric_limits<double>::max();
     double high = std::numeric_limits<double>::lowest();
@@ -229,10 +234,21 @@ CandleChartItem::Layout CandleChartItem::layout() const {
 
     if (candles()) {
         const int step = std::max(2, qRound(m_barStep * m_pixelRatio));
-        // As odd or even as the wick, or that couldn't be in the middle.
-        int body = std::max(result.line, qRound(step * 0.64));
-        if ((body - result.line) % 2 != 0)
-            body += body + 1 < step ? 1 : -1;
+        // Hairline 1 px wicks and outlines let bodies stay odd, centered, and
+        // airy when zoomed out to several years on high-DPI displays.
+        int body = 1;
+        if (step <= 3) {
+            body = 1;
+        } else if (step <= 5) {
+            body = 3;
+        } else {
+            body = std::max(3, qRound(step * 0.64));
+            if (body % 2 == 0)
+                body += body + 1 <= step - 2 ? 1 : -1;
+            body = std::clamp(body, 3, std::max(3, step - 2));
+            if (body % 2 == 0)
+                --body;
+        }
         const qsizetype fit = qsizetype(plotWidth) / step;
         const qsizetype offset = std::clamp<qsizetype>(rightOffset(), 0, std::max<qsizetype>(0, m_bars.size() - fit));
         result.step = step;
@@ -523,12 +539,19 @@ void CandleChartItem::paint(QPainter *painter) {
 void CandleChartItem::paintCandles(QPainter *painter, const Layout &area) const {
     painter->setRenderHint(QPainter::Antialiasing, false);
     const double largest = largestVolume(m_bars, area.first, area.count);
+    // Lighten dense zoomed-out volume bars so hundreds of them do not clump visually.
+    const double densityFade = area.step <= 2 ? 0.55 : area.step <= 4 ? 0.75 : 1.0;
     // All of the volume first, so that no candle is ever behind any of it.
-    const QColor risenVolume = faded(m_upColor, (m_hollowRises ? 44 : 64) / 255.0);
-    const QColor fallenVolume = faded(m_downColor, (m_hollowRises ? 92 : 138) / 255.0);
+    const QColor risenVolume = faded(m_upColor, (m_hollowRises ? 44 : 64) / 255.0 * densityFade);
+    const QColor fallenVolume = faded(m_downColor, (m_hollowRises ? 92 : 138) / 255.0 * densityFade);
     for (qsizetype i = area.first; i < area.first + area.count; ++i)
         painter->fillRect(volumeBar(area.volume, area.barLeft(i), area.body, m_bars[i].volume, largest, area.line),
                           m_bars[i].close >= m_bars[i].open ? risenVolume : fallenVolume);
+
+    const bool hairline = area.body == 1;
+    // When zoomed out to 1 px wide, hollow light rises cannot show a white interior;
+    // draw them as an opaque mid-tone hairline so dense multi-year charts stay airy.
+    const QColor upColor = (hairline && m_hollowRises) ? blended(m_upColor, 0.52, m_backgroundColor) : m_upColor;
     for (qsizetype i = area.first; i < area.first + area.count; ++i) {
         const CandleBar &bar = m_bars[i];
         const bool up = bar.close >= bar.open;
@@ -536,13 +559,15 @@ void CandleChartItem::paintCandles(QPainter *painter, const Layout &area) const 
         if (!drawable(bar, area.log))
             continue;
 
-        const QColor color = up ? m_upColor : m_downColor;
+        const QColor color = up ? upColor : m_downColor;
         const double wick = left + (area.body - area.line) / 2;
         const double top = std::round(area.y(std::max(bar.open, bar.close)));
         const double bottom = std::max(top + area.line, std::round(area.y(std::min(bar.open, bar.close))));
         const double high = std::min(top, std::round(area.y(bar.high)));
         const double low = std::max(bottom, std::round(area.y(bar.low)));
         painter->fillRect(QRectF(wick, high, area.line, low - high), color);
+        if (hairline)
+            continue;
         const QRectF body(left, top, area.body, bottom - top);
         if (up && m_hollowRises)
             paintFrame(painter, body, area.line, color, m_backgroundColor);

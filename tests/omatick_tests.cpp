@@ -241,9 +241,13 @@ QColor over(const QColor &color, double alpha, const QColor &paper) {
 // to be equally wide. The area is of the price and volume panes, in pixels.
 QString blurIn(const QImage &image, const QRect &area, const CandleChartItem &chart) {
     const QColor paper = chart.backgroundColor();
-    const QList<QColor> palette{paper, chart.upColor(), chart.downColor(),
-                                over(chart.upColor(), (chart.hollowRises() ? 44 : 64) / 255.0, paper),
-                                over(chart.downColor(), (chart.hollowRises() ? 92 : 138) / 255.0, paper)};
+    const int step = std::max(1, qRound(chart.barStep() * chart.pixelRatio()));
+    const double densityFade = step <= 2 ? 0.55 : step <= 4 ? 0.75 : 1.0;
+    QList<QColor> palette{paper, chart.upColor(), chart.downColor(),
+                          over(chart.upColor(), (chart.hollowRises() ? 44 : 64) / 255.0 * densityFade, paper),
+                          over(chart.downColor(), (chart.hollowRises() ? 92 : 138) / 255.0 * densityFade, paper)};
+    if (step <= 3 && chart.hollowRises())
+        palette << over(chart.upColor(), 0.52, paper);
     for (int y = area.top(); y <= area.bottom(); ++y) {
         for (int x = area.left(); x <= area.right(); ++x) {
             const QColor pixel = image.pixelColor(x, y);
@@ -1633,7 +1637,7 @@ private slots:
                 chart.setBackgroundColor(hollow ? "#FFFFFF" : "#131313");
                 chart.setUpColor(hollow ? "#2F2F2F" : "#B5B5B5");
                 chart.setDownColor(hollow ? "#2F2F2F" : "#28579C");
-                for (double zoom : {0.0, 3.0, -4.0, 9.0}) {
+                for (double zoom : {0.0, 3.0, -4.0, -14.0, 9.0}) {
                     chart.resetView();
                     chart.zoomAt(500, zoom);
                     const QString blur = blurIn(render(chart), panes(chart, {0, 0}), chart);
@@ -1641,6 +1645,33 @@ private slots:
                 }
             }
         }
+        // Zooming all the way out at 1.6x fits over 700 bars with 1 px hairlines and
+        // distinct rising/falling shades in light mode.
+        chart.setPixelRatio(1.6);
+        chart.setHollowRises(true);
+        chart.setBackgroundColor("#FFFFFF");
+        chart.setUpColor("#2F2F2F");
+        chart.setDownColor("#2F2F2F");
+        chart.resetView();
+        chart.zoomAt(500, -25.0);
+        const int firstIdx = chart.inspectAt(0)["index"].toInt();
+        const int lastIdx = chart.inspectAt(1000)["index"].toInt();
+        QVERIFY2(lastIdx - firstIdx + 1 >= 700, qPrintable(QString("visible=%1").arg(lastIdx - firstIdx + 1)));
+        const QImage zoomed = render(chart);
+        QVERIFY(blurIn(zoomed, panes(chart, {0, 0}), chart).isEmpty());
+        const QColor lightHairline = over(QColor("#2F2F2F"), 0.52, QColor("#FFFFFF"));
+        bool sawUp = false, sawDown = false;
+        const QRect box = panes(chart, {0, 0});
+        for (int y = box.top(); y <= box.bottom() && !(sawUp && sawDown); ++y) {
+            for (int x = box.left(); x <= box.right(); ++x) {
+                const QColor c = zoomed.pixelColor(x, y);
+                if (c == lightHairline)
+                    sawUp = true;
+                else if (c == QColor("#2F2F2F"))
+                    sawDown = true;
+            }
+        }
+        QVERIFY(sawUp && sawDown);
     }
 
     void timeAxisStartsDaysAndHours() {
@@ -1673,7 +1704,7 @@ private slots:
                         const auto time = QDateTime::fromSecsSinceEpoch(bars[tick.index].timestamp, hongKong);
                         QCOMPARE(tick.text.contains('-'), time.time() == QTime(9, 30));
                     }
-                    const double moved = (chart.rightOffset() - offset) * std::max(2, qRound(chart.barStep()));
+                    const double moved = (chart.rightOffset() - offset) * std::max(1, qRound(chart.barStep()));
                     for (auto tick = before.cbegin(); tick != before.cend(); ++tick)
                         if (tick.value() + moved < 860)
                             QVERIFY(now.contains(tick.key()));
