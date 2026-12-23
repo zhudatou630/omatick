@@ -17,6 +17,6 @@
 
 ## 工程红线
 
-- **遵循 Omarchy 原生规范**：基于 `omarchy-make-app` 标准骨架（C++20 + Qt 6 / Qt Quick + CMake 单二进制），主题/圆角/字号/语言实时联动，保持 `bin/test` 绿灯并通过 `qmllint` 与 `omarchy agent look app` 检查。
-- **数据驱动决策**：性能优化（如升级 `QSGGeometryNode`、切 Protobuf、加本地落盘缓存）以实测数据为前提，不提前过度设计。
-- **禁止泄露敏感信息**：不将账号、密码、Token、本地 OpenD 凭证或个人日志提交到仓库。
+- **遵循 Omarchy 原生规范**：基于 `omarchy-make-app` 标准骨架（C++20 + Qt 6 / Qt Quick + CMake），主题/圆角/字号/语言实时联动，保持 `bin/test` 绿灯并通过 `qmllint` 与 `omarchy agent look app` 检查。
+- **数据驱动决策**：性能优化（如升级 `QSGGeometryNode`、加本地落盘缓存）以实测数据为前提，不提前过度设计。
+- **禁止泄露敏感信息**：不将账号、密码、App Secret、Access Token 或个人日志提交到仓库或输出到日志。

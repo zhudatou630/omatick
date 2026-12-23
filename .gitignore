@@ -16,7 +16,12 @@ compile_commands.json
 *.db
 *.sqlite
 *.log
+*.env
 FutuOpenD.xml
 *.rsa
 *.key
 *.pem
+
+# Downloaded prebuilt SDKs
+third_party/
+sdk/
