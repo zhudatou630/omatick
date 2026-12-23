@@ -26,4 +26,11 @@ bool splice(QVector<omatick::CandleBar> &bars, const QVector<omatick::CandleBar>
 // and false, changing nothing, means it isn't the same any more.
 bool prepend(QVector<omatick::CandleBar> &bars, QVector<omatick::CandleBar> older);
 
+// For showing only: Longbridge gives the closing auction of the mainland (15:00)
+// and Hong Kong (16:00) a minute bar of its own, which here joins the bar before
+// it, as other software shows it. What is loaded has to stay as the server sent
+// it, for splice() and prepend() to match.
+QVector<omatick::CandleBar> mergeClosingAuction(const QVector<omatick::CandleBar> &raw, omatick::Market market,
+                                                omatick::ChartPeriod period);
+
 } // namespace candles

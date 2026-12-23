@@ -699,6 +699,132 @@ private slots:
         QVERIFY(!candles::prepend(bars, {bar(-2, 8), bar(-1, 4)}));
     }
 
+    void closingAuctionJoinsTheBarBefore() {
+        // Bars at these times of 2026-12-<day>, in UTC+8, each with prices of its own.
+        const auto bars = [](int day, const QStringList &times) {
+            QVector<CandleBar> all;
+            for (const QString &time : times) {
+                const double price = 100 + all.size();
+                all << CandleBar{QDateTime::fromString(QString("2026-12-%1T%2:00+08:00").arg(day).arg(time), Qt::ISODate).toSecsSinceEpoch(),
+                                 price, price + 2, price - 2, price + 1, 10 + all.size(), 1000.0 + double(all.size())};
+            }
+            return all;
+        };
+        using P = ChartPeriod;
+        const auto merged = [](const QVector<CandleBar> &raw, Market market, P period) {
+            return candles::mergeClosingAuction(raw, market, period);
+        };
+
+        const auto mainland = bars(22, {"09:30", "10:30", "13:00", "14:00", "15:00"});
+        for (Market market : {Market::SH, Market::SZ}) {
+            const auto shown = merged(mainland, market, P::Min60);
+            QCOMPARE(shown.size(), 4);
+            QCOMPARE(shown.first(3), mainland.first(3));
+            QCOMPARE(shown[3], (CandleBar{mainland[3].timestamp, 103, 106, 101, 105, 13 + 14, 1003 + 1004}));
+        }
+        // The auction may also set the day's low.
+        auto falling = mainland;
+        falling[4] = {falling[4].timestamp, 90, 90, 90, 90, 1, 1};
+        QCOMPARE(merged(falling, Market::SH, P::Min60).last(), (CandleBar{mainland[3].timestamp, 103, 105, 90, 90, 14, 1004}));
+        const auto fives = bars(22, {"14:50", "14:55", "15:00"});
+        QCOMPARE(merged(fives, Market::SZ, P::Min5).size(), 2);
+        QCOMPARE(merged(fives, Market::SZ, P::Min5).last().timestamp, fives[1].timestamp);
+        QCOMPARE(merged(fives, Market::SZ, P::Min15).size(), 2);
+
+        const auto hongKong = bars(22, {"09:30", "10:30", "11:30", "13:00", "14:00", "15:00", "16:00"});
+        const auto shown = merged(hongKong, Market::HK, P::Min60);
+        QCOMPARE(shown.size(), 6);
+        QCOMPARE(shown.last(), (CandleBar{hongKong[5].timestamp, 105, 108, 103, 107, 15 + 16, 1005 + 1006}));
+        // 15:00 is an hour like any other there, and a half day has no auction bar.
+        const auto halfDay = bars(24, {"09:30", "10:30", "11:30"});
+        QCOMPARE(merged(halfDay, Market::HK, P::Min60), halfDay);
+
+        // Nothing to merge in New York, nor in longer bars.
+        QCOMPARE(merged(hongKong, Market::US, P::Min60), hongKong);
+        for (P period : {P::Intraday, P::Day, P::Week, P::Month})
+            QCOMPARE(merged(mainland, Market::SH, period), mainland);
+
+        // An auction without a bar before it that day stays, whatever came the
+        // day before, and so does a slot nobody traded in.
+        QCOMPARE(merged({mainland[4]}, Market::SH, P::Min60), QVector<CandleBar>{mainland[4]});
+        const QVector<CandleBar> apart{bars(21, {"14:00"})[0], mainland[4]};
+        QCOMPARE(merged(apart, Market::SH, P::Min60), apart);
+        auto quiet = mainland;
+        quiet[1].volume = 0;
+        QCOMPARE(merged(quiet, Market::SH, P::Min60).size(), 4);
+        QCOMPARE(merged(quiet, Market::SH, P::Min60)[1], quiet[1]);
+        QVERIFY(merged({}, Market::SH, P::Min60).isEmpty());
+    }
+
+    void closingAuctionDoesNotMoveTheView() {
+        FakeQuoteSource source;
+        // 40 days of five bars each, the last one still without its auction. The
+        // newest 120, all a request gets, then start with an auction by itself.
+        auto &all = source.candles("600519.SH", ChartPeriod::Min60);
+        all.clear();
+        for (int day = 0; day < 40; ++day) {
+            const auto midnight = QDateTime(QDate(2026, 11, 14).addDays(day), QTime(0, 0), QTimeZone("Asia/Shanghai")).toSecsSinceEpoch();
+            for (double hour : {9.5, 10.5, 13.0, 14.0, 15.0}) {
+                const double price = 1400 + 5 * std::sin(double(all.size()));
+                all << CandleBar{midnight + std::int64_t(hour * 3600), price, price + 3, price - 3, price + 1, 100, 1e5};
+            }
+        }
+        CandleBar auction = all.takeLast();
+        auction.high = 1500;
+        auction.close = 1450;
+
+        Backend backend(&source);
+        backend.setCandleIntervals(20, 20);
+        backend.setChartPeriod(int(ChartPeriod::Min60));
+        backend.selectSymbol("600519.SH");
+        CandleChartItem chart;
+        chart.setSize({450, 500}); // Narrow enough not to ask for older bars yet.
+        chart.setBackend(&backend);
+        backend.start();
+        QTRY_COMPARE(backend.currentCandles().size(), 120);
+        QTRY_VERIFY(backend.selectedSubscribed());
+        chart.pan(150);
+        const int offset = chart.rightOffset();
+        QVERIFY(offset > 5);
+        const auto seen = [&](double x) {
+            const QVariantMap found = chart.inspectAt(x);
+            return std::tuple(found["timestamp"].toLongLong(), found["snapX"].toDouble(), found["close"].toDouble());
+        };
+        const auto before = seen(200);
+
+        // The auction arrives: the newest bar changes, and the view doesn't move.
+        all << auction;
+        QuoteSnapshot push = source.snapshot("600519.SH");
+        push.timestamp = auction.timestamp + 3;
+        push.lastPrice = auction.close;
+        QSignalSpy redraws(&backend, &Backend::chartDataChanged);
+        source.emitPush(push);
+        QTRY_COMPARE(backend.currentCandles().size(), 121);
+        QCOMPARE(backend.currentCandles().last(), auction); // The server's own.
+        QTRY_VERIFY(!redraws.isEmpty());
+        QCOMPARE(chart.rightOffset(), offset);
+        QCOMPARE(seen(200), before);
+
+        // Older bars come, and the first auction finds the day it belongs to.
+        const qint64 oldest = backend.currentCandles().first().timestamp;
+        QCOMPARE(oldest, all[79].timestamp);
+        QSignalSpy history(&source, &QuoteSource::historyCandlesReceived);
+        backend.loadOlderCandles();
+        QTRY_COMPARE(backend.currentCandles(), all);
+        QCOMPARE(history[0][2].toLongLong(), oldest);
+        QCOMPARE(chart.rightOffset(), offset);
+        QCOMPARE(seen(200), before);
+
+        // What is read out is what is drawn: four bars a day, the auction in the last.
+        chart.resetView();
+        const QVariantMap last = chart.inspectAt(450);
+        QCOMPARE(last["index"].toInt(), 159);
+        QCOMPARE(last["timestamp"].toLongLong(), all[198].timestamp);
+        QCOMPARE(last["high"].toDouble(), 1500.0);
+        QCOMPARE(last["close"].toDouble(), 1450.0);
+        QCOMPARE(last["volume"].toLongLong(), 200);
+    }
+
     void barsEndByTheExchangesCalendar() {
         const auto at = [](const char *time) { return QDateTime::fromString(time, Qt::ISODate).toSecsSinceEpoch(); };
         using P = ChartPeriod;

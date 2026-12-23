@@ -86,3 +86,31 @@ bool candles::prepend(QVector<CandleBar> &bars, QVector<CandleBar> older) {
     bars = older + bars;
     return true;
 }
+
+QVector<CandleBar> candles::mergeClosingAuction(const QVector<CandleBar> &raw, Market market, ChartPeriod period) {
+    const bool minutes = period == ChartPeriod::Min5 || period == ChartPeriod::Min15 || period == ChartPeriod::Min60;
+    const int hour = market == Market::SH || market == Market::SZ ? 15 : market == Market::HK ? 16 : 0;
+    if (!minutes || hour == 0)
+        return raw;
+    // Both exchanges are at UTC+8 all year, which spares a time zone lookup for
+    // each of thousands of bars on every redraw.
+    constexpr std::int64_t offset = 8 * 3600, day = 86400;
+    QVector<CandleBar> out;
+    out.reserve(raw.size());
+    for (const CandleBar &bar : raw) {
+        const std::int64_t local = bar.timestamp + offset;
+        const bool auction = local % day / 60 == hour * 60;
+        if (!auction || out.isEmpty() || out.last().timestamp >= bar.timestamp
+            || (out.last().timestamp + offset) / day != local / day) {
+            out << bar;
+            continue;
+        }
+        CandleBar &last = out.last();
+        last.high = std::max(last.high, bar.high);
+        last.low = std::min(last.low, bar.low);
+        last.close = bar.close;
+        last.volume += bar.volume;
+        last.turnover += bar.turnover;
+    }
+    return out;
+}

@@ -10,6 +10,7 @@
 #include <limits>
 #include <span>
 
+#include "candleseries.h"
 #include "symbolresolver.h"
 
 using omatick::CandleBar;
@@ -85,7 +86,7 @@ void CandleChartItem::readSecurity() {
     setTimeZoneId(QString::fromLatin1(SymbolResolver::timeZoneId(m_backend->selectedSymbol())));
 }
 
-// The vectors are shared with the backend, not copied.
+// Everything here sees the merged bars; the backend keeps the server's own.
 void CandleChartItem::readData() {
     const QString shown = m_backend->selectedSymbol() + ":" + QString::number(m_backend->chartPeriod());
     if (shown != m_shown) {
@@ -93,7 +94,8 @@ void CandleChartItem::readData() {
         m_bars.clear();
         m_rightOffset = 0;
     }
-    setCandles(m_backend->currentCandles());
+    setCandles(candles::mergeClosingAuction(m_backend->currentCandles(), SymbolResolver::market(m_backend->selectedSymbol()),
+                                            ChartPeriod(m_backend->chartPeriod())));
     setIntradayPoints(m_backend->currentIntraday());
     viewChanged();
 }
