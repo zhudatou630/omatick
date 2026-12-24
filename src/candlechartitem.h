@@ -119,7 +119,7 @@ public:
     // horizontal one only moves up and down.
     Q_INVOKABLE QVariantMap translateDrawing(bool horizontal, qint64 time1, double price1, qint64 time2, double price2, qreal dx, qreal dy) const;
 
-    // The view of the candles; the intraday chart always shows its whole day.
+    // The view of the candles; the intraday chart always has room for its whole day.
     // Zooming keeps what is under x in place, but never makes more room on the right.
     Q_INVOKABLE void zoomAt(qreal x, qreal steps);
     // Drags the chart by dx, to the right for older candles, and by dy unless the
@@ -290,6 +290,9 @@ private:
     void viewChanged();
     double roomBelow() const;
     double center(const Layout &layout, qsizetype index) const;
+    // The visible candle or point nearest to x, in device pixels.
+    qsizetype nearest(const Layout &layout, double x) const;
+    void layOutDay();
     // The candle of that time, or else the one before; -1 outside of the loaded ones.
     qsizetype indexAt(qint64 time) const;
     bool hasAverage(const omatick::IntradayPoint &point) const;
@@ -316,6 +319,7 @@ private:
     QVector<omatick::IndicatorOutput> m_indicators; // Of these bars.
     QVariantList m_indicatorLegend;
     QVector<omatick::IntradayPoint> m_points;
+    QVector<qint64> m_day; // The minutes across the intraday chart, also those still to come.
     omatick::ChartPeriod m_period = omatick::ChartPeriod::Intraday;
     QString m_shown; // The symbol and period the candles are of.
     int m_shownAdjust = 0; // The omatick::AdjustType they have.

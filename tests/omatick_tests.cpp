@@ -3762,9 +3762,56 @@ private slots:
         QCOMPARE(majorsOf(chart.timeTicks()), QStringList());
         chart.setSize({300, 200});
         QCOMPARE(crowded(chart), QString());
-        // A minute after the open there is still something to read.
+        // It is the same from the first minute on.
+        const QStringList narrow = textsOf(chart.timeTicks());
         chart.setIntradayPoints(points.mid(3, 1));
-        QCOMPARE(textsOf(chart.timeTicks()), QStringList{"09:33"});
+        QCOMPARE(textsOf(chart.timeTicks()), narrow);
+    }
+
+    void intradayPointsKeepTheirPlaces() {
+        struct Exchange { const char *zone; QTime lunch; int morning; int minutes; QTime last; };
+        for (const auto &[zone, lunch, morning, minutes, last] : {Exchange{"Asia/Shanghai", QTime(11, 30), 120, 241, QTime(15, 0)},
+                                                                 {"Asia/Hong_Kong", QTime(12, 0), 150, 331, QTime(16, 0)},
+                                                                 {"America/New_York", QTime(), 390, 390, QTime(15, 59)}}) {
+            const auto at = [&, zone = zone](const QTime &time) { return QDateTime(QDate(2026, 12, 23), time, QTimeZone(zone)).toSecsSinceEpoch(); };
+            QVector<IntradayPoint> all;
+            for (int i = 0; i < minutes; ++i)
+                all << IntradayPoint{(i < morning ? at(QTime(9, 30)) + i * 60 : at(QTime(13, 0)) + (i - morning) * 60), 100.0 + i % 7, 100, 1, 1};
+            QCOMPARE(all.last().timestamp, at(last));
+
+            CandleChartItem chart;
+            chart.setSize({1000, 500});
+            chart.setTimeZoneId(zone);
+            chart.setIntradayPoints(all);
+            const double width = chart.plotGeometry()["width"].toDouble();
+            const auto place = [&](int i) { return (i + 0.5) * width / minutes; };
+            const auto snapX = [&](double x) { return chart.inspectAt(x)["snapX"].toDouble(); };
+            const QStringList labels = textsOf(chart.timeTicks());
+            for (int count : {1, 20, morning, morning + 1, minutes}) {
+                count = std::min(count, minutes);
+                chart.setIntradayPoints(all.first(count));
+                QCOMPARE(textsOf(chart.timeTicks()), labels);
+                for (int i : {0, count / 2, count - 1}) {
+                    QCOMPARE(chart.inspectAt(place(i))["index"].toInt(), i);
+                    QVERIFY(std::abs(snapX(place(i)) - place(i)) < 1e-6);
+                    QCOMPARE(chart.pointAt(place(i), 100)["timestamp"].toLongLong(), all[i].timestamp);
+                }
+                // What is still to come reads as the last there is.
+                QCOMPARE(chart.inspectAt(width)["index"].toInt(), count - 1);
+                QVERIFY(!render(chart).isNull());
+            }
+            // A minute without a trade leaves its place, and a half day's close at noon has one.
+            QVector<IntradayPoint> gap = all.first(20);
+            gap.remove(5, 3);
+            chart.setIntradayPoints(gap);
+            QVERIFY(std::abs(snapX(place(8)) - place(8)) < 1e-6);
+            QCOMPARE(chart.inspectAt(place(6))["index"].toInt(), 4);
+            if (lunch.isValid()) {
+                chart.setIntradayPoints(all.first(morning) << IntradayPoint{at(lunch), 100, 100, 1, 1});
+                QCOMPARE(chart.inspectAt(width)["index"].toInt(), morning);
+                QVERIFY(std::abs(snapX(width) - place(morning)) < 1e-6);
+            }
+        }
     }
 
     void timeAxisStartsMonthsAndYears() {

@@ -407,9 +407,42 @@ void CandleChartItem::geometryChange(const QRectF &now, const QRectF &before) {
 void CandleChartItem::setIntradayPoints(const QVector<IntradayPoint> &points) {
     m_points = points;
     m_points.removeIf([](const IntradayPoint &point) { return !std::isfinite(point.price) || point.price <= 0; });
+    layOutDay();
     emit dataChanged();
     if (!candles())
         update();
+}
+
+// When the exchange with that clock trades; nothing where that isn't known.
+static QList<std::pair<QTime, QTime>> tradingHours(const QString &timeZoneId) {
+    if (timeZoneId == "Asia/Shanghai")
+        return {{QTime(9, 30), QTime(11, 30)}, {QTime(13, 0), QTime(15, 0)}};
+    if (timeZoneId == "Asia/Hong_Kong")
+        return {{QTime(9, 30), QTime(12, 0)}, {QTime(13, 0), QTime(16, 0)}};
+    if (timeZoneId == "America/New_York")
+        return {{QTime(9, 30), QTime(16, 0)}};
+    return {};
+}
+
+// Every minute the exchange trades on the day of the points, so that they keep
+// their places as more of them come. Where that isn't known they fill the width.
+// shortcut: half days, such as Christmas Eve, leave their afternoon empty; to
+// know them takes the exchange's calendar, which is QuoteContext::trading_days.
+void CandleChartItem::layOutDay() {
+    m_day.clear();
+    if (m_points.isEmpty())
+        return;
+    const QDate date = QDateTime::fromSecsSinceEpoch(m_points.first().timestamp, m_timeZone).date();
+    for (const auto &[open, close] : tradingHours(m_timeZoneId)) {
+        const qint64 end = QDateTime(date, close, m_timeZone).toSecsSinceEpoch();
+        for (qint64 minute = QDateTime(date, open, m_timeZone).toSecsSinceEpoch(); minute < end; minute += 60)
+            m_day << minute;
+    }
+    if (m_day.isEmpty())
+        for (const IntradayPoint &point : m_points)
+            m_day << point.timestamp;
+    else if (m_timeZoneId != "America/New_York")
+        m_day << m_day.last() + 60; // In Asia the closing auction has its own.
 }
 
 void CandleChartItem::setPeriod(int period) {
@@ -444,7 +477,11 @@ double CandleChartItem::roomBelow() const {
 void CandleChartItem::setTimeZoneId(const QString &id) {
     const QTimeZone zone(id.toUtf8());
     m_timeZone = zone.isValid() ? zone : QTimeZone::utc();
+    if (id == m_timeZoneId)
+        return;
     assign(m_timeZoneId, id, &CandleChartItem::timeZoneIdChanged);
+    layOutDay();
+    emit dataChanged();
 }
 
 // Longbridge's average for an index is in another unit than its price, so it is
@@ -510,10 +547,8 @@ CandleChartItem::Layout CandleChartItem::layout() const {
                 for (double value : {bar.open, bar.high, bar.low, bar.close})
                     include(result.log ? std::log(value) : value);
     } else {
-        // shortcut: the points fill the width, so a running session doesn't show
-        // how much of it is left; needs the trading hours of each market.
         result.count = m_points.size();
-        result.step = plotWidth / double(std::max(result.count, qsizetype(1)));
+        result.step = plotWidth / double(std::max(m_day.size(), qsizetype(1)));
         for (const IntradayPoint &point : m_points) {
             include(point.price);
             if (hasAverage(point))
@@ -542,7 +577,21 @@ CandleChartItem::Layout CandleChartItem::layout() const {
 }
 
 double CandleChartItem::center(const Layout &area, qsizetype index) const {
-    return candles() ? area.barLeft(index) + area.body / 2.0 : area.firstX + (double(index - area.first) + 0.5) * area.step;
+    if (candles())
+        return area.barLeft(index) + area.body / 2.0;
+    // A point outside of the hours goes to the next minute within them.
+    const auto minute = std::lower_bound(m_day.cbegin(), m_day.cend(), qint64(m_points[index].timestamp)) - m_day.cbegin();
+    return area.firstX + (double(std::min(minute, m_day.size() - 1)) + 0.5) * area.step;
+}
+
+qsizetype CandleChartItem::nearest(const Layout &area, double x) const {
+    const double slot = std::floor((x - area.firstX) / area.step);
+    if (candles())
+        return area.first + qsizetype(std::clamp(slot, 0.0, double(area.count - 1)));
+    const qint64 minute = m_day[qsizetype(std::clamp(slot, 0.0, double(m_day.size() - 1)))];
+    const auto after = std::upper_bound(m_points.cbegin(), m_points.cend(), minute,
+                                        [](qint64 time, const IntradayPoint &point) { return time < point.timestamp; });
+    return std::max<qsizetype>(after - m_points.cbegin() - 1, 0);
 }
 
 QString CandleChartItem::timeText(qint64 timestamp) const {
@@ -578,7 +627,10 @@ CandleChartItem::Mark CandleChartItem::markOf(qsizetype index, const QDateTime &
 
     switch (m_period) {
     case ChartPeriod::Intraday:
-        return mark(index == 0 || minute == 0 ? 3 : minute == 30 ? 2 : minute % 15 == 0 ? 1 : 0);
+        if (index == 0 || minute == 0)
+            return mark(3);
+        // Quarters come in all together or not at all.
+        return minute == 30 ? mark(2) : mark(minute % 15 == 0 ? 1 : 0, 15);
     case ChartPeriod::Min5:
     case ChartPeriod::Min15:
     case ChartPeriod::Min60: {
@@ -603,16 +655,16 @@ CandleChartItem::Mark CandleChartItem::markOf(qsizetype index, const QDateTime &
 }
 
 const QVector<CandleChartItem::Mark> &CandleChartItem::marks() const {
-    const auto mark = [this](const auto &entries) {
-        const std::tuple of(m_shown, int(m_period), m_timeZoneId, entries.size(), qint64(entries.isEmpty() ? 0 : entries.first().timestamp),
-                            qint64(entries.isEmpty() ? 0 : entries.last().timestamp));
+    const auto mark = [this](const auto &entries, const auto &timeOf) {
+        const std::tuple of(m_shown, int(m_period), m_timeZoneId, entries.size(), qint64(entries.isEmpty() ? 0 : timeOf(entries.first())),
+                            qint64(entries.isEmpty() ? 0 : timeOf(entries.last())));
         if (of == m_marksOf)
             return;
         m_marksOf = of;
         m_marks.clear();
         QDateTime before;
         for (qsizetype i = 0; i < entries.size(); ++i) {
-            const QDateTime time = QDateTime::fromSecsSinceEpoch(entries[i].timestamp, m_timeZone);
+            const QDateTime time = QDateTime::fromSecsSinceEpoch(timeOf(entries[i]), m_timeZone);
             if (const Mark found = markOf(i, time, before); found.weight > 0)
                 m_marks << found;
             before = time;
@@ -636,9 +688,9 @@ const QVector<CandleChartItem::Mark> &CandleChartItem::marks() const {
                 m.every = m.every > 0 ? std::min(m.every, half) : half; // Fewer candles are the stricter demand.
     };
     if (candles())
-        mark(m_bars);
+        mark(m_bars, [](const CandleBar &bar) { return bar.timestamp; });
     else
-        mark(m_points);
+        mark(m_day, [](qint64 minute) { return minute; });
     return m_marks;
 }
 
@@ -651,7 +703,9 @@ QVector<CandleChartItem::TimeTick> CandleChartItem::timeTicks() const {
     const QFontMetricsF metrics(labelFont());
     const QFontMetricsF boldMetrics(bold);
     const double plotRight = area.price.right() / m_pixelRatio;
-    const auto timestamp = [&](qsizetype index) { return candles() ? m_bars[index].timestamp : m_points[index].timestamp; };
+    // Of the candles, or of the day's minutes, whether they have a point yet or not.
+    const auto timestamp = [&](qsizetype index) { return candles() ? qint64(m_bars[index].timestamp) : m_day[index]; };
+    const auto middle = [&](qsizetype index) { return candles() ? center(area, index) : area.firstX + (double(index) + 0.5) * area.step; };
     const auto left = [&](double center, double width) { return center / m_pixelRatio - width / 2; };
 
     // From the middle of one label to the next, whatever they say. In device
@@ -681,7 +735,7 @@ QVector<CandleChartItem::TimeTick> CandleChartItem::timeTicks() const {
             const Mark &mark = weight == 9 ? all[all.size() - 1 - i] : all[i];
             if (mark.weight != weight || (weight == 8 && (mark.month - 1) % months != 0) || (mark.every > 0 && mark.every * area.step < pitch))
                 continue;
-            double at = center(area, mark.index);
+            double at = middle(mark.index);
             if (!candles()) // Which doesn't move, so its ends can be nudged into view.
                 at = std::clamp(at, inset, std::max(inset, area.price.right() - inset));
             const auto next = taken.lower_bound(at);
@@ -713,10 +767,10 @@ QVector<CandleChartItem::TimeTick> CandleChartItem::timeTicks() const {
         return ticks;
 
     // Too few candles for anything to begin: at least say where this is.
-    for (qsizetype index : {area.first, area.first + area.count - 1}) {
+    for (qsizetype index : {area.first, candles() ? area.first + area.count - 1 : m_day.size() - 1}) {
         const QString text = timeText(timestamp(index));
         const double width = std::ceil(metrics.horizontalAdvance(text));
-        const double from = std::clamp(left(center(area, index), width), 0.0, std::max(0.0, plotRight - width));
+        const double from = std::clamp(left(middle(index), width), 0.0, std::max(0.0, plotRight - width));
         if (width <= plotRight && (ticks.isEmpty() || from - ticks.last().left >= std::max(pitch / m_pixelRatio, width + 8)))
             ticks << TimeTick{index, text, from, width};
     }
@@ -728,8 +782,7 @@ QVariantMap CandleChartItem::inspectAt(qreal x) const {
     if (area.count == 0 || !std::isfinite(x))
         return {{"valid", false}};
 
-    const double offset = std::clamp(std::floor((x * m_pixelRatio - area.firstX) / area.step), 0.0, double(area.count - 1));
-    const qsizetype index = area.first + qsizetype(offset);
+    const qsizetype index = nearest(area, x * m_pixelRatio);
     CandleBar bar;
     double average = 0;
     double base = 0;
@@ -800,8 +853,7 @@ QVariantMap CandleChartItem::pointAt(qreal x, qreal y, bool magnet) const {
     double price = area.priceAt(y * m_pixelRatio);
     if (!std::isfinite(price) || (area.log && price <= 0))
         return {{"valid", false}};
-    const double offset = std::clamp(std::floor((x * m_pixelRatio - area.firstX) / area.step), 0.0, double(area.count - 1));
-    const qsizetype index = area.first + qsizetype(offset);
+    const qsizetype index = nearest(area, x * m_pixelRatio);
     const bool inPlot = area.price.contains(QPointF(x, y) * m_pixelRatio);
     const double pointerY = y * m_pixelRatio;
     bool snapped = false;
