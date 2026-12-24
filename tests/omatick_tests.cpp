@@ -183,8 +183,8 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
     return found;
 }
 
-QImage render(CandleChartItem &chart) {
-    QImage image((QSizeF(1000, 500) * chart.pixelRatio()).toSize(), QImage::Format_ARGB32_Premultiplied);
+QImage render(CandleChartItem &chart, QImage::Format format = QImage::Format_ARGB32_Premultiplied) {
+    QImage image((QSizeF(1000, 500) * chart.pixelRatio()).toSize(), format);
     image.setDevicePixelRatio(chart.pixelRatio());
     image.fill(Qt::transparent);
     QPainter painter(&image);
@@ -2284,6 +2284,51 @@ private slots:
         QCOMPARE(redraws.size(), 1);
     }
 
+    void theChartRestsBehindTheSearch() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setDebounceInterval(10);
+        backend.setChartPeriod(int(ChartPeriod::Day));
+        backend.start();
+        QTRY_COMPARE(backend.currentCandles().size(), 120);
+        // Seen once, so that coming back to it later brings nothing new.
+        backend.selectSymbol("AAPL.US");
+        QTRY_COMPARE(backend.currentCandles().size(), 120);
+        backend.selectSymbol("700.HK");
+        QTest::qWait(300);
+
+        QuoteSnapshot push = source.snapshot("700.HK");
+        const auto pushOne = [&] {
+            push.lastPrice += 0.01;
+            source.emitPush(push);
+        };
+        QSignalSpy redraws(&backend, &Backend::chartDataChanged);
+        pushOne(); // One that is still waiting to be drawn rests as well.
+        backend.openSearch();
+        const auto before = redraws.size();
+        for (int i = 0; i < 5; ++i) {
+            pushOne();
+            QTest::qWait(60);
+        }
+        QCOMPARE(redraws.size(), before);
+        QCOMPARE(backend.currentCandles().last().close, push.lastPrice);
+        backend.closeSearch();
+        QTRY_COMPARE(redraws.size(), before + 1);
+        QTest::qWait(300);
+        QCOMPARE(redraws.size(), before + 1);
+
+        // Another symbol is drawn at once, which leaves nothing to catch up on.
+        backend.openSearch();
+        pushOne();
+        redraws.clear();
+        backend.addAndSelectSymbol("AAPL.US");
+        QCOMPARE(backend.selectedSymbol(), QString("AAPL.US"));
+        QCOMPARE(redraws.size(), 1);
+        backend.closeSearch();
+        QTest::qWait(300);
+        QCOMPARE(redraws.size(), 1);
+    }
+
     void rowsChangeOneAtATime() {
         FakeQuoteSource source;
         Backend backend(&source);
@@ -3426,6 +3471,104 @@ private slots:
         chart.setCandles(bars.first(30));
         render(chart);
         QVERIFY(std::isfinite(chart.inspectAt(900)["snapY"].toDouble()));
+    }
+
+    void indicatorLinesAreTheSameInEveryFormat() {
+        CandleChartItem chart;
+        chart.setPixelRatio(1.6);
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        chart.setCandles(dailyBars(200));
+        const QImage without = render(chart);
+        QVector<double> values;
+        for (int i = 0; i < 200; ++i)
+            values << 100 + 8 * std::sin(i / 7.0);
+        chart.setIndicators({{"a", "A", {}, {{IndicatorPlot::Kind::Line, "L", values, {}, 0, "#e05020", 2}}}});
+        const QImage argb = render(chart);
+        const QImage rgba = render(chart, QImage::Format_RGBA8888_Premultiplied);
+        int worst = 0, inked = 0;
+        for (int y = 0; y < argb.height(); ++y)
+            for (int x = 0; x < argb.width(); ++x) {
+                const QColor a = argb.pixelColor(x, y), b = rgba.pixelColor(x, y);
+                worst = std::max({worst, std::abs(a.red() - b.red()), std::abs(a.green() - b.green()),
+                                  std::abs(a.blue() - b.blue()), std::abs(a.alpha() - b.alpha())});
+                inked += a != without.pixelColor(x, y) && a.red() > a.blue() + 100;
+            }
+        QVERIFY2(worst <= 1, qPrintable(QString::number(worst)));
+        QVERIFY(inked > 1000);
+    }
+
+    // As much ink as QPainter's own stroke, which other formats still get.
+    void steepIndicatorLinesKeepTheirInk() {
+        CandleChartItem chart;
+        chart.setPixelRatio(1.6);
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        chart.setShowVolume(false);
+        const auto bars = dailyBars(100);
+        chart.setCandles(bars);
+        const auto priceAt = [&](double y) { return chart.pointAt(0, y)["price"].toDouble(); };
+        QVector<double> smooth, jumps, slopes;
+        for (int i = 0; i < 100; ++i) {
+            smooth << priceAt(240 + 60 * std::sin(i / 12.0));
+            jumps << priceAt(i / 5 % 2 ? 280 : 200); // 80 px, within one bar.
+            slopes << priceAt(120 + 30 * std::abs(i % 16 - 8)); // 75 degrees.
+        }
+        const auto ink = [&](const QVector<double> &values, double width, QImage::Format format) {
+            chart.setIndicators({});
+            const QImage without = render(chart, format);
+            chart.setIndicators({{"a", "A", {}, {{IndicatorPlot::Kind::Line, "L", values, {}, 0, "#e05020", width}}}});
+            const QImage with = render(chart, format);
+            double sum = 0;
+            for (int y = 0; y < with.height(); ++y)
+                for (int x = 0; x < with.width(); ++x) {
+                    const QColor a = with.pixelColor(x, y), b = without.pixelColor(x, y);
+                    sum += std::abs(a.red() - b.red()) + std::abs(a.green() - b.green()) + std::abs(a.blue() - b.blue());
+                }
+            return sum;
+        };
+        for (double width : {1.0, 3.0})
+            for (const auto &[name, values] : {std::pair{"smooth", smooth}, {"jumps", jumps}, {"slopes", slopes}}) {
+                const double direct = ink(values, width, QImage::Format_RGBA8888_Premultiplied);
+                const double stroked = ink(values, width, QImage::Format_ARGB32);
+                QVERIFY(stroked > 0);
+                QVERIFY(direct != stroked); // Or nothing was compared.
+                QVERIFY2(std::abs(direct / stroked - 1) <= 0.05,
+                         qPrintable(QString("%1 %2: %3").arg(name).arg(width).arg(direct / stroked)));
+            }
+    }
+
+    void indicatorLinesStayInThePane() {
+        CandleChartItem chart;
+        chart.setPixelRatio(1.6);
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        chart.setCandles(dailyBars(1200));
+        chart.pan(8 * CandleChartItem::DefaultRightMargin); // To the right edge.
+        chart.zoomAt(1000, -30);
+        chart.scalePriceAxis(-300);
+        QVERIFY(!chart.autoScale());
+        const QImage without = render(chart, QImage::Format_RGBA8888_Premultiplied);
+        const double top = chart.pointAt(0, 0)["price"].toDouble();
+        const double bottom = chart.pointAt(0, 470)["price"].toDouble();
+        QVector<double> values;
+        for (int i = 0; i < 1200; ++i)
+            values << (top + bottom) / 2 + (top - bottom) * std::sin(i / 9.0);
+        values[1100] = 1e300; // A script may answer anything.
+        chart.setIndicators({{"a", "A", {}, {{IndicatorPlot::Kind::Line, "L", values, {}, 0, "#e05020", 4}}}});
+        const QImage with = render(chart, QImage::Format_RGBA8888_Premultiplied);
+        const QVariantMap plot = chart.plotGeometry();
+        const int right = qRound(plot["right"].toDouble() * 1.6), foot = qRound(plot["bottom"].toDouble() * 1.6);
+        int outside = 0, first = 0, last = 0;
+        for (int y = 0; y < with.height(); ++y)
+            for (int x = 0; x < with.width(); ++x)
+                if (with.pixel(x, y) != without.pixel(x, y)) {
+                    outside += x >= right || y >= foot;
+                    first += y == 0;
+                    last += y == foot - 1;
+                }
+        QCOMPARE(outside, 0);
+        QVERIFY(first > 0 && last > 0); // It does leave on both sides.
     }
 
     void indicatorsAreDrawnAndReadOut() {
@@ -4675,6 +4818,72 @@ private slots:
         QCoreApplication::removeTranslator(&translator);
     }
 
+    void windowSearchRowsAreReused() {
+        QTemporaryDir dir;
+        QVector<CatalogEntry> entries;
+        for (int i = 0; i < 20; ++i)
+            entries.append({QString("3001%1.SZ").arg(i, 2, 10, QChar('0')), QString("Reused %1").arg(i)});
+        QVERIFY(SecurityCatalog::writeCatalogFile(dir.filePath("catalog.tsv"), entries, QDateTime::currentSecsSinceEpoch()));
+        FakeQuoteSource source;
+        Backend backend(&source, dir.path()); // Outlives the window that shows it.
+        Shown shown;
+        QVERIFY(shown.show());
+        shown.engine.rootContext()->setContextProperty("backend", &backend);
+        backend.setDebounceInterval(10);
+        backend.start();
+        QTRY_VERIFY(backend.selectedHasQuote());
+
+        shown.type("3001");
+        auto *field = shown.window->findChild<QQuickItem *>("searchField");
+        auto *results = shown.window->findChild<QQuickItem *>("searchResults");
+        const auto count = [&] { return results->property("count").toInt(); };
+        const auto scrolled = [&] { return results->property("contentY").toDouble() - results->property("originY").toDouble(); };
+        // The first row's code, and it is where the list begins.
+        const auto top = [&] {
+            QQuickItem *row = nullptr;
+            QMetaObject::invokeMethod(results, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, row), Q_ARG(int, 0));
+            return row && scrolled() == 0 ? row->property("found").toMap()["symbol"].toString() : QString();
+        };
+        QTRY_COMPARE(count(), 20);
+        QTRY_COMPARE(top(), QString("300100.SZ"));
+
+        // Scrolled by the wheel or the keys, what is typed next shows its first row.
+        for (bool keys : {false, true}) {
+            if (keys) {
+                for (int i = 0; i < 15; ++i)
+                    shown.key(Qt::Key_Down);
+                QCOMPARE(results->property("currentIndex").toInt(), 9);
+            } else {
+                QMetaObject::invokeMethod(results, "positionViewAtEnd");
+            }
+            QTRY_VERIFY(scrolled() > 0);
+            field->setProperty("text", keys ? "3001" : "30011"); // Fewer, and more again.
+            QTRY_COMPARE(count(), keys ? 20 : 10);
+            QCOMPARE(results->property("currentIndex").toInt(), 0);
+            QTRY_COMPARE(top(), QString(keys ? "300100.SZ" : "300110.SZ"));
+            QTest::qWait(300); // Nothing still scrolls it away.
+            QCOMPARE(top(), QString(keys ? "300100.SZ" : "300110.SZ"));
+        }
+        // As many as before, but others.
+        field->setProperty("text", "30011");
+        QTRY_COMPARE(top(), QString("300110.SZ"));
+        QMetaObject::invokeMethod(results, "positionViewAtEnd");
+        QTRY_VERIFY(scrolled() > 0);
+        field->setProperty("text", "30010");
+        QCOMPARE(count(), 10);
+        QTRY_COMPARE(top(), QString("300100.SZ"));
+        QCOMPARE(results->property("currentIndex").toInt(), 0);
+        // None, and some again.
+        field->setProperty("text", "zzzzzzz");
+        QTRY_COMPARE(count(), 0);
+        field->setProperty("text", "3001");
+        QTRY_COMPARE(top(), QString("300100.SZ"));
+        QCOMPARE(results->property("currentIndex").toInt(), 0);
+        shown.key(Qt::Key_Escape);
+        QTRY_VERIFY(!shown.popup("search")->property("visible").toBool());
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
     void windowSearchesAsOneTypes() {
         Shown shown;
         QVERIFY(shown.show());
@@ -5421,6 +5630,26 @@ private slots:
         }
         catalog.unload();
         QVERIFY(!catalog.isLoaded());
+    }
+
+    void watchlistLeadsPastTheLimit() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("catalog.tsv");
+        QVector<CatalogEntry> entries;
+        for (int i = 0; i < 40; ++i)
+            entries.append({QString("%1.SZ").arg(i, 6, 10, QChar('0')), QString("模拟科技%1").arg(i)});
+        entries.append({"600999.SH", QString("末尾科技")});
+        QVERIFY(SecurityCatalog::writeCatalogFile(path, entries, 1000));
+        SecurityCatalog catalog;
+        QVERIFY(catalog.loadFromFile(path));
+        for (const char *query : {"科技", "kj"}) { // By name and by initials.
+            const auto found = catalog.search(query, {"600999.SH"});
+            QCOMPARE(found.size(), 25);
+            QCOMPARE(found[0].symbol, QString("600999.SH"));
+            QCOMPARE(found[1].symbol, QString("000000.SZ"));
+            QCOMPARE(found[24].symbol, QString("000023.SZ"));
+            QCOMPARE(catalog.search(query, {})[0].symbol, QString("000000.SZ"));
+        }
     }
 
     void searchLoadsTheCatalogOnlyWhileOpen() {

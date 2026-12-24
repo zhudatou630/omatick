@@ -783,6 +783,7 @@ void Backend::showSearch(const QVariantList &found, const QString &hint) {
 
 void Backend::openSearch() {
     m_searchOpen = true;
+    m_chartRefresh.stop(); // Behind the search the chart rests; closing it catches up.
     if (!m_catalogPath.isEmpty())
         m_catalog.loadFromFile(m_catalogPath);
     refreshCatalog();
@@ -792,6 +793,8 @@ void Backend::closeSearch() {
     m_searchOpen = false;
     querySymbolInput({});
     m_catalog.unload();
+    if (m_chartDirty)
+        chartChanged();
 }
 
 void Backend::refreshCatalog() {
@@ -827,7 +830,7 @@ void Backend::querySymbolInput(const QString &input) {
         matched << found.symbol;
         m_matches << QVariantMap{{"symbol", found.symbol}, {"name", found.name}, {"board", found.board},
                                  {"isIndex", m_watchlist.value(found.symbol, WatchlistModel::IsIndexRole).toBool()},
-                                 {"listed", listed.contains(found.symbol)}};
+                                 {"listed", m_watchlist.indexOf(found.symbol) >= 0}};
     }
     // Letters are as likely initials as a ticker, so once they found something
     // that is the answer. A code that isn't there may still exist: a warrant,
@@ -1106,7 +1109,7 @@ bool Backend::eventFilter(QObject *watched, QEvent *event) {
 // The chart's data changed by itself: redraw it soon, but not on every push.
 void Backend::chartChanged() {
     m_chartDirty = true;
-    if (!m_windowVisible || m_chartRefresh.isActive())
+    if (!m_windowVisible || m_searchOpen || m_chartRefresh.isActive())
         return;
     const int interval = m_windowActive ? activeRefreshMs : inactiveRefreshMs;
     m_chartRefresh.start(int(std::clamp<qint64>(m_chartShown + interval - m_clock.elapsed(), 0, interval)));

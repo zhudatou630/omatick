@@ -4,6 +4,8 @@
 #include <QSet>
 #include <QString>
 #include <QVector>
+#include <cstdint>
+#include <vector>
 
 #include "markettypes.h"
 
@@ -13,7 +15,8 @@ struct CatalogEntry {
 };
 
 // Every security of the markets we follow, searchable by code, name or pinyin
-// initials. The file stays one block of bytes in memory, and only while loaded.
+// initials. The file stays one block of bytes in memory, with an index of its
+// lines, and only while loaded.
 class SecurityCatalog {
 public:
     // False when the file is missing or isn't a catalog; what was loaded stays.
@@ -39,6 +42,12 @@ public:
     static QString computePinyinInitials(const QString &name);
 
 private:
+    // Where a line's columns are in m_data. Each ends a tab before the next.
+    struct Row {
+        std::uint32_t start, nameStart, initialsStart, initialsEnd;
+    };
+
     QByteArray m_data;
+    std::vector<Row> m_rows;
     qint64 m_updatedAt = 0;
 };

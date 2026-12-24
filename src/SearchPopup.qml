@@ -63,6 +63,9 @@ Popup {
     modal: true
     focus: true
     padding: 0
+    // Material's animations would compete with the first keys for frames.
+    enter: null
+    exit: null
     // Material dims a dark window with a light gray.
     Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.45) }
 
@@ -90,8 +93,10 @@ Popup {
         function onSearchChanged() {
             const row = popup.moved && popup.pickedSymbol !== ""
                       ? backend.searchCandidates.findIndex(c => c.symbol === popup.pickedSymbol) : -1
-            if (row < 0)
+            if (row < 0) {
                 popup.forgetRow()
+                results.positionViewAtBeginning()
+            }
             results.currentIndex = Math.max(0, row)
         }
     }
@@ -198,12 +203,13 @@ Popup {
             Layout.preferredHeight: Math.min(contentHeight, 6 * (theme.textSize + 24))
             visible: count > 0
             clip: true
-            model: backend.searchCandidates
+            // Only the count, so the rows stay and just change their texts.
+            model: backend.searchCandidates.length
 
             delegate: Rectangle {
                 id: result
                 required property int index
-                required property var modelData
+                readonly property var found: backend.searchCandidates[index] ?? ({ symbol: "", name: "", isIndex: false, listed: false })
                 width: ListView.view.width
                 height: theme.textSize + 24
                 radius: Math.min(4, theme.radius)
@@ -217,35 +223,35 @@ Popup {
 
                     Label {
                         Layout.preferredWidth: theme.textSize * 2
-                        text: popup.tags(result.modelData.symbol)
+                        text: popup.tags(result.found.symbol)
                         color: popup.faint
                         font.pixelSize: theme.textSize - 2
                         font.bold: true
                         horizontalAlignment: Text.AlignLeft
                     }
                     Label {
-                        text: result.modelData.symbol.replace(/\.[A-Z]+$/, "")
+                        text: result.found.symbol.replace(/\.[A-Z]+$/, "")
                         font.pixelSize: theme.textSize + 1
                         font.features: ({ "tnum": 1 })
                     }
                     Label {
                         Layout.fillWidth: true
-                        text: result.modelData.name
+                        text: result.found.name
                         color: popup.faint
                         elide: Text.ElideRight
                         font.pixelSize: theme.textSize + 1
                         horizontalAlignment: Text.AlignLeft
                     }
                     Label {
-                        text: [result.modelData.isIndex ? qsTr("Index") : "",
-                               result.modelData.listed ? qsTr("In the list") : ""].filter(t => t !== "").join(" · ")
+                        text: [result.found.isIndex ? qsTr("Index") : "",
+                               result.found.listed ? qsTr("In the list") : ""].filter(t => t !== "").join(" · ")
                         color: popup.faint
                         font.pixelSize: theme.textSize - 1
                     }
                 }
                 MouseArea {
                     anchors.fill: parent
-                    onClicked: backend.addAndSelectSymbol(result.modelData.symbol)
+                    onClicked: backend.addAndSelectSymbol(result.found.symbol)
                 }
             }
         }

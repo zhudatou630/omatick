@@ -2,6 +2,7 @@
 
 #include <QDateTime>
 #include <QFontMetricsF>
+#include <QImage>
 #include <QLinearGradient>
 #include <QLocale>
 #include <QPainter>
@@ -79,6 +80,90 @@ void paintLine(QPainter *painter, const QVector<QPointF> &points) {
     constexpr qsizetype piece = 32;
     for (qsizetype i = 0; i < points.size() - 1; i += piece)
         painter->drawPolyline(points.constData() + i, int(std::min(piece + 1, points.size() - i)));
+}
+
+// The same line straight into an opaque image, a lot faster than a stroke. How
+// much of a pixel it covers comes from its distance to the nearest segment, so
+// each is blended once however many segments meet there.
+void paintLineDirect(QImage &image, const QRect &clip, const QVector<QPointF> &points, double width, const QColor &color) {
+    if (points.size() < 2 || clip.isEmpty() || !(width > 0))
+        return;
+    struct Segment {
+        double x0, y0, dx, dy, invDx, invLen2, xEnd;
+    };
+    const double r = width * 0.5 + 0.5;
+    const double r2 = r * r;
+    const double inner = std::max(0.0, r - 1.0);
+    const double inner2 = inner * inner;
+    QVector<Segment> segments;
+    segments.reserve(points.size() - 1);
+    for (qsizetype i = 1; i < points.size(); ++i) {
+        const QPointF from = points[i - 1];
+        const double dx = points[i].x() - from.x();
+        const double dy = points[i].y() - from.y();
+        if (dx > 0)
+            segments.append({from.x(), from.y(), dx, dy, 1 / dx, 1 / (dx * dx + dy * dy), points[i].x() + r});
+    }
+    if (segments.isEmpty())
+        return;
+
+    const bool rgba = image.format() == QImage::Format_RGBA8888_Premultiplied;
+    const auto red = std::uint32_t(color.red()), green = std::uint32_t(color.green()), blue = std::uint32_t(color.blue());
+    const double alpha = color.alphaF();
+    uchar *const bits = image.bits();
+    const qsizetype stride = image.bytesPerLine();
+    // Clamped before they are whole numbers: a script's values may be any size.
+    const double left = clip.left(), right = clip.right(), top = clip.top(), bottom = clip.bottom();
+    const int xMin = int(std::clamp(std::floor(segments.first().x0 - r), left, right));
+    const int xMax = int(std::clamp(std::ceil(segments.last().xEnd), left, right));
+    qsizetype activeFirst = 0, activeEnd = 0;
+    for (int px = xMin; px <= xMax; ++px) {
+        const double cx = px + 0.5;
+        while (activeEnd < segments.size() && segments[activeEnd].x0 <= cx + r)
+            ++activeEnd;
+        while (activeFirst < activeEnd && segments[activeFirst].xEnd < cx)
+            ++activeFirst;
+        double yLo = std::numeric_limits<double>::max();
+        double yHi = std::numeric_limits<double>::lowest();
+        for (qsizetype i = activeFirst; i < activeEnd; ++i) {
+            const Segment &s = segments[i];
+            const double ya = s.y0 + std::clamp((cx - r - s.x0) * s.invDx, 0.0, 1.0) * s.dy;
+            const double yb = s.y0 + std::clamp((cx + r - s.x0) * s.invDx, 0.0, 1.0) * s.dy;
+            // In this order a NaN, from a place that overflowed, is left out.
+            yLo = std::min(std::min(yLo, ya), yb);
+            yHi = std::max(std::max(yHi, ya), yb);
+        }
+        if (yLo > yHi)
+            continue;
+        const int py0 = int(std::clamp(std::floor(yLo - r), top, bottom));
+        const int py1 = int(std::clamp(std::ceil(yHi + r), top, bottom));
+        for (int py = py0; py <= py1; ++py) {
+            const double cy = py + 0.5;
+            double minD2 = r2;
+            for (qsizetype i = activeFirst; i < activeEnd; ++i) {
+                const Segment &s = segments[i];
+                const double x = cx - s.x0, y = cy - s.y0;
+                const double t = std::clamp((x * s.dx + y * s.dy) * s.invLen2, 0.0, 1.0);
+                const double ex = x - t * s.dx, ey = y - t * s.dy;
+                minD2 = std::min(minD2, ex * ex + ey * ey);
+            }
+            if (minD2 >= r2)
+                continue;
+            const double cov = minD2 <= inner2 ? 1.0 : std::min(1.0, r - std::sqrt(minD2));
+            const auto a = std::uint32_t(cov * alpha * 256.0 + 0.5);
+            const auto mix = [a](std::uint32_t over, std::uint32_t under) { return (over * a + under * (256 - a) + 128) >> 8; };
+            uchar *const pixel = bits + py * stride + px * 4;
+            if (rgba) { // Bytes in this order on any machine.
+                pixel[0] = uchar(mix(red, pixel[0]));
+                pixel[1] = uchar(mix(green, pixel[1]));
+                pixel[2] = uchar(mix(blue, pixel[2]));
+                pixel[3] = 255;
+            } else {
+                QRgb &under = *reinterpret_cast<QRgb *>(pixel);
+                under = QRgb(0xFF000000u | (mix(red, qRed(under)) << 16) | (mix(green, qGreen(under)) << 8) | mix(blue, qBlue(under)));
+            }
+        }
+    }
 }
 
 } // namespace
@@ -928,11 +1013,26 @@ void CandleChartItem::paintIndicators(QPainter *painter, const Layout &area) con
     });
     painter->setRenderHint(QPainter::Antialiasing, true);
     painter->setBrush(Qt::NoBrush);
+    // Only where a pixel of the layout is one of an image known to be opaque.
+    const QTransform xf = painter->combinedTransform();
+    auto *image = dynamic_cast<QImage *>(painter->device());
+    const bool direct = m_backgroundColor.alpha() == 255 && image
+        && (image->format() == QImage::Format_RGBA8888_Premultiplied || image->format() == QImage::Format_ARGB32_Premultiplied)
+        && xf.type() <= QTransform::TxScale && std::abs(xf.m11() - 1.0) < 1e-6 && std::abs(xf.m22() - 1.0) < 1e-6
+        && std::abs(xf.dx()) < 1e-6 && std::abs(xf.dy()) < 1e-6;
+    const QRect clip = direct ? image->rect().intersected(QRect(0, 0, int(area.price.width()), int(area.price.height()))) : QRect();
     eachPlot(IndicatorPlot::Kind::Line, [&](const IndicatorPlot &plot, const QColor &color) {
         const double width = plot.width * m_pixelRatio;
+        const QColor ink = faded(color, 0.85);
+        const auto stroke = [&](const QVector<QPointF> &line) {
+            if (direct && width >= 1.0)
+                paintLineDirect(*image, clip, line, width, ink);
+            else
+                paintLine(painter, line);
+        };
         const double top = area.price.top() - width - 2;
         const double bottom = area.price.bottom() + width + 2;
-        painter->setPen(QPen(faded(color, 0.85), width, Qt::SolidLine, Qt::FlatCap, Qt::BevelJoin));
+        painter->setPen(QPen(ink, width, Qt::SolidLine, Qt::FlatCap, Qt::BevelJoin));
         eachRun([&](qsizetype bar) { return has(plot.values[bar]); },
                 [&](qsizetype from, qsizetype to) {
                     points.clear();
@@ -940,12 +1040,12 @@ void CandleChartItem::paintIndicators(QPainter *painter, const Layout &area) con
                         const QPointF at(center(area, bar), area.y(plot.values[bar]));
                         // Nothing of the way here shows.
                         if (!points.isEmpty() && (std::max(points.last().y(), at.y()) < top || std::min(points.last().y(), at.y()) > bottom)) {
-                            paintLine(painter, points);
+                            stroke(points);
                             points.clear();
                         }
                         points << at;
                     }
-                    paintLine(painter, points);
+                    stroke(points);
                 });
     });
     painter->restore();

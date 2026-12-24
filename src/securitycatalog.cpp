@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <malloc.h>
 #include <string_view>
 #include <vector>
@@ -81,51 +82,47 @@ QString normalized(const QString &text) {
 
 char lower(char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; }
 
-// Where needle starts in text, or -1. Ignores ASCII case and the text's spaces;
+// Whether text starts with needle. Ignores ASCII case and the text's spaces;
 // needle must be lower case and without any.
-qsizetype find(std::string_view text, std::string_view needle) {
-    for (std::size_t start = 0; start + needle.size() <= text.size(); ++start) {
-        if (lower(text[start]) != needle[0])
+bool startsWith(std::string_view text, std::string_view needle) {
+    std::size_t matched = 0;
+    for (std::size_t i = 0; i < text.size() && matched < needle.size(); ++i) {
+        if (text[i] == ' ')
             continue;
-        std::size_t matched = 1;
-        for (std::size_t i = start + 1; i < text.size() && matched < needle.size(); ++i) {
-            if (text[i] == ' ')
-                continue;
-            if (lower(text[i]) != needle[matched])
-                break;
-            ++matched;
+        if (lower(text[i]) != needle[matched])
+            return false;
+        ++matched;
+    }
+    return matched == needle.size();
+}
+
+// Where needle starts in text, or -1, by the same rules.
+qsizetype find(std::string_view text, std::string_view needle) {
+    if (text.size() < needle.size())
+        return -1;
+    const char *p = text.data();
+    const char n0 = needle[0];
+    const bool letter = n0 >= 'a' && n0 <= 'z';
+    const std::size_t end = text.size() - needle.size() + 1;
+    for (std::size_t start = 0; start < end; ++start) {
+        if (letter) {
+            while (start < end && (static_cast<unsigned char>(p[start]) | 0x20u) != static_cast<unsigned char>(n0))
+                ++start;
+            if (start == end)
+                return -1;
+        } else {
+            const void *hit = std::memchr(p + start, n0, end - start);
+            if (!hit)
+                return -1;
+            start = std::size_t(static_cast<const char *>(hit) - p);
         }
-        if (matched == needle.size())
+        if (startsWith(text.substr(start), needle))
             return qsizetype(start);
     }
     return -1;
 }
 
-// The text up to the next tab, taken off the front of line.
-std::string_view takeColumn(std::string_view &line) {
-    const std::size_t tab = line.find('\t');
-    const std::string_view column = line.substr(0, tab);
-    line.remove_prefix(tab == std::string_view::npos ? line.size() : tab + 1);
-    return column;
-}
-
-enum Rank { ExactCode, CodePrefix, TextPrefix, Contains, RankCount, NoMatch = RankCount };
-
-Rank rankOf(std::string_view symbol, std::string_view name, std::string_view initials, std::string_view query,
-            std::string_view hkQuery) {
-    const std::string_view codeQuery = symbol.ends_with(".HK") ? hkQuery : query;
-    // .DJI.US is found as dji too.
-    if (symbol.starts_with('.') && !codeQuery.starts_with('.'))
-        symbol.remove_prefix(1);
-    const std::string_view code = symbol.substr(0, symbol.rfind('.'));
-    if (find(symbol, codeQuery) == 0)
-        return codeQuery.size() == code.size() || codeQuery.size() == symbol.size() ? ExactCode : CodePrefix;
-    const qsizetype inName = find(name, query);
-    const qsizetype inInitials = find(initials, query);
-    if (inName == 0 || inInitials == 0)
-        return TextPrefix;
-    return inName > 0 || inInitials > 0 || find(code, query) > 0 ? Contains : NoMatch;
-}
+enum Rank { ExactCode, CodePrefix, TextPrefix, Contains, RankCount };
 
 } // namespace
 
@@ -140,8 +137,26 @@ bool SecurityCatalog::loadFromFile(const QString &path) {
     bool ok = false;
     const qsizetype start = qsizetype(std::strlen(kHeader));
     const qint64 updatedAt = data.mid(start, end - start).toLongLong(&ok);
-    if (!ok)
+    if (!ok || data.size() > std::numeric_limits<std::uint32_t>::max())
         return false;
+    std::vector<Row> rows;
+    rows.reserve(std::size_t(data.count('\n')));
+    const std::string_view all(data.constData(), std::size_t(data.size()));
+    for (std::size_t at = 0; at < all.size();) {
+        const std::size_t lineEnd = std::min(all.find('\n', at), all.size());
+        const std::string_view line = all.substr(at, lineEnd - at);
+        std::array<std::size_t, 3> tabs;
+        std::size_t from = 0;
+        for (std::size_t &tab : tabs) {
+            tab = line.find('\t', from);
+            from = tab == std::string_view::npos ? line.size() : tab + 1;
+        }
+        if (from < line.size()) // Not the header, nor a damaged line.
+            rows.push_back({std::uint32_t(at), std::uint32_t(at + tabs[0] + 1), std::uint32_t(at + tabs[1] + 1),
+                            std::uint32_t(at + tabs[2])});
+        at = lineEnd + 1;
+    }
+    m_rows = std::move(rows);
     m_data = std::move(data);
     m_updatedAt = updatedAt;
     return true;
@@ -150,6 +165,8 @@ bool SecurityCatalog::loadFromFile(const QString &path) {
 void SecurityCatalog::unload() {
     m_data.clear();
     m_data.squeeze();
+    m_rows.clear();
+    m_rows.shrink_to_fit();
     malloc_trim(0);
 }
 
@@ -177,44 +194,56 @@ QVector<SymbolCandidate> SecurityCatalog::search(const QString &query, const QSe
     for (const QString &symbol : watchlistSymbols)
         watched.insert(symbol.toUtf8());
 
+    const char *data = m_data.constData();
+    const auto symbolOf = [data](const Row &row) { return std::string_view(data + row.start, row.nameStart - 1 - row.start); };
+    const auto nameOf = [data](const Row &row) { return std::string_view(data + row.nameStart, row.initialsStart - 1 - row.nameStart); };
+
     // The first `limit` lines of each rank: exact codes, the watchlist's before the
     // others, and then the other ranks the same way.
-    std::array<std::vector<std::string_view>, 2 * RankCount> found;
+    std::array<std::vector<const Row *>, 2 * RankCount> found;
     // Those that start with the text are all kept, for the best to be picked:
     // 腾讯 means 腾讯控股, not 腾讯控股-R or an index named after it.
-    std::array<std::vector<std::pair<std::size_t, std::string_view>>, 2> prefixed;
-    std::string_view rest(m_data.constData(), std::size_t(m_data.size()));
-    while (!rest.empty()) {
-        const std::size_t end = std::min(rest.find('\n'), rest.size());
-        const std::string_view line = rest.substr(0, end);
-        rest.remove_prefix(std::min(end + 1, rest.size()));
+    std::array<std::vector<std::pair<std::size_t, const Row *>>, 2> prefixed;
+    for (const Row &row : m_rows) {
+        const std::string_view symbol = symbolOf(row);
+        const std::string_view name = nameOf(row);
+        const std::string_view initials(data + row.initialsStart, row.initialsEnd - row.initialsStart);
+        const auto inWatchlist = [&] {
+            return !watched.isEmpty() && watched.contains(QByteArray::fromRawData(symbol.data(), qsizetype(symbol.size())));
+        };
 
-        std::string_view columns = line;
-        const std::string_view symbol = takeColumn(columns);
-        const std::string_view name = takeColumn(columns);
-        const std::string_view initials = takeColumn(columns);
-        if (columns.empty()) // The header, or a damaged line.
+        const std::string_view codeQuery = symbol.ends_with(".HK") ? hkText : text;
+        // .DJI.US is found as dji too.
+        std::string_view ticker = symbol;
+        if (ticker.starts_with('.') && !codeQuery.starts_with('.'))
+            ticker.remove_prefix(1);
+        const std::string_view code = ticker.substr(0, ticker.rfind('.'));
+        Rank rank = Contains;
+        if (startsWith(ticker, codeQuery))
+            rank = codeQuery.size() == code.size() || codeQuery.size() == ticker.size() ? ExactCode : CodePrefix;
+        else if (startsWith(name, text) || initials.starts_with(text))
+            rank = TextPrefix;
+        // Once there are enough of the others, only the watchlist's own are looked into.
+        else if ((found[RankCount + Contains].size() >= std::size_t(limit) && !inWatchlist())
+                 || (find(name, text) < 0 && initials.find(text) == std::string_view::npos && find(code, text) <= 0))
             continue;
-        const Rank rank = rankOf(symbol, name, initials, text, hkText);
-        if (rank == NoMatch)
-            continue;
-        const bool isWatched = watched.contains(QByteArray::fromRawData(symbol.data(), qsizetype(symbol.size())));
+        const bool isWatched = inWatchlist();
         const std::size_t place = rank == ExactCode ? (isWatched ? 0 : 1) : std::size_t(isWatched ? 1 + rank : RankCount + rank);
         if (rank == TextPrefix) {
             const bool isIndex = (symbol.starts_with("000") && symbol.ends_with(".SH"))
                               || (symbol.starts_with("399") && symbol.ends_with(".SZ"));
-            prefixed[isWatched ? 0 : 1].emplace_back(name.size() + (isIndex && name.size() > text.size() ? 1000 : 0), line);
+            prefixed[isWatched ? 0 : 1].emplace_back(name.size() + (isIndex && name.size() > text.size() ? 1000 : 0), &row);
             continue;
         }
         auto &lines = found[place];
         if (lines.size() < std::size_t(limit))
-            lines.push_back(line);
+            lines.push_back(&row);
     }
 
     for (std::size_t i = 0; i < prefixed.size(); ++i) {
         // Equals stay in the file's order, which is the order of the lines.
         const auto better = [](const auto &a, const auto &b) {
-            return a.first != b.first ? a.first < b.first : a.second.data() < b.second.data();
+            return a.first != b.first ? a.first < b.first : a.second < b.second;
         };
         auto &all = prefixed[i];
         const std::size_t kept = std::min(all.size(), std::size_t(limit));
@@ -225,12 +254,12 @@ QVector<SymbolCandidate> SecurityCatalog::search(const QString &query, const QSe
 
     QVector<SymbolCandidate> result;
     for (const auto &lines : found) {
-        for (std::string_view line : lines) {
+        for (const Row *row : lines) {
             if (result.size() == limit)
                 return result;
             SymbolCandidate candidate;
-            candidate.symbol = QString::fromUtf8(takeColumn(line));
-            candidate.name = QString::fromUtf8(takeColumn(line));
+            candidate.symbol = QString::fromUtf8(symbolOf(*row));
+            candidate.name = QString::fromUtf8(nameOf(*row));
             result.append(candidate);
         }
     }
