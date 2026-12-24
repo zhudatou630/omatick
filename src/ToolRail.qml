@@ -106,7 +106,6 @@ Flickable {
 
     Column {
         id: buttons
-        topPadding: 6
         bottomPadding: 6
 
         Repeater {

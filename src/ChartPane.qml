@@ -42,6 +42,7 @@ Item {
     // the screen. For the container to bind: mapToItem() wouldn't follow a move.
     property real originX: x
     property real originY: y
+    property real chartInset: 0 // Room before the chart, but not before the periods above it.
     property bool showLogInHeader: true
     property bool indicatorsOpen: false
     // Whether the keys are for this chart. What is half done ends with that.
@@ -78,6 +79,7 @@ Item {
     readonly property real chartAreaOriginX: chartArea.originX
     readonly property real chartAreaOriginY: chartArea.originY
     readonly property real chartAreaWidth: chartArea.width
+    readonly property real chartAreaHeight: chartArea.height
 
     // Ctrl is for the opposite of what the magnet is set to.
     function snaps(modifiers) { return ((modifiers & Qt.ControlModifier) !== 0) !== drawingMagnet }
@@ -191,6 +193,7 @@ Item {
         // Time runs left to right in every language.
         Item {
             id: chartArea
+            Layout.leftMargin: pane.chartInset // On the right when mirrored.
             Layout.fillWidth: true
             Layout.fillHeight: true
             LayoutMirroring.enabled: false

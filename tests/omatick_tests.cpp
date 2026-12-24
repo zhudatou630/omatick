@@ -6514,9 +6514,15 @@ private slots:
         shown.key(Qt::Key_1, Qt::AltModifier);
         QVERIFY(shown.visible("toolRail") && !shown.part("toolRail")->isEnabled());
         QCOMPARE(chart->mapToScene(QPointF(0, 0)).x(), left);
+        // It begins under the periods, which stay where they are without it.
+        const auto periods = [&] { return shown.part("periods")->mapRectToScene(shown.part("periods")->boundingRect()); };
+        const QRectF above = periods();
+        const QRectF rail = shown.part("toolRail")->mapRectToScene(shown.part("toolRail")->boundingRect());
+        QVERIFY(rail.top() >= above.bottom() && rail.left() <= above.left() && rail.right() <= left);
         shown.key(Qt::Key_BracketRight);
         QVERIFY(!shown.visible("toolRail"));
         QTRY_VERIFY(chart->mapToScene(QPointF(0, 0)).x() < left);
+        QCOMPARE(periods(), above);
         QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
     }
 

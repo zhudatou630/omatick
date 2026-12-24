@@ -272,32 +272,6 @@ ApplicationWindow {
                 color: win.line
             }
 
-            ToolRail {
-                objectName: "toolRail"
-                visible: backend.showDrawingTools
-                // It stays for the day's chart, or that would jump sideways.
-                enabled: win.activeChart.charting
-                Layout.preferredWidth: implicitWidth
-                Layout.fillHeight: true
-                rightToLeft: win.rightToLeft
-                ink: win.ink
-                faint: win.faint
-                paper: win.paper
-                line: win.line
-                accentInk: win.accentInk
-                tools: win.tools
-                tool: win.drawTool
-                magnet: backend.drawingMagnet
-                staying: win.keepTool
-                hiding: win.hideDrawings
-                clearable: win.activeChart.controller.drawings.length > 0
-                onPicked: tool => win.pickTool(tool)
-                onMagnetToggled: backend.toggleDrawingMagnet()
-                onStayingToggled: win.keepTool = !win.keepTool
-                onHidingToggled: { win.cancelDrawing(); win.hideDrawings = !win.hideDrawings }
-                onCleared: { win.cancelDrawing(); win.activeChart.controller.clearDrawings() }
-            }
-
             // The selected security.
             ColumnLayout {
                 id: detail
@@ -477,6 +451,7 @@ ApplicationWindow {
                     Layout.fillHeight: true
                     originX: detail.x + x
                     originY: detail.y + y
+                    chartInset: toolRail.visible ? toolRail.width : 0
                     controller: backend.primaryChart // qmllint disable missing-type
                     active: win.activeChart === chartPane
                     showLogInHeader: false // It is in the row above.
@@ -517,6 +492,37 @@ ApplicationWindow {
                     }
                 }
             }
+        }
+
+        // Beside the chart only, under the rows about the security. It takes the
+        // margin too, which puts its signs in line with their text.
+        ToolRail {
+            id: toolRail
+            objectName: "toolRail"
+            visible: backend.showDrawingTools
+            // It stays for the day's chart, or that would jump sideways.
+            enabled: win.activeChart.charting
+            x: win.rightToLeft ? detail.x + detail.width + detail.Layout.margins - width : detail.x - detail.Layout.margins
+            y: chartPane.chartAreaOriginY
+            width: implicitWidth
+            height: chartPane.chartAreaHeight
+            rightToLeft: win.rightToLeft
+            ink: win.ink
+            faint: win.faint
+            paper: win.paper
+            line: win.line
+            accentInk: win.accentInk
+            tools: win.tools
+            tool: win.drawTool
+            magnet: backend.drawingMagnet
+            staying: win.keepTool
+            hiding: win.hideDrawings
+            clearable: win.activeChart.controller.drawings.length > 0
+            onPicked: tool => win.pickTool(tool)
+            onMagnetToggled: backend.toggleDrawingMagnet()
+            onStayingToggled: win.keepTool = !win.keepTool
+            onHidingToggled: { win.cancelDrawing(); win.hideDrawings = !win.hideDrawings }
+            onCleared: { win.cancelDrawing(); win.activeChart.controller.clearDrawings() }
         }
     }
 
