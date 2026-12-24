@@ -14,6 +14,7 @@
 #include <memory>
 
 #include "chartcontroller.h"
+#include "drawings.h"
 #include "indicatorengine.h"
 #include "markettypes.h"
 #include "quotesource.h"
@@ -57,11 +58,15 @@ class Backend : public QObject {
     // Whether the chart says what the candle under the pointer opened and closed at.
     Q_PROPERTY(bool showOhlc READ showOhlc NOTIFY showOhlcChanged)
     Q_PROPERTY(bool showVolume READ showVolume NOTIFY showVolumeChanged)
+    // Of the main chart's price axis, for the next start.
+    Q_PROPERTY(bool logScale READ logScale WRITE setLogScale NOTIFY logScaleChanged)
     Q_PROPERTY(bool showCrosshair READ showCrosshair NOTIFY showCrosshairChanged)
     Q_PROPERTY(bool showLastPriceLine READ showLastPriceLine NOTIFY showLastPriceLineChanged)
     // The tools beside the chart, and whether drawing snaps to the candles' prices.
     Q_PROPERTY(bool showDrawingTools READ showDrawingTools NOTIFY showDrawingToolsChanged)
     Q_PROPERTY(bool drawingMagnet READ drawingMagnet NOTIFY drawingMagnetChanged)
+    // Whether a tool stays in hand after it has drawn.
+    Q_PROPERTY(bool keepDrawingTool READ keepDrawingTool NOTIFY keepDrawingToolChanged)
     Q_PROPERTY(bool showWatermark READ showWatermark NOTIFY showWatermarkChanged)
     // An omatick::AdjustType.
     Q_PROPERTY(int adjustType READ adjustType NOTIFY adjustTypeChanged)
@@ -124,11 +129,14 @@ public:
     int appearanceMode() const { return m_appearance; }
     bool showOhlc() const { return m_showOhlc; }
     bool showVolume() const { return m_showVolume; }
+    bool logScale() const { return m_logScale; }
+    void setLogScale(bool log);
     bool showCrosshair() const { return m_showCrosshair; }
     bool showWatermark() const { return m_showWatermark; }
     bool showLastPriceLine() const { return m_showLastPriceLine; }
     bool showDrawingTools() const { return m_showDrawingTools; }
     bool drawingMagnet() const { return m_drawingMagnet; }
+    bool keepDrawingTool() const { return m_keepDrawingTool; }
     int adjustType() const { return m_primaryChart.adjustType(); }
     int defaultAdjustType() const { return m_primaryChart.adjustType(); }
     QVariantList currentDrawings() const { return m_primaryChart.drawings(); }
@@ -166,6 +174,7 @@ public:
     Q_INVOKABLE void toggleShowLastPriceLine();
     Q_INVOKABLE void toggleShowDrawingTools();
     Q_INVOKABLE void toggleDrawingMagnet();
+    Q_INVOKABLE void toggleKeepDrawingTool();
     Q_INVOKABLE void setAdjustType(int adjust) { m_primaryChart.setAdjustType(adjust); }
     Q_INVOKABLE void addHorizontalLine(double price) { m_primaryChart.addHorizontalLine(price); }
     Q_INVOKABLE void addTrendLine(qint64 time1, double price1, qint64 time2, double price2, bool extendRight = false) {
@@ -181,7 +190,7 @@ public:
     Q_INVOKABLE void updateShape(int index, const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset = 0) {
         m_primaryChart.updateShape(index, kind, time1, price1, time2, price2, offset);
     }
-    Q_INVOKABLE void toggleDrawingExtend(int index) { m_primaryChart.toggleDrawingExtend(index); }
+    Q_INVOKABLE void styleDrawing(int index, const QVariantMap &changes) { m_primaryChart.styleDrawing(index, changes); }
     Q_INVOKABLE void removeDrawing(int index) { m_primaryChart.removeDrawing(index); }
     Q_INVOKABLE void clearDrawings() { m_primaryChart.clearDrawings(); }
     Q_INVOKABLE void undoDrawing() { m_primaryChart.undoDrawing(); }
@@ -226,11 +235,13 @@ signals:
     void appearanceModeChanged();
     void showOhlcChanged();
     void showVolumeChanged();
+    void logScaleChanged();
     void showCrosshairChanged();
     void showWatermarkChanged();
     void showLastPriceLineChanged();
     void showDrawingToolsChanged();
     void drawingMagnetChanged();
+    void keepDrawingToolChanged();
     void adjustTypeChanged();
     void drawingsChanged();
     void errorMessageChanged();
@@ -258,12 +269,15 @@ private:
 
     void loadWatchlist(const QString &legacyPath);
     void saveWatchlist();
+    QJsonObject readPreferences();
     void savePreferences();
     void loadDrawings();
     void saveDrawings();
     // Makes all the changes, or none when one of the drawings isn't what it was
     // before. The other charts can't undo theirs to the same drawings any more.
     void changeDrawings(const QString &symbol, const QVector<DrawingChange> &changes, const ChartController *actor);
+    drawings::Defaults drawingDefaults(const QString &kind) const { return m_drawingDefaults.value(kind, drawings::defaultsOf(kind)); }
+    void rememberDrawingDefaults(const QString &kind, drawings::Defaults defaults);
     void selectOffset(int offset);
     void addSymbol(const omatick::SymbolCandidate &found);
     void lookUp();
@@ -320,11 +334,14 @@ private:
     int m_appearance = 0;
     bool m_showOhlc = true;
     bool m_showVolume = true;
+    bool m_logScale = true;
     bool m_showCrosshair = true;
     bool m_showWatermark = false;
     bool m_showLastPriceLine = true;
     bool m_showDrawingTools = true;
     bool m_drawingMagnet = false;
+    bool m_keepDrawingTool = false;
+    QMap<QString, drawings::Defaults> m_drawingDefaults; // Of the kinds the user has changed.
     QString m_drawingsPath; // Empty to keep them in memory only.
     QHash<QString, QVector<omatick::ChartDrawing>> m_drawings; // By symbol, listed or not, and in order of their ids.
     QHash<QString, quint64> m_nextDrawingId;

@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -33,9 +34,10 @@ QVector<QPointer<T>> alive(const QVector<T *> &objects) {
     return {objects.begin(), objects.end()};
 }
 
-QJsonObject readPreferences(const QString &path) {
-    QFile file(path);
-    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+// Rather than have the next save overwrite what can't be read. If even that
+// fails, nothing may be saved there.
+bool setAside(QFile &file) {
+    return file.rename(file.fileName() + ".broken-" + QString::number(QDateTime::currentSecsSinceEpoch()));
 }
 
 using Kind = ChartDrawing::Kind;
@@ -94,16 +96,28 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
         m_catalogPath = m_dataDirectory + "/catalog.tsv";
         m_preferencesPath = m_dataDirectory + "/prefs.json";
         m_drawingsPath = m_dataDirectory + "/drawings.json";
-        const QJsonObject preferences = readPreferences(m_preferencesPath);
+        const QJsonObject preferences = readPreferences();
         const int saved = preferences["appearanceMode"].toInt();
         m_appearance = saved == 1 || saved == 2 ? saved : 0;
         m_showOhlc = preferences["showOhlc"].toBool(true);
         m_showVolume = preferences["showVolume"].toBool(true);
+        m_logScale = preferences["logScale"].toBool(true);
         m_showCrosshair = preferences["showCrosshair"].toBool(true);
         m_showWatermark = preferences["showWatermark"].toBool(false);
         m_showLastPriceLine = preferences["showLastPriceLine"].toBool(true);
         m_showDrawingTools = preferences["showDrawingTools"].toBool(true);
         m_drawingMagnet = preferences["drawingMagnet"].toBool(false);
+        m_keepDrawingTool = preferences["keepDrawingTool"].toBool(false);
+        const QJsonObject drawn = preferences["drawingDefaults"].toObject();
+        for (const QString &kind : drawings::kinds()) {
+            const QVariantMap saved = drawn[kind].toObject().toVariantMap();
+            drawings::Defaults defaults = drawings::defaultsOf(kind);
+            drawings::change(defaults.style, saved, kind);
+            if (drawings::remembersExtending(kind))
+                defaults.extendRight = saved.value("extendRight", defaults.extendRight).toBool();
+            if (defaults != drawings::defaultsOf(kind))
+                m_drawingDefaults[kind] = defaults;
+        }
         m_primaryChart.m_adjust = preferences["adjustType"] == "none" ? AdjustType::None : AdjustType::Forward;
     }
     loadWatchlist(legacyWatchlist.isEmpty() ? m_dataDirectory + "/watchlist.json" : legacyWatchlist);
@@ -467,10 +481,7 @@ void Backend::loadWatchlist(const QString &legacyPath) {
             fill(symbols);
             return;
         }
-        // Set aside rather than overwritten by the next save; if even that
-        // fails, nothing is saved.
-        const QString aside = file.fileName() + ".broken-" + QString::number(QDateTime::currentSecsSinceEpoch());
-        if (!file.rename(aside))
+        if (!setAside(file))
             m_dataDirectory.clear();
         setStorageError("watchlist", tr("The saved watchlist can't be read"));
         fill(defaults);
@@ -523,6 +534,14 @@ void Backend::toggleShowOhlc() {
     savePreferences();
 }
 
+void Backend::setLogScale(bool log) {
+    if (log == m_logScale)
+        return;
+    m_logScale = log;
+    emit logScaleChanged();
+    savePreferences();
+}
+
 void Backend::toggleShowVolume() {
     m_showVolume = !m_showVolume;
     emit showVolumeChanged();
@@ -559,19 +578,71 @@ void Backend::toggleDrawingMagnet() {
     savePreferences();
 }
 
+void Backend::toggleKeepDrawingTool() {
+    m_keepDrawingTool = !m_keepDrawingTool;
+    emit keepDrawingToolChanged();
+    savePreferences();
+}
+
+void Backend::rememberDrawingDefaults(const QString &kind, drawings::Defaults defaults) {
+    const drawings::Defaults usual = drawings::defaultsOf(kind);
+    if (!drawings::remembersExtending(kind))
+        defaults.extendRight = usual.extendRight;
+    if (defaults == drawingDefaults(kind))
+        return;
+    if (defaults == usual)
+        m_drawingDefaults.remove(kind);
+    else
+        m_drawingDefaults[kind] = defaults;
+    savePreferences();
+    for (const auto &chart : alive(m_charts))
+        if (chart)
+            emit chart->drawingDefaultsChanged();
+}
+
+QJsonObject Backend::readPreferences() {
+    QFile file(m_preferencesPath);
+    if (!QFileInfo(file).isFile())
+        return {};
+    const bool opened = file.open(QIODevice::ReadOnly);
+    const QJsonDocument saved = QJsonDocument::fromJson(opened ? file.readAll() : QByteArray());
+    file.close();
+    if (!saved.isObject()) {
+        if (!setAside(file))
+            m_preferencesPath.clear();
+        setStorageError("prefs", tr("The saved settings can't be read"));
+    }
+    return saved.object();
+}
+
 // Keeps any unknown keys in the file.
 void Backend::savePreferences() {
     if (m_preferencesPath.isEmpty())
         return;
-    QJsonObject preferences = readPreferences(m_preferencesPath);
+    QJsonObject preferences = readPreferences();
+    if (m_preferencesPath.isEmpty())
+        return;
     preferences["appearanceMode"] = m_appearance;
     preferences["showOhlc"] = m_showOhlc;
     preferences["showVolume"] = m_showVolume;
+    preferences["logScale"] = m_logScale;
     preferences["showCrosshair"] = m_showCrosshair;
     preferences["showWatermark"] = m_showWatermark;
     preferences["showLastPriceLine"] = m_showLastPriceLine;
     preferences["showDrawingTools"] = m_showDrawingTools;
     preferences["drawingMagnet"] = m_drawingMagnet;
+    preferences["keepDrawingTool"] = m_keepDrawingTool;
+    QJsonObject drawn;
+    for (auto of = m_drawingDefaults.cbegin(); of != m_drawingDefaults.cend(); ++of) {
+        QVariantMap defaults = drawings::toMap(of->style);
+        if (drawings::remembersExtending(of.key()))
+            defaults["extendRight"] = of->extendRight;
+        drawn[of.key()] = QJsonObject::fromVariantMap(defaults);
+    }
+    if (drawn.isEmpty())
+        preferences.remove("drawingDefaults");
+    else
+        preferences["drawingDefaults"] = drawn;
     preferences["adjustType"] = adjustType() == int(AdjustType::None) ? "none" : "forward";
     QSaveFile file(m_preferencesPath);
     setStorageError("prefs", saveJson(file, preferences) ? QString() : tr("The settings can't be saved: %1").arg(file.errorString()));
@@ -587,8 +658,7 @@ void Backend::loadDrawings() {
     const QJsonDocument saved = QJsonDocument::fromJson(opened ? file.readAll() : QByteArray());
     file.close();
     if (!saved.isObject()) {
-        // Set aside like a broken watchlist.
-        if (!file.rename(m_drawingsPath + ".broken-" + QString::number(QDateTime::currentSecsSinceEpoch())))
+        if (!setAside(file))
             m_drawingsPath.clear();
         setStorageError("drawings", tr("The saved drawings can't be read"));
         return;
@@ -604,6 +674,7 @@ void Backend::loadDrawings() {
             ChartDrawing drawing{entry["period"].toInt(-1), entry["p1"].toDouble(none), entry["t1"].toInteger(),
                                  entry["p2"].toDouble(none), entry["t2"].toInteger(),
                                  *kind, entry["extendRight"].toBool(true), entry["offset"].toDouble()};
+            drawings::change(drawing.style, entry["style"].toObject().toVariantMap(), drawings::kindName(drawing));
             if (!drawings::settle(drawing))
                 continue;
             drawing.id = m_nextDrawingId[symbol.key()]++;
@@ -630,9 +701,11 @@ void Backend::saveDrawings() {
                     entry["kind"] = drawings::kindName(drawing);
                 if (drawings::extends(drawing))
                     entry["extendRight"] = drawing.extendRight;
-                if (drawing.kind == Kind::Channel)
+                if (drawing.kind == Kind::Channel || drawing.kind == Kind::Ratio)
                     entry["offset"] = drawing.offset;
             }
+            if (drawing.style != drawings::defaultsOf(drawings::kindName(drawing)).style)
+                entry["style"] = QJsonObject::fromVariantMap(drawings::toMap(drawing.style));
             entries << entry;
         }
         if (!entries.isEmpty())

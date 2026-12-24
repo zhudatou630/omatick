@@ -345,6 +345,14 @@ bool same(const QList<double> &a, const QList<double> &b) {
     return true;
 }
 
+void toggleExtend(Backend &backend, int index) {
+    bool extended = false;
+    for (const QVariantList all = backend.currentDrawings(); const QVariant &each : all)
+        if (each.toMap()["index"].toInt() == index)
+            extended = each.toMap()["extendRight"].toBool();
+    backend.styleDrawing(index, {{"extendRight", !extended}});
+}
+
 // A minute apart from 09:30 on 2024-01-02 in Shanghai.
 QVector<omatick::IntradayPoint> intradayPoints(int count, double price, double average) {
     QVector<omatick::IntradayPoint> points;
@@ -366,8 +374,10 @@ struct Shown {
     QQuickWindow *window = nullptr;
     QQuickItem *root = nullptr;
     CandleChartItem *chart = nullptr;
+    bool log = false; // Places are easier to tell without.
 
     bool show() {
+        backend.setLogScale(log);
         backend.setDebounceInterval(10);
         backend.setChartPeriod(4);
         QObject::connect(&engine, &QQmlEngine::warnings, &engine, [this](const QList<QQmlError> &errors) {
@@ -1137,12 +1147,24 @@ private slots:
             QCOMPARE(backend.appearanceMode(), 2);
         }
         QCOMPARE(QJsonDocument::fromJson(read(path)).object(),
-                 (QJsonObject{{"other", true}, {"appearanceMode", 2}, {"showOhlc", true}, {"showVolume", true}, {"showCrosshair", true}, {"showWatermark", false}, {"showLastPriceLine", true}, {"showDrawingTools", true}, {"drawingMagnet", false}, {"adjustType", "forward"}}));
+                 (QJsonObject{{"other", true}, {"appearanceMode", 2}, {"showOhlc", true}, {"showVolume", true}, {"logScale", true}, {"showCrosshair", true}, {"showWatermark", false}, {"showLastPriceLine", true}, {"showDrawingTools", true}, {"drawingMagnet", false}, {"keepDrawingTool", false}, {"adjustType", "forward"}}));
         QCOMPARE(Backend(nullptr, dir.path()).appearanceMode(), 2);
         for (const char *broken : {"nonsense", "{\"appearanceMode\": 7}", "[1]"}) {
             QVERIFY(write(path, broken));
             QCOMPARE(Backend(nullptr, dir.path()).appearanceMode(), 0);
         }
+        // What can't be read is kept, not written over by the next change.
+        const auto aside = [&] { return QDir(dir.path()).entryList({"prefs.json.broken-*"}); };
+        for (const QString &name : aside())
+            QVERIFY(QFile::remove(dir.filePath(name)));
+        QVERIFY(write(path, "{\"drawingDefaults\": "));
+        Backend backend(nullptr, dir.path());
+        QVERIFY(backend.errorMessage().contains("settings"));
+        backend.setLogScale(false);
+        QVERIFY(backend.errorMessage().isEmpty());
+        QCOMPARE(aside().size(), 1);
+        QCOMPARE(read(dir.filePath(aside()[0])), QByteArray("{\"drawingDefaults\": "));
+        QVERIFY(!Backend(nullptr, dir.path()).logScale());
     }
 
     void drawingsSurviveARestart() {
@@ -1163,7 +1185,9 @@ private slots:
             backend.addTrendLine(200, 2.5, 100, 1.5); // Later end first.
             backend.addHorizontalLine(410.5);
             QCOMPARE(changes.size(), 2);
-            QCOMPARE(line(backend, 0), (QVariantMap{{"index", 0}, {"kind", "trend"}, {"period", 4}, {"price1", 1.5},
+            QVariantMap first = line(backend, 0);
+            QCOMPARE(first.take("style").toMap()["width"].toInt(), 1);
+            QCOMPARE(first, (QVariantMap{{"index", 0}, {"kind", "trend"}, {"period", 4}, {"price1", 1.5},
                                                     {"time1", 100LL}, {"price2", 2.5}, {"time2", 200LL},
                                                     {"offset", 0.0}, {"extendRight", false}}));
 
@@ -1302,10 +1326,10 @@ private slots:
             backend.updateHorizontalLine(2, 3);
             backend.updateShape(0, "rect", 3, 3, 4, 4);
             backend.updateShape(1, "rect", 3, 3, 4, 4);
-            backend.toggleDrawingExtend(1);
-            backend.toggleDrawingExtend(2);
-            backend.toggleDrawingExtend(-1);
-            backend.toggleDrawingExtend(7);
+            toggleExtend(backend, 1);
+            toggleExtend(backend, 2);
+            toggleExtend(backend, -1);
+            toggleExtend(backend, 7);
             backend.addShape("rect", 5, 1, 5, 2);
             backend.addShape("rect", 5, 1, 6, 1); // No height.
             backend.updateShape(2, "rect", 5, 1, 6, 1);
@@ -1314,8 +1338,8 @@ private slots:
 
             backend.updateTrendLine(0, 3, 4, 4, 4); // A line may well be level.
             backend.updateShape(6, "rect", 40, 1, 30, 2);
-            backend.toggleDrawingExtend(4);
-            backend.toggleDrawingExtend(5);
+            toggleExtend(backend, 4);
+            toggleExtend(backend, 5);
             QCOMPARE(changes.size(), 4);
         }
         Backend backend(nullptr, dir.path());
@@ -1347,9 +1371,9 @@ private slots:
             backend.addShape("fib", 10, 5, 20, 5);
             backend.addShape("circle", 10, 5, 20, 6); // or not known.
             backend.updateShape(1, "fib", 10, 5, 20, 6);
-            backend.toggleDrawingExtend(0);
+            toggleExtend(backend, 0);
             QCOMPARE(changes.size(), 0);
-            backend.toggleDrawingExtend(1);
+            toggleExtend(backend, 1);
             backend.updateShape(1, "channel", 10, 6, 20, 5, 3);
             saved = backend.currentDrawings();
             QCOMPARE(saved[0].toMap()["time2"].toLongLong(), 7);
@@ -1374,6 +1398,118 @@ private slots:
         QCOMPARE(kinds(backend), QStringList{"rect"});
     }
 
+    void drawingStylesAreKept() {
+        QTemporaryDir dir;
+        const auto drawing = [](const Backend &backend, int at) { return backend.currentDrawings().value(at).toMap(); };
+        const auto style = [&](const Backend &backend, int at) { return drawing(backend, at)["style"].toMap(); };
+        const auto shown = [&](const Backend &backend, int at) {
+            QStringList all;
+            for (const QVariant &level : style(backend, at)["levels"].toList())
+                if (level.toMap()["shown"].toBool())
+                    all << QString::number(level.toMap()["ratio"].toDouble());
+            return all.join(' ');
+        };
+        const QString usual = "0 0.236 0.382 0.5 0.618 0.786 1";
+        {
+            Backend backend(nullptr, dir.path());
+            backend.setChartPeriod(4);
+            ChartController &chart = *backend.primaryChart();
+            backend.addShape("fib", 10, 5, 20, 6, 0, true);
+            backend.addShape("rect", 10, 5, 20, 6);
+            backend.addTrendLine(10, 5, 20, 6);
+            QCOMPARE(shown(backend, 0), usual);
+            const QVariantMap plain = style(backend, 1);
+
+            // The next of the kind is like the last one that was changed, the others stay.
+            backend.styleDrawing(1, {{"color", 2}, {"width", 3}, {"dashed", true}});
+            backend.styleDrawing(2, {{"extendRight", true}});
+            QVariantList levels = style(backend, 0)["levels"].toList();
+            levels[1] = QVariantMap{{"ratio", 0.25}, {"shown", true}};
+            levels[3] = QVariantMap{{"ratio", 0.5}, {"shown", false}};
+            backend.styleDrawing(0, {{"levels", levels}, {"extendRight", false}});
+            backend.addShape("rect", 30, 5, 40, 6);
+            QCOMPARE(style(backend, 3), style(backend, 1));
+            QCOMPARE(style(backend, 3)["color"].toInt(), 2);
+            QCOMPARE(style(backend, 2), plain);
+            QCOMPARE(shown(backend, 0), QString("0 0.25 0.382 0.618 0.786 1"));
+            // A trendline that goes on is a ray, which is another tool.
+            QVERIFY(!chart.drawingDefaults()["trend"].toMap()["extendRight"].toBool());
+            QVERIFY(!chart.drawingDefaults()["fib"].toMap()["extendRight"].toBool());
+
+            // One of the two stays, and nothing is out of range.
+            backend.styleDrawing(3, {{"border", false}, {"fill", false}, {"width", 9}, {"color", 7}});
+            QVERIFY(style(backend, 3)["border"].toBool() != style(backend, 3)["fill"].toBool());
+            QCOMPARE(style(backend, 3)["width"].toInt(), 3);
+            QCOMPARE(style(backend, 3)["color"].toInt(), -1);
+            backend.undoDrawing();
+            QCOMPARE(style(backend, 3), style(backend, 1));
+            // A copy is like what it was made of, and moving changes no style.
+            chart.copyDrawing(1, 50, 5, 60, 6);
+            backend.updateShape(1, "rect", 11, 5, 21, 6);
+            QCOMPARE(style(backend, 4), style(backend, 1));
+            QCOMPARE(style(backend, 1)["color"].toInt(), 2);
+            backend.styleDrawing(3, {{"width", 2}});
+            backend.toggleKeepDrawingTool();
+        }
+        Backend backend(nullptr, dir.path());
+        backend.setChartPeriod(4);
+        QVERIFY(backend.keepDrawingTool());
+        // A retracement never has neither its levels nor the line between its points.
+        QVariantList none = style(backend, 0)["levels"].toList();
+        for (QVariant &level : none)
+            level = QVariantMap{{"ratio", level.toMap()["ratio"]}, {"shown", false}};
+        backend.styleDrawing(0, {{"levels", none}, {"joined", false}});
+        QVERIFY(style(backend, 0)["joined"].toBool());
+        backend.undoDrawing();
+        backend.styleDrawing(0, {{"joined", true}, {"levels", style(backend, 0)["levels"]}});
+        QCOMPARE(style(backend, 1)["color"].toInt(), 2);
+        QCOMPARE(shown(backend, 0), QString("0 0.25 0.382 0.618 0.786 1"));
+        backend.addShape("rect", 70, 5, 80, 6);
+        QCOMPARE(style(backend, 5)["width"].toInt(), 2);
+        const QVariantMap fib = backend.primaryChart()->drawingDefaults()["fib"].toMap();
+        QCOMPARE(fib["style"].toMap(), style(backend, 0));
+        QVERIFY(!fib["extendRight"].toBool());
+
+        // The levels alone, and then everything.
+        backend.styleDrawing(0, {{"color", 1}});
+        backend.styleDrawing(0, {{"levels", QVariantList()}});
+        QCOMPARE(shown(backend, 0), usual);
+        QCOMPARE(style(backend, 0)["color"].toInt(), 1);
+        backend.primaryChart()->resetDrawingStyle(0);
+        QCOMPARE(style(backend, 0)["color"].toInt(), -1);
+        QVERIFY(drawing(backend, 0)["extendRight"].toBool());
+        const QJsonObject preferences = QJsonDocument::fromJson(read(dir.filePath("prefs.json"))).object();
+        QCOMPARE(preferences["drawingDefaults"].toObject().keys(), QStringList{"rect"});
+    }
+
+    void ratiosHaveAStopAndATarget() {
+        QTemporaryDir dir;
+        {
+            Backend backend(nullptr, dir.path());
+            backend.setChartPeriod(4);
+            QSignalSpy changes(&backend, &Backend::drawingsChanged);
+            backend.addShape("ratio", 10, 100, 20, 95, -3); // Both on one side,
+            backend.addShape("ratio", 10, 100, 20, 95, 0);  // no target,
+            backend.addShape("ratio", 10, 100, 20, 100, 5); // or no risk.
+            backend.addShape("ratio", 10, 100, 10, 95, 5);
+            QCOMPARE(changes.size(), 0);
+            backend.addShape("ratio", 10, 100, 20, 95, 10, true);
+            backend.addShape("ratio", 20, 100, 10, 104, -8); // Short, and drawn to the left.
+            backend.updateShape(0, "ratio", 10, 100, 20, 101, 10);
+            QCOMPARE(changes.size(), 2);
+        }
+        Backend backend(nullptr, dir.path());
+        backend.setChartPeriod(4);
+        const QVariantMap longer = backend.currentDrawings()[0].toMap();
+        const QVariantMap shorter = backend.currentDrawings()[1].toMap();
+        QCOMPARE(longer["kind"].toString(), QString("ratio"));
+        QCOMPARE(longer["offset"].toDouble(), 10.0);
+        QVERIFY(!longer["extendRight"].toBool());
+        QCOMPARE(shorter["time1"].toLongLong(), 10);
+        QCOMPARE(shorter["price1"].toDouble(), 100.0);
+        QCOMPARE(shorter["price2"].toDouble(), 104.0);
+    }
+
     void drawingsAreUndone() {
         QTemporaryDir dir;
         Backend backend(nullptr, dir.path());
@@ -1385,7 +1521,7 @@ private slots:
             [&] { backend.addHorizontalLine(5); },
             [&] { backend.addTrendLine(1, 1, 2, 2); },
             [&] { backend.addShape("rect", 1, 1, 2, 2); },
-            [&] { backend.toggleDrawingExtend(1); },
+            [&] { toggleExtend(backend, 1); },
             [&] { backend.updateHorizontalLine(0, 6); },
             [&] { backend.updateTrendLine(1, 1, 3, 2, 4); },
             [&] { backend.updateShape(2, "rect", 1, 3, 2, 4); },
@@ -4529,7 +4665,7 @@ private slots:
         QVERIFY(!chart.mapHorizontal(std::numeric_limits<double>::quiet_NaN())["valid"].toBool());
         // Outside of what is loaded, or both on one candle.
         QVERIFY(!chart.mapTrend(at(0) - 1, 100, at(9), 100)["valid"].toBool());
-        QVERIFY(!chart.mapTrend(at(9), 100, bars.last().timestamp + 1, 100)["valid"].toBool());
+        QVERIFY(!chart.mapTrend(at(9), 100, bars.last().timestamp + 86400LL * 5000, 100)["valid"].toBool()); // Too far ahead.
         QVERIFY(!chart.mapTrend(at(9), 100, at(9) + 5, 100)["valid"].toBool());
         // Between two candles is the first of them.
         QCOMPARE(chart.mapTrend(at(5) + 5, 100, at(9) + 5, 100), chart.mapTrend(at(5), 100, at(9), 100));
@@ -4635,13 +4771,68 @@ private slots:
         QCOMPARE(chart.mapTrend(at(last), 100, at(last - 36), 95)["timeText1"].toString(), QString("01-15 15:00"));
 
         QVERIFY(!chart.mapRange(at(0) - 1, 1, at(3), 1)["valid"].toBool());
-        QVERIFY(!chart.mapRange(at(3), 1, at(last) + 1, 1)["valid"].toBool());
+        QCOMPARE(chart.mapRange(at(3), 1, at(last) + 1, 1), chart.mapRange(at(3), 1, at(last), 1));
         QVERIFY(!chart.mapRange(at(3), std::numeric_limits<double>::infinity(), at(4), 1)["valid"].toBool());
         QCOMPARE(chart.mapRange(at(3), 0, at(4), 1)["percent"].toDouble(), 0.0);
         chart.setLogScale(true);
         QVERIFY(!chart.mapRange(at(3), 0, at(4), 1)["valid"].toBool());
         chart.setPeriod(0);
         QVERIFY(!chart.mapRange(at(3), 1, at(4), 1)["valid"].toBool());
+    }
+
+    void candlesToComeHaveTheirTimes() {
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        const auto next = [&](int count) { // Beside the newest, and that itself.
+            QStringList times;
+            const double x = chart.inspectAt(931)["snapX"].toDouble();
+            for (int i = 0; i <= count; ++i) {
+                const QVariantMap at = chart.pointAt(x + i * chart.barStep(), 100);
+                times << at["timeText"].toString();
+                // Where it says it is, also once it is only known by its time.
+                const QVariantMap back = chart.mapRange(at["timestamp"].toLongLong(), 100, at["timestamp"].toLongLong(), 100);
+                if (!back["valid"].toBool() || std::abs(back["x1"].toDouble() - x - i * chart.barStep()) > 1e-6)
+                    times << "misplaced";
+            }
+            return times.join(", ");
+        };
+        const auto hourly = [](const char *zone, std::initializer_list<std::pair<QTime, int>> hours) { return sessionBars(QTimeZone(zone), 20, 60, hours); };
+        chart.setPeriod(3);
+        chart.setTimeZoneId("Asia/Hong_Kong"); // Up to a Friday.
+        chart.setCandles(hourly("Asia/Hong_Kong", {{QTime(9, 30), 150}, {QTime(13, 0), 180}}));
+        QCOMPARE(next(7), QString("01-23 15:00, 01-26 09:30, 01-26 10:30, 01-26 11:30, 01-26 13:00, 01-26 14:00, 01-26 15:00, 01-27 09:30"));
+        chart.setTimeZoneId("Asia/Shanghai");
+        chart.setCandles(hourly("Asia/Shanghai", {{QTime(9, 30), 120}, {QTime(13, 0), 120}}));
+        QCOMPARE(next(5), QString("01-23 14:00, 01-26 09:30, 01-26 10:30, 01-26 13:00, 01-26 14:00, 01-27 09:30"));
+        chart.setTimeZoneId("America/New_York");
+        chart.setCandles(hourly("America/New_York", {{QTime(9, 30), 390}}));
+        QCOMPARE(next(2), QString("01-23 15:30, 01-26 09:30, 01-26 10:30"));
+
+        const auto from = [&](int period, const QDate &day) {
+            chart.setPeriod(period);
+            chart.setTimeZoneId("Asia/Shanghai");
+            chart.setCandles({{QDateTime(day, QTime(0, 0), QTimeZone("Asia/Shanghai")).toSecsSinceEpoch(), 10, 12, 9, 11, 100, 1}});
+            return next(3);
+        };
+        QCOMPARE(from(4, QDate(2026, 12, 24)), QString("2026-12-24, 2026-12-25, 2026-12-28, 2026-12-29"));
+        QCOMPARE(from(5, QDate(2026, 12, 21)), QString("2026-12-21, 2026-12-28, 2027-01-04, 2027-01-11"));
+        QCOMPARE(from(6, QDate(2026, 11, 1)), QString("2026-11, 2026-12, 2027-01, 2027-02"));
+
+        // The candle that comes takes the place that was kept for it, and only what is there is read.
+        chart.setPeriod(4);
+        chart.setTimeZoneId({});
+        auto bars = dailyBars(200);
+        const CandleBar last = bars.takeLast();
+        chart.setCandles(bars);
+        QCOMPARE(chart.inspectAt(931)["index"].toInt(), 198);
+        QVERIFY(!chart.pointAt(931, 100, true)["snapped"].toBool());
+        const auto apart = [&] { return chart.mapRange(bars[150].timestamp, 1, last.timestamp + 86400, 1)["bars"].toInt(); };
+        const int before = apart();
+        bars << last;
+        chart.setCandles(bars);
+        QVERIFY(std::abs(apart() - before) <= 2); // These have weekends.
+        chart.pan(400); // Away from the newest there is no such place.
+        QCOMPARE(chart.pointAt(931, 100)["timestamp"], chart.inspectAt(931)["timestamp"]);
     }
 
     void drawingsKeepTheirShapeWhenMoved() {
@@ -4674,8 +4865,8 @@ private slots:
         // The ends keep their distance at either end of what is loaded, in either order.
         const qsizetype last = bars.size() - 1;
         QVariantMap moved = chart.translateDrawing(false, at(70), 96, at(60), 104, 1e12, 0);
-        QCOMPARE(moved["time1"].toLongLong(), at(last));
-        QCOMPARE(moved["time2"].toLongLong(), at(last - 10));
+        QCOMPARE(chart.mapRange(at(last), 1, moved["time1"].toLongLong(), 1)["bars"].toInt(), 2000 / 6 * 6 + 6); // Whole days of candles to come.
+        QCOMPARE(chart.mapRange(moved["time2"].toLongLong(), 1, moved["time1"].toLongLong(), 1)["bars"].toInt(), 10);
         moved = chart.translateDrawing(false, at(60), 96, at(70), 104, -1e12, 0);
         QCOMPARE(moved["time1"].toLongLong(), at(0));
         QCOMPARE(moved["time2"].toLongLong(), at(10));
@@ -4917,7 +5108,7 @@ private slots:
         QTRY_VERIFY(item(left, "drawing0"));
         click(left, 250, 225);
         QCOMPARE(left->property("selectedDrawing").toInt(), 0);
-        QVERIFY(item(left, "deletePick")->isVisible() && !item(right, "deletePick")->isVisible());
+        QVERIFY(!left->property("picked").isNull() && right->property("picked").isNull());
         click(right, 200, 200);
         QCOMPARE(left->property("selectedDrawing").toInt(), -1);
 
@@ -5340,7 +5531,7 @@ private slots:
         QTest::qWait(50);
         click(100, 154);
         QCOMPARE(selected(), 0);
-        QVERIFY(item(root, "deletePick")->isVisible());
+        QVERIFY(item(root, "deletePick")->isEnabled());
         QCOMPARE(chart->height(), height);
         const auto at = trend();
         const double beyond = 600;
@@ -5350,9 +5541,7 @@ private slots:
         QCOMPARE(selected(), -1); // It ends where it was drawn to,
         click(400, middle);
         QCOMPARE(selected(), 1);
-        auto *ray = item(root, "extendPick");
-        QTest::qWait(50); // Until it is in its place.
-        QTest::mouseClick(window, Qt::LeftButton, {}, ray->mapToScene(QPointF(4, 4)).toPoint(), 500);
+        backend.styleDrawing(1, {{"extendRight", true}});
         QVERIFY(line(1)["extendRight"].toBool());
         QCOMPARE(selected(), 1);
         click(200, 50);
@@ -5519,7 +5708,7 @@ private slots:
             }
         };
         check(content);
-        QCOMPARE(rows, 32);
+        QCOMPARE(rows, 33);
         QTest::keyClick(window, '?');
         QTRY_VERIFY(!help->property("visible").toBool());
 
@@ -5885,9 +6074,9 @@ private slots:
         QCOMPARE(backend.appearanceMode(), 0);
 
         QTest::keyClick(window, Qt::Key_L, Qt::AltModifier);
-        QVERIFY(chart->logScale());
-        QTest::keyClick(window, Qt::Key_L, Qt::AltModifier);
         QVERIFY(!chart->logScale());
+        QTest::keyClick(window, Qt::Key_L, Qt::AltModifier);
+        QVERIFY(chart->logScale());
         QTest::keyClick(window, Qt::Key_3, Qt::AltModifier);
         QCOMPARE(backend.chartPeriod(), 2);
         QTest::keyClick(window, Qt::Key_Space);
@@ -6378,7 +6567,7 @@ private slots:
         const QPointF middle((start["x1"].toDouble() + start["x2"].toDouble()) / 2, (start["y1"].toDouble() + start["y2"].toDouble()) / 2);
         shown.click(middle.x(), middle.y());
         QCOMPARE(shown.selected(), 0);
-        QVERIFY(shown.visible("timeSpan") && shown.visible("extendPick"));
+        QVERIFY(shown.visible("timeSpan") && shown.part("stylePick")->isEnabled());
         shown.drag(middle, middle + QPointF(80, 40));
         QVERIFY(near(placed(0)["x1"], start["x1"].toDouble() + 80) && near(placed(0)["x2"], start["x2"].toDouble() + 80));
         QVERIFY(near(placed(0)["y1"], start["y1"].toDouble() + 40) && near(placed(0)["y2"], start["y2"].toDouble() + 40));
@@ -6397,7 +6586,7 @@ private slots:
         QVERIFY(!shown.visible("snapRing"));
         QCOMPARE(count(), 1);
         // and with Ctrl its body leaves a copy, once let go.
-        shown.press("extendPick");
+        toggleExtend(backend, 0);
         const auto kept = shown.drawing(0);
         const auto from = placed(0);
         const QPointF body((from["x1"].toDouble() + from["x2"].toDouble()) / 2, (from["y1"].toDouble() + from["y2"].toDouble()) / 2);
@@ -6470,7 +6659,7 @@ private slots:
             QCOMPARE(shown.selected(), -1);
         }
         shown.click(400, 150);
-        QVERIFY(!shown.visible("extendPick") && shown.visible("deletePick"));
+        QVERIFY(shown.part("deletePick")->isEnabled());
         const auto box = placed(0);
         shown.drag({400, 150}, {440, 170});
         QVERIFY(near(placed(0)["x1"], box["x1"].toDouble() + 40) && near(placed(0)["y2"], box["y2"].toDouble() + 20));
@@ -6535,7 +6724,7 @@ private slots:
         const auto upright = shown.drawing(0);
         shown.click(chart->pointAt(200, 0)["snapX"].toDouble() + 2, 350);
         QCOMPARE(shown.selected(), 0);
-        QVERIFY(shown.visible("deletePick") && !shown.visible("extendPick"));
+        QVERIFY(shown.part("deletePick")->isEnabled());
         shown.drag({200, 350}, {280, 250});
         QVERIFY(std::abs(chart->mapRange(shown.drawing(0)["time1"].toLongLong(), 1, upright["time1"].toLongLong(), 1)["bars"].toInt() - 10) <= 1);
         QCOMPARE(shown.drawing(0)["price1"], upright["price1"]);
@@ -6561,7 +6750,7 @@ private slots:
         shown.click(400, 240);
         shown.click(360, 210);
         QCOMPARE(shown.selected(), 1);
-        QVERIFY(shown.visible("extendPick"));
+        QVERIFY(shown.part("stylePick")->isEnabled());
         const auto narrow = shown.drawing(1);
         shown.drag({400, 200}, {400, 160});
         QVERIFY2(near(shown.drawing(1)["offset"].toDouble(), priceAt(0, 160) - priceAt(0, 280)), qPrintable(shown.drawing(1)["offset"].toString()));
@@ -6614,7 +6803,11 @@ private slots:
         QTest::qWait(200);
         QCOMPARE(chart->paintCount(), painted); // All of that beside the chart.
 
-        shown.press("clearPick");
+        QTest::mouseClick(shown.window, Qt::RightButton, {}, shown.at(100, 200), 500);
+        QTRY_VERIFY(shown.popup("chartMenu")->property("opened").toBool());
+        auto *clear = shown.window->findChild<QQuickItem *>("clearMenuItem");
+        QTest::mouseClick(shown.window, Qt::LeftButton, {}, clear->mapToScene(QPointF(20, 10)).toPoint(), 500);
+        QTRY_VERIFY(!shown.popup("chartMenu")->property("visible").toBool());
         QCOMPARE(count(), 0);
         shown.key(Qt::Key_Z, Qt::ControlModifier);
         QCOMPARE(count(), 8);
@@ -6633,6 +6826,289 @@ private slots:
         QVERIFY(!shown.visible("toolRail"));
         QTRY_VERIFY(chart->mapToScene(QPointF(0, 0)).x() < left);
         QCOMPARE(periods(), above);
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowStylesTheDrawings() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        QObject *popup = shown.popup("drawingStyle");
+        const auto open = [&] { return popup->property("opened").toBool(); };
+        const auto part = [&](const char *name) { return item(popup->property("contentItem").value<QQuickItem *>(), name); };
+        const auto style = [&](int i) { return shown.drawing(i)["style"].toMap(); };
+        const auto press = [&](QQuickItem *on) {
+            QTest::qWait(50);
+            QTest::mouseClick(shown.window, Qt::LeftButton, {}, on->mapToScene(QPointF(on->width() / 2, on->height() / 2)).toPoint(), 500);
+        };
+        const auto doubleClick = [&](double x, double y) {
+            QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+            QTest::mouseDClick(shown.window, Qt::LeftButton, {}, shown.at(x, y));
+        };
+        const auto close = [&] {
+            shown.key(Qt::Key_Escape);
+            return QTest::qWaitFor([&] { return !popup->property("visible").toBool(); });
+        };
+        shown.move(300, 300);
+        QTest::qWait(200);
+        const int painted = chart->paintCount();
+        const int height = int(chart->height());
+
+        shown.key(Qt::Key_B, Qt::AltModifier);
+        shown.click(200, 150);
+        shown.click(400, 300);
+        QTRY_VERIFY(shown.part("drawing0"));
+        shown.click(300, 150);
+        QVERIFY(shown.part("stylePick")->isEnabled() && shown.part("deletePick")->isEnabled());
+        QCOMPARE(int(chart->height()), height);
+        shown.press("stylePick");
+        QTRY_VERIFY(open());
+        QVERIFY(part("fillSwitch")->isVisible() && !part("extendSwitch")->isVisible() && !part("resetLevels")->isVisible());
+        press(part("color3"));
+        press(part("width3"));
+        press(part("dashedPick"));
+        QCOMPARE(style(0)["color"].toInt(), 2);
+        QCOMPARE(style(0)["width"].toInt(), 3);
+        QVERIFY(style(0)["dashed"].toBool());
+        press(part("fillSwitch"));
+        QVERIFY(!style(0)["fill"].toBool() && style(0)["border"].toBool());
+        press(part("borderSwitch"));
+        QVERIFY(style(0)["fill"].toBool() && !style(0)["border"].toBool());
+        QVERIFY(close());
+        QCOMPARE(shown.selected(), 0);
+
+        // A retracement's levels, by a double click on it, which doesn't reset the view.
+        chart->pan(80);
+        const int offset = chart->rightOffset();
+        shown.key(Qt::Key_F, Qt::AltModifier);
+        shown.click(420, 350);
+        shown.click(520, 150);
+        QTRY_VERIFY(shown.part("drawing1"));
+        doubleClick(600, 250);
+        QTRY_VERIFY(open());
+        QCOMPARE(chart->rightOffset(), offset);
+        const auto level = [&](int i) { return style(1)["levels"].toList()[i].toMap(); };
+        press(item(part("level3"), "shown"));
+        QVERIFY(!level(3)["shown"].toBool());
+        press(item(part("level9"), "ratio"));
+        shown.key(Qt::Key_A, Qt::ControlModifier);
+        shown.type("4.236");
+        shown.key(Qt::Key_Return);
+        QCOMPARE(level(9)["ratio"].toDouble(), 4.236);
+        QVERIFY(level(9)["shown"].toBool());
+        press(item(part("level9"), "ratio"));
+        shown.key(Qt::Key_A, Qt::ControlModifier);
+        shown.type("x");
+        shown.key(Qt::Key_Return);
+        QCOMPARE(level(9)["ratio"].toDouble(), 4.236); // No number.
+        // What the lines say, and whether the points are joined.
+        const std::function<QString(QQuickItem *)> labelIn = [&](QQuickItem *of) {
+            QString text = of->property("text").toString();
+            for (auto *child : of->childItems())
+                if (!text.contains("0.618") && !text.contains("61.8"))
+                    text = labelIn(child);
+            return text;
+        };
+        const auto label = [&] { return labelIn(shown.part("drawing1")); };
+        QVERIFY2(label().startsWith("0.618  "), qPrintable(label()));
+        press(part("percentsPick"));
+        press(part("ratiosPick"));
+        QVERIFY2(label().startsWith("61.8%  "), qPrintable(label()));
+        press(part("pricesPick"));
+        QCOMPARE(label(), QString("61.8%"));
+        press(part("joinedSwitch"));
+        QVERIFY(!style(1)["joined"].toBool());
+        press(part("extendSwitch"));
+        QVERIFY(!shown.drawing(1)["extendRight"].toBool());
+        QVERIFY(close());
+
+        // The next one is the same.
+        shown.key(Qt::Key_F, Qt::AltModifier);
+        shown.click(560, 350);
+        shown.click(660, 150);
+        QTRY_VERIFY(shown.part("drawing2"));
+        QCOMPARE(style(2), style(1));
+        QVERIFY(!shown.drawing(2)["extendRight"].toBool());
+        shown.click(600, 150);
+        shown.press("stylePick");
+        QTRY_VERIFY(open());
+        press(part("resetLevels"));
+        QCOMPARE(style(2)["levels"].toList()[9].toMap()["ratio"].toDouble(), 2.618);
+        press(part("resetStyle"));
+        QVERIFY(shown.drawing(2)["extendRight"].toBool());
+        QVERIFY(close());
+        QTest::qWait(200);
+        QVERIFY(chart->paintCount() <= painted + 2); // For the pan alone.
+
+        // On nothing it still does.
+        doubleClick(100, 60);
+        QTRY_VERIFY(chart->rightOffset() < 0);
+        QVERIFY(!open());
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowRemembersTheLogarithmicAxis() {
+        QTemporaryDir dir;
+        {
+            Backend backend(nullptr, dir.path());
+            QVERIFY(backend.logScale()); // As it is at first.
+            backend.setLogScale(false);
+        }
+        QVERIFY(!Backend(nullptr, dir.path()).logScale());
+
+        Shown shown;
+        shown.log = true;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        QVERIFY(chart->logScale());
+
+        // Both lines of a channel are as steep, drawn in either order and wherever it is taken.
+        const auto slopes = [&] {
+            const auto d = shown.drawing(0);
+            const double early = d["price1"].toDouble();
+            const auto slope = [&](double times) {
+                const auto at = chart->mapTrend(d["time1"].toLongLong(), early * times, d["time2"].toLongLong(), d["price2"].toDouble() * times);
+                return at["y2"].toDouble() - at["y1"].toDouble();
+            };
+            return std::pair(slope(1), slope(1 + d["offset"].toDouble() / early));
+        };
+        shown.press("channelPick");
+        shown.click(480, 180);
+        shown.click(320, 340);
+        shown.click(400, 200);
+        QCOMPARE(shown.backend.currentDrawings().size(), 1);
+        QTRY_VERIFY(shown.part("drawing0"));
+        QVERIFY(std::abs(slopes().first - slopes().second) < 1e-6);
+        const auto handle = [&](const char *name) {
+            auto *anchor = item(shown.part("drawing0"), name);
+            return chart->mapFromItem(anchor, QPointF(anchor->width() / 2, anchor->height() / 2));
+        };
+        shown.click(360, 300);
+        QCOMPARE(shown.selected(), 0);
+        QVERIFY2(std::abs(handle("anchor3").y() - 200) < 6, qPrintable(QString::number(handle("anchor3").y()))); // Where the third click was.
+        const auto apart = [&] { return handle("anchor3").y() - (handle("anchor1").y() + handle("anchor2").y()) / 2; };
+        const double before = apart();
+        shown.drag(handle("anchor1"), handle("anchor1") + QPointF(0, 40));
+        QVERIFY(std::abs(apart() - before) < 1);
+
+        // A level under zero has no place on it, nor a line at the top instead.
+        const double price = chart->pointAt(300, 200)["price"].toDouble();
+        const auto day = [&](double x) { return chart->pointAt(x, 200)["timestamp"].toLongLong(); };
+        shown.backend.addShape("fib", day(500), price / 2, day(600), price);
+        QTRY_VERIFY(shown.part("drawing1"));
+        QVariantList levels = shown.drawing(1)["style"].toMap()["levels"].toList();
+        levels[9] = QVariantMap{{"ratio", 2.618}, {"shown", true}};
+        shown.backend.styleDrawing(1, {{"levels", levels}});
+        const auto lines = [&] { return shown.part("drawing1")->property("at").toMap()["levels"].toList().size(); };
+        QCOMPARE(lines(), 7);
+
+        shown.key(Qt::Key_L, Qt::AltModifier);
+        QCOMPARE(lines(), 8);
+        QVERIFY(!chart->logScale() && !shown.backend.logScale());
+        shown.press("paneLogScale");
+        QVERIFY(chart->logScale() && shown.backend.logScale());
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowDrawsPastTheNewest() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        chart->pan(-160); // Room for 28.
+        const double newest = chart->inspectAt(chart->width())["snapX"].toDouble();
+        const double x = newest + 120;
+        QVERIFY(x < chart->plotGeometry()["right"].toDouble());
+        shown.key(Qt::Key_T, Qt::AltModifier);
+        shown.click(300, 300);
+        shown.move(x, 200);
+        QVERIFY(shown.visible("crosshair") && std::abs(shown.part("crosshair")->x() - x) <= chart->barStep());
+        QCOMPARE(shown.text("cursorTimeTag"), chart->pointAt(x, 200)["timeText"].toString());
+        shown.click(x, 200);
+        QTRY_VERIFY(shown.part("drawing0"));
+        const auto placed = [&](const char *key) {
+            const auto d = shown.drawing(0);
+            return chart->mapTrend(d["time1"].toLongLong(), d["price1"].toDouble(), d["time2"].toLongLong(), d["price2"].toDouble())[key].toDouble();
+        };
+        QVERIFY(std::abs(placed("x2") - x) <= chart->barStep());
+        QCOMPARE(chart->rightOffset(), -28);
+        // Its end can be taken further, and all of it past the newest.
+        shown.click(x, 200);
+        QCOMPARE(shown.selected(), 0);
+        shown.drag({placed("x2"), placed("y2")}, {placed("x2") + 40, 150});
+        QVERIFY(std::abs(placed("x2") - x - 40) <= chart->barStep());
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowWeighsRiskAndReward() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        const auto priceAt = [&](double y) { return chart->pointAt(300, y)["price"].toDouble(); };
+        const auto near = [](double a, double b) { return std::abs(a - b) < 0.002 * std::abs(b); };
+        const auto count = [&] { return shown.backend.currentDrawings().size(); };
+        const auto text = [&](const char *drawing, const char *name) { return item(shown.part(drawing), name)->property("text").toString(); };
+
+        // Long: the stop is under the entry, right below it.
+        shown.key(Qt::Key_P, Qt::AltModifier);
+        QCOMPARE(shown.window->property("drawTool").toString(), QString("ratio"));
+        shown.click(300, 250);
+        shown.move(300, 300);
+        QVERIFY(shown.visible("preview"));
+        shown.click(300, 300);
+        shown.click(300, 330); // The target can't be there.
+        QCOMPARE(count(), 0);
+        shown.move(300, 150);
+        QVERIFY(item(shown.part("preview"), "reward")->isVisible());
+        shown.click(300, 150);
+        QCOMPARE(count(), 1);
+        QTRY_VERIFY(shown.part("drawing0"));
+        const QVariantMap first = shown.drawing(0);
+        QVERIFY(near(first["price1"].toDouble(), priceAt(250)) && near(first["price2"].toDouble(), priceAt(300)));
+        QVERIFY(near(first["price1"].toDouble() + first["offset"].toDouble(), priceAt(150)));
+        QVERIFY(first["time2"].toLongLong() > first["time1"].toLongLong());
+        QVERIFY2(text("drawing0", "reward").endsWith("\u200e2.00"), qPrintable(text("drawing0", "reward")));
+        QVERIFY(text("drawing0", "gain").contains('+') && text("drawing0", "loss").contains('-'));
+
+        // Each price is moved on its own, and none past the entry.
+        shown.click(350, 150);
+        QCOMPARE(shown.selected(), 0);
+        // Its tag stays beside it as the axis changes.
+        const auto tagged = [&] {
+            auto *tag = shown.part("entryTag");
+            return tag->isVisible() && std::abs(tag->y() + tag->height() / 2 - chart->mapHorizontal(first["price1"].toDouble())["y"].toDouble()) <= 1;
+        };
+        QVERIFY(tagged());
+        chart->scalePriceAxis(60);
+        QVERIFY(tagged());
+        chart->setLogScale(true);
+        QVERIFY(tagged());
+        // The prices count, not how far they are to see.
+        QVERIFY2(text("drawing0", "reward").endsWith("2.00"), qPrintable(text("drawing0", "reward")));
+        chart->setLogScale(false);
+        chart->resetAutoScale();
+        const double left = chart->mapRange(first["time1"].toLongLong(), 1, first["time2"].toLongLong(), 1)["x1"].toDouble();
+        const double right = chart->mapRange(first["time1"].toLongLong(), 1, first["time2"].toLongLong(), 1)["x2"].toDouble();
+        shown.drag({(left + right) / 2, 150}, {(left + right) / 2, 100});
+        QVERIFY2(text("drawing0", "reward").endsWith("3.00"), qPrintable(text("drawing0", "reward")));
+        shown.drag({left, 250}, {left, 200});
+        const QVariantMap entered = shown.drawing(0);
+        QVERIFY(near(entered["price1"].toDouble(), priceAt(200)));
+        QVERIFY(near(entered["price1"].toDouble() + entered["offset"].toDouble(), priceAt(100)));
+        QCOMPARE(entered["price2"], first["price2"]);
+        QVERIFY2(text("drawing0", "reward").endsWith("1.00"), qPrintable(text("drawing0", "reward")));
+        shown.drag({right, 300}, {right, 140});
+        QVERIFY(shown.drawing(0)["price2"].toDouble() < entered["price1"].toDouble());
+        shown.key(Qt::Key_Escape);
+
+        // Short is the other way round.
+        shown.press("ratioPick");
+        shown.click(500, 200);
+        shown.click(600, 150);
+        shown.click(600, 300);
+        QCOMPARE(count(), 2);
+        QTRY_VERIFY(shown.part("drawing1"));
+        QVERIFY2(text("drawing1", "reward").endsWith("2.00"), qPrintable(text("drawing1", "reward")));
+        QVERIFY(text("drawing1", "gain").contains('-') && text("drawing1", "loss").contains('+'));
         QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
     }
 
@@ -6748,8 +7224,7 @@ private slots:
         QCOMPARE(shown.selected(), 0);
         shown.drag({400, 300}, {500, 250}, Qt::ShiftModifier);
         QVERIFY(shown.visible("ruler"));
-        // The selected drawing's own take the place of these.
-        QVERIFY(shown.visible("deletePick") && !shown.visible("adjustPick") && !shown.visible("paneLogScale"));
+        QVERIFY(shown.part("deletePick")->isEnabled() && shown.visible("adjustPick") && shown.visible("paneLogScale"));
         backend.setAdjustType(1);
         QVERIFY(!shown.visible("ruler"));
         QCOMPARE(shown.selected(), -1);

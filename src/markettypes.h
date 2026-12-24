@@ -103,18 +103,46 @@ struct IntradayPoint {
     double turnover = 0.0;
 };
 
-// A line or a rectangle the user drew on the candles.
+// One of a retracement's lines.
+struct FibLevel {
+    double ratio = 0.0;
+    bool shown = true;
+    bool operator==(const FibLevel &) const = default;
+};
+
+// How a drawing looks. A kind that hasn't one of these has its default.
+struct DrawingStyle {
+    int color = -1;  // Into the palette for drawings, below zero for the kind's own.
+    int color2 = -1; // Of a ratio's part under the entry, the other being for that above it.
+    int width = 1;   // 1 to 3.
+    bool dashed = false;
+    bool border = true; // Of a rectangle or channel, which has this or the fill.
+    bool fill = true;
+    // Of a retracement: its lines, always as many, what is written on them, and
+    // whether its two points are joined.
+    QVector<FibLevel> levels;
+    bool ratios = true;
+    bool percents = false;
+    bool prices = true;
+    bool joined = true;
+    bool operator==(const DrawingStyle &) const = default;
+};
+
+// A line or a shape the user drew on the candles.
 struct ChartDrawing {
-    enum class Kind { Line, Rect, Vertical, Channel, Fib };
+    enum class Kind { Line, Rect, Vertical, Channel, Fib, Ratio };
     int period = 0; // 0 for a horizontal line, on every period; else on that ChartPeriod only.
     double price1 = 0.0;
     std::int64_t time1 = 0; // Unix seconds, the earlier end; a horizontal line has no times.
     double price2 = 0.0;
     std::int64_t time2 = 0;
-    Kind kind = Kind::Line;   // Of a rectangle the ends are opposite corners; a vertical line has one end twice.
+    // Of a rectangle the ends are opposite corners; a vertical line has one end
+    // twice. A ratio's prices are the entry and the stop.
+    Kind kind = Kind::Line;
     bool extendRight = false; // Whether a line, channel or retracement goes on past its later end.
-    double offset = 0.0;      // How far above the line between its ends a channel's other line is.
+    double offset = 0.0;      // How far above the line between its ends a channel's other line is, or above the entry a ratio's target.
     quint64 id = 0;           // Among its symbol's, in the order they were drawn. Not saved, and never used again.
+    DrawingStyle style{};
 
     bool isHorizontal() const { return period == 0; }
     bool operator==(const ChartDrawing &) const = default;

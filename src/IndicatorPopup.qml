@@ -80,33 +80,11 @@ Popup {
         }
     }
 
-    // Text that is handed over once it is finished, and then shows what came of it.
-    component Field: TextInput {
-        id: field
-        property string shown
-        signal entered(string value)
-        function submit() {
-            if (text !== shown)
-                entered(text)
-            text = shown
-        }
-        text: shown
-        onShownChanged: text = shown
-        onEditingFinished: submit()
-        onAccepted: popup.contentItem.forceActiveFocus()
-        color: popup.ink
-        selectionColor: theme.accent
-        selectedTextColor: theme.accentForeground
-        selectByMouse: true
-        clip: true
-        font.pixelSize: theme.textSize
-        font.features: ({ "tnum": 1 })
-        bottomPadding: 2
-        Rectangle {
-            anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-            height: 1
-            color: field.activeFocus ? popup.accentInk : popup.highlight
-        }
+    component Field: TextEntry {
+        ink: popup.ink
+        line: popup.highlight
+        accentInk: popup.accentInk
+        home: popup.contentItem
     }
 
     // A color of the palette, or a script's own; a click takes the palette's next.

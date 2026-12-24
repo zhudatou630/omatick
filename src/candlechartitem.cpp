@@ -445,6 +445,43 @@ void CandleChartItem::layOutDay() {
         m_day << m_day.last() + 60; // In Asia the closing auction has its own.
 }
 
+// shortcut: holidays count as trading days, so what is drawn past one moves
+// left by that many candles once they are there; needs the exchange's calendar.
+const QVector<qint64> &CandleChartItem::ahead() const {
+    constexpr int most = 2000; // More than there is room for beside the newest, on any screen.
+    const std::tuple of(m_bars.isEmpty() ? 0 : qint64(m_bars.last().timestamp), int(m_period), m_timeZoneId);
+    if (of == m_aheadOf)
+        return m_ahead;
+    m_aheadOf = of;
+    m_ahead.clear();
+    if (m_bars.isEmpty() || !candles())
+        return m_ahead;
+    const qint64 newest = m_bars.last().timestamp;
+    const QDateTime last = QDateTime::fromSecsSinceEpoch(newest, m_timeZone);
+    const auto weekday = [](QDate day) { return day.addDays(day.dayOfWeek() > 5 ? 8 - day.dayOfWeek() : 0); };
+    const int minutes = m_period == ChartPeriod::Min5 ? 5 : m_period == ChartPeriod::Min15 ? 15 : m_period == ChartPeriod::Min60 ? 60 : 0;
+    const auto hours = tradingHours(m_timeZoneId);
+    for (QDate day = last.date(); minutes && !hours.isEmpty() && m_ahead.size() < most; day = weekday(day.addDays(1)))
+        for (const auto &[open, close] : hours) {
+            const qint64 end = QDateTime(day, close, m_timeZone).toSecsSinceEpoch();
+            for (qint64 time = QDateTime(day, open, m_timeZone).toSecsSinceEpoch(); time < end; time += minutes * 60)
+                if (time > newest)
+                    m_ahead << time;
+        }
+    QDate day = last.date();
+    while (m_ahead.size() < most) {
+        if (minutes) {
+            m_ahead << newest + (m_ahead.size() + 1) * minutes * 60;
+            continue;
+        }
+        day = m_period == ChartPeriod::Day ? weekday(day.addDays(1))
+            : m_period == ChartPeriod::Week ? day.addDays(7)
+                                            : QDate(day.year(), day.month(), 1).addMonths(1);
+        m_ahead << QDateTime(day, last.time(), m_timeZone).toSecsSinceEpoch();
+    }
+    return m_ahead;
+}
+
 void CandleChartItem::setPeriod(int period) {
     if (period < int(ChartPeriod::Intraday) || period > int(ChartPeriod::Month) || period == int(m_period))
         return;
@@ -853,11 +890,16 @@ QVariantMap CandleChartItem::pointAt(qreal x, qreal y, bool magnet) const {
     double price = area.priceAt(y * m_pixelRatio);
     if (!std::isfinite(price) || (area.log && price <= 0))
         return {{"valid", false}};
-    const qsizetype index = nearest(area, x * m_pixelRatio);
+    qsizetype index = nearest(area, x * m_pixelRatio);
+    if (candles() && index == m_bars.size() - 1) { // Beside the newest is room for those to come.
+        const auto slot = [&](double at) { return qsizetype(std::floor((at - area.firstX) / area.step)); };
+        const qsizetype beside = std::min(slot(x * m_pixelRatio), slot(area.price.right()) - 1) - (area.count - 1);
+        index += std::clamp<qsizetype>(beside, 0, ahead().size());
+    }
     const bool inPlot = area.price.contains(QPointF(x, y) * m_pixelRatio);
     const double pointerY = y * m_pixelRatio;
     bool snapped = false;
-    if (magnet && inPlot && candles() && drawable(m_bars[index], area.log)) {
+    if (magnet && inPlot && candles() && index < m_bars.size() && drawable(m_bars[index], area.log)) {
         const CandleBar &bar = m_bars[index];
         double nearest = MagnetReach * m_pixelRatio;
         for (double value : {bar.open, bar.high, bar.low, bar.close}) {
@@ -870,7 +912,7 @@ QVariantMap CandleChartItem::pointAt(qreal x, qreal y, bool magnet) const {
             snapped = true;
         }
     }
-    const qint64 timestamp = candles() ? m_bars[index].timestamp : m_points[index].timestamp;
+    const qint64 timestamp = candles() ? timeAt(index) : qint64(m_points[index].timestamp);
     return {
         {"valid", true},
         {"inPlot", inPlot},
@@ -891,10 +933,20 @@ QVariantMap CandleChartItem::mapHorizontal(double price) const {
 }
 
 qsizetype CandleChartItem::indexAt(qint64 time) const {
-    if (m_bars.isEmpty() || time > m_bars.last().timestamp)
+    if (m_bars.isEmpty())
         return -1;
+    if (time > m_bars.last().timestamp) {
+        const QVector<qint64> &next = ahead();
+        if (next.isEmpty() || time > next.last())
+            return -1;
+        return m_bars.size() - 1 + (std::upper_bound(next.cbegin(), next.cend(), time) - next.cbegin());
+    }
     return std::upper_bound(m_bars.cbegin(), m_bars.cend(), time, [](qint64 t, const CandleBar &b) { return t < b.timestamp; })
         - m_bars.cbegin() - 1;
+}
+
+qint64 CandleChartItem::timeAt(qsizetype index) const {
+    return index < m_bars.size() ? qint64(m_bars[index].timestamp) : ahead()[index - m_bars.size()];
 }
 
 QVariantMap CandleChartItem::mapTrend(qint64 time1, double price1, qint64 time2, double price2) const {
@@ -921,15 +973,15 @@ QVariantMap CandleChartItem::mapRange(qint64 time1, double price1, qint64 time2,
     if (!candles() || !area.hasAxis || !std::isfinite(price1) || !std::isfinite(price2)
         || (area.log && std::min(price1, price2) <= 0) || index1 < 0 || index2 < 0)
         return {{"valid", false}};
-    const auto dayOf = [this](qsizetype index) { return QDateTime::fromSecsSinceEpoch(m_bars[index].timestamp, m_timeZone).date(); };
+    const auto dayOf = [this](qsizetype index) { return QDateTime::fromSecsSinceEpoch(timeAt(index), m_timeZone).date(); };
     return {
         {"valid", true},
         {"x1", center(area, index1) / m_pixelRatio},
         {"y1", area.y(price1) / m_pixelRatio},
         {"x2", center(area, index2) / m_pixelRatio},
         {"y2", area.y(price2) / m_pixelRatio},
-        {"timeText1", timeText(m_bars[index1].timestamp)},
-        {"timeText2", timeText(m_bars[index2].timestamp)},
+        {"timeText1", timeText(timeAt(index1))},
+        {"timeText2", timeText(timeAt(index2))},
         {"bars", int(std::abs(index2 - index1))},
         {"days", int(std::abs(dayOf(index1).daysTo(dayOf(index2))))},
         {"priceDiff", price2 - price1},
@@ -953,9 +1005,9 @@ QVariantMap CandleChartItem::translateDrawing(bool horizontal, qint64 time1, dou
         if (index1 < 0 || index2 < 0)
             return {{"valid", false}};
         const auto bars = qsizetype(std::clamp(std::round(dx * m_pixelRatio / area.step), -double(std::min(index1, index2)),
-                                               double(m_bars.size() - 1 - std::max(index1, index2))));
-        time1 = m_bars[index1 + bars].timestamp;
-        time2 = m_bars[index2 + bars].timestamp;
+                                               double(m_bars.size() - 1 + ahead().size() - std::max(index1, index2))));
+        time1 = timeAt(index1 + bars);
+        time2 = timeAt(index2 + bars);
     }
     if (!std::isfinite(price1) || (!horizontal && !std::isfinite(price2)))
         return {{"valid", false}};

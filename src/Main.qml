@@ -54,10 +54,10 @@ ApplicationWindow {
         { tool: "vline", name: qsTr("Vertical line"), keys: "", icon: "M9 1V7M9 11V17M7 9A2 2 0 1 0 11 9A2 2 0 1 0 7 9" },
         { tool: "channel", name: qsTr("Parallel channel"), keys: "Alt+C", icon: "M2 10L12 2M6 16L16 8", apart: true },
         { tool: "rect", name: qsTr("Rectangle"), keys: "Alt+B", icon: "M3 4.5H15V13.5H3Z" },
-        { tool: "fib", name: qsTr("Fibonacci retracement"), keys: "Alt+F", icon: "M2 3H16M2 8H16M2 11H16M2 15H16" }
+        { tool: "fib", name: qsTr("Fibonacci retracement"), keys: "Alt+F", icon: "M2 3H16M2 8H16M2 11H16M2 15H16" },
+        { tool: "ratio", name: qsTr("Risk and reward"), keys: "Alt+P", icon: "M3 2H15V16H3ZM3 11H15M9 8.5V4.5M7 6.5L9 4.5L11 6.5" }
     ]
     property string drawTool: ""
-    property bool keepTool: false
     property bool hideDrawings: false
     function cancelDrawing() {
         activeChart.clearTransient()
@@ -103,7 +103,7 @@ ApplicationWindow {
 
     // The shortcuts are off while a popup is up, and letters and digits are for
     // the search, so none of them is a shortcut by itself.
-    readonly property bool busy: search.visible || help.visible || indicatorsPopup.visible || settingsPopup.visible || chartMenu.visible || adjustMenu.visible
+    readonly property bool busy: search.visible || help.visible || indicatorsPopup.visible || settingsPopup.visible || drawingPopup.visible || chartMenu.visible || adjustMenu.visible
     onBusyChanged: if (!busy) content.forceActiveFocus()
     readonly property bool charting: !busy && activeChart.charting
     Shortcut { sequence: "/"; enabled: !win.busy; onActivated: search.open() }
@@ -138,6 +138,7 @@ ApplicationWindow {
     Shortcut { sequence: "Alt+B"; enabled: win.charting; onActivated: win.pickTool("rect") }
     Shortcut { sequence: "Alt+C"; enabled: win.charting; onActivated: win.pickTool("channel") }
     Shortcut { sequence: "Alt+F"; enabled: win.charting; onActivated: win.pickTool("fib") }
+    Shortcut { sequence: "Alt+P"; enabled: win.charting; onActivated: win.pickTool("ratio") }
     Shortcut {
         sequence: "Esc"
         enabled: !win.busy && (win.drawTool !== "" || win.activeChart.hasTransient)
@@ -428,6 +429,7 @@ ApplicationWindow {
                     chartInset: toolRail.visible ? toolRail.width : 0
                     controller: backend.primaryChart // qmllint disable missing-type
                     active: win.activeChart === chartPane
+                    covered: win.busy
                     indicatorsOpen: indicatorsPopup.visible
                     paper: win.paper
                     ink: win.ink
@@ -439,6 +441,8 @@ ApplicationWindow {
                     chartPalette: win.chartPalette
                     connected: win.connected
                     connectionState: backend.connectionState
+                    logScale: backend.logScale // To begin with: from then on it is the chart's own,
+                    onLogScaleChanged: backend.logScale = logScale // and this chart's is remembered.
                     showOhlc: backend.showOhlc
                     showVolume: backend.showVolume
                     showCrosshair: backend.showCrosshair
@@ -446,7 +450,7 @@ ApplicationWindow {
                     showLastPriceLine: backend.showLastPriceLine
                     drawingMagnet: backend.drawingMagnet
                     hideDrawings: win.hideDrawings
-                    keepTool: win.keepTool
+                    keepTool: backend.keepDrawingTool
                     drawTool: win.drawTool
                     periods: win.periods
                     tools: win.tools
@@ -459,6 +463,10 @@ ApplicationWindow {
                     onAdjustMenuRequested: target => {
                         win.activeChart = chartPane
                         adjustMenu.popup(target, Qt.point(0, target.height + 4))
+                    }
+                    onStyleRequested: {
+                        win.activeChart = chartPane
+                        drawingPopup.open()
                     }
                     onOpenIndicatorsRequested: indicatorId => {
                         win.activeChart = chartPane
@@ -492,14 +500,16 @@ ApplicationWindow {
             tools: win.tools
             tool: win.drawTool
             magnet: backend.drawingMagnet
-            staying: win.keepTool
+            staying: backend.keepDrawingTool
             hiding: win.hideDrawings
-            clearable: win.activeChart.controller.drawings.length > 0
+            holding: win.activeChart.picked !== null
+            styling: drawingPopup.visible
             onPicked: tool => win.pickTool(tool)
             onMagnetToggled: backend.toggleDrawingMagnet()
-            onStayingToggled: win.keepTool = !win.keepTool
+            onStayingToggled: backend.toggleKeepDrawingTool()
             onHidingToggled: { win.cancelDrawing(); win.hideDrawings = !win.hideDrawings }
-            onCleared: { win.cancelDrawing(); win.activeChart.controller.clearDrawings() }
+            onStyled: drawingPopup.open()
+            onDeleted: win.activeChart.deleteDrawing()
         }
     }
 
@@ -597,6 +607,12 @@ ApplicationWindow {
             text: qsTr("Automatic price axis")
             onTriggered: win.activeChart.chart.resetAutoScale()
         }
+        Entry {
+            objectName: "clearMenuItem"
+            enabled: win.activeChart.drawings.length > 0
+            text: qsTr("Delete all drawings")
+            onTriggered: { win.cancelDrawing(); win.activeChart.controller.clearDrawings() }
+        }
         Line {}
         Entry {
             objectName: "indicatorsMenuItem"
@@ -660,6 +676,27 @@ ApplicationWindow {
         paper: win.paper
         ink: win.ink
         accentInk: win.accentInk
+    }
+
+    DrawingPopup {
+        id: drawingPopup
+        objectName: "drawingStyle"
+        // Beside the tools, which it belongs to.
+        parent: Overlay.overlay
+        x: win.activeChart.chartAreaOriginX + (win.rightToLeft ? win.activeChart.chartAreaWidth - width : 0)
+        y: win.activeChart.chartAreaOriginY
+        width: Math.min(300, win.width - 32)
+        height: Math.min(implicitHeight, win.height - y - 16)
+        rightToLeft: win.rightToLeft
+        faint: win.faint
+        highlight: win.highlight
+        paper: win.paper
+        ink: win.ink
+        accentInk: win.accentInk
+        colors: win.activeChart.drawingPalette
+        title: win.tools.find(each => each.tool === kind)?.name ?? ""
+        controller: win.activeChart.controller
+        picked: win.activeChart.picked
     }
 
     Popup {
@@ -726,6 +763,7 @@ ApplicationWindow {
                         { keys: "Alt+B", action: qsTr("Draw a rectangle") },
                         { keys: "Alt+C", action: qsTr("Draw a parallel channel") },
                         { keys: "Alt+F", action: qsTr("Draw a Fibonacci retracement") },
+                        { keys: "Alt+P", action: qsTr("Draw an entry, stop and target for their risk and reward") },
                         { keys: qsTr("Shift+click"), action: qsTr("Measure, up to the next click") },
                         { keys: qsTr("Shift+drag"), action: qsTr("Keep a trendline's end level") },
                         { keys: qsTr("Ctrl+drag"), action: qsTr("Copy the selected drawing; on its ends or while drawing, snap to a candle's prices") },

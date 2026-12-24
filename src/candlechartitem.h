@@ -102,12 +102,13 @@ public:
     // QML's pixels. The answers are {valid: false} where there is no such place.
     Q_INVOKABLE QVariantMap plotGeometry() const;
     // The price at y and the visible candle, or intraday point, nearest to x.
+    // Beside the newest candle it is one that is still to come, by its time.
     // With the magnet, `price` and `y` are those of the candle's open, high, low
     // or close when one is near, and `snapped` is true.
     Q_INVOKABLE QVariantMap pointAt(qreal x, qreal y, bool magnet = false) const;
     Q_INVOKABLE QVariantMap mapHorizontal(double price) const;
     // The two points, the earlier first, and where the line through them leaves
-    // on the right. Both have to be within the loaded candles, and on two of them.
+    // on the right. Neither can be before the loaded candles, nor both on one.
     // It has everything mapRange() has.
     Q_INVOKABLE QVariantMap mapTrend(qint64 time1, double price1, qint64 time2, double price2) const;
     // From the first point to the second, in that order and maybe on one candle:
@@ -115,7 +116,7 @@ public:
     // them, and the change in price, `percent` like changePercent.
     Q_INVOKABLE QVariantMap mapRange(qint64 time1, double price1, qint64 time2, double price2) const;
     // The {time1, price1, time2, price2} of a drawing moved by so many pixels.
-    // It moves by whole candles, as far as there are any, and keeps its shape; a
+    // It moves by whole candles, also past the newest, and keeps its shape; a
     // horizontal one only moves up and down.
     Q_INVOKABLE QVariantMap translateDrawing(bool horizontal, qint64 time1, double price1, qint64 time2, double price2, qreal dx, qreal dy) const;
 
@@ -293,8 +294,11 @@ private:
     // The visible candle or point nearest to x, in device pixels.
     qsizetype nearest(const Layout &layout, double x) const;
     void layOutDay();
-    // The candle of that time, or else the one before; -1 outside of the loaded ones.
+    // The candle of that time, or else the one before; -1 before the loaded ones.
+    // From the number of candles on it is one of those to come, as far as those go.
     qsizetype indexAt(qint64 time) const;
+    qint64 timeAt(qsizetype index) const;
+    const QVector<qint64> &ahead() const; // When the candles to come begin.
     bool hasAverage(const omatick::IntradayPoint &point) const;
     Layout layout() const;
     QString timeText(qint64 timestamp) const;
@@ -358,5 +362,7 @@ private:
     // Finding the marks takes a time zone lookup for every entry, so they are
     // kept until the entries change by more than their prices.
     mutable QVector<Mark> m_marks;
+    mutable QVector<qint64> m_ahead;
+    mutable std::tuple<qint64, int, QString> m_aheadOf;
     mutable std::tuple<QString, int, QString, qsizetype, qint64, qint64> m_marksOf;
 };

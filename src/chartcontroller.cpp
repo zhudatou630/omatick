@@ -148,8 +148,18 @@ QVariantList ChartController::drawings() const {
             shown << QVariantMap{{"index", int(drawing.id)}, {"kind", drawings::kindName(drawing)}, {"period", drawing.period},
                                  {"price1", drawing.price1}, {"time1", qint64(drawing.time1)},
                                  {"price2", drawing.price2}, {"time2", qint64(drawing.time2)},
-                                 {"offset", drawing.offset}, {"extendRight", drawing.extendRight}};
+                                 {"offset", drawing.offset}, {"extendRight", drawing.extendRight},
+                                 {"style", drawings::toMap(drawing.style)}};
     return shown;
+}
+
+QVariantMap ChartController::drawingDefaults() const {
+    QVariantMap all;
+    for (const QString &kind : drawings::kinds()) {
+        const drawings::Defaults defaults = m_backend ? m_backend->drawingDefaults(kind) : drawings::defaultsOf(kind);
+        all[kind] = QVariantMap{{"style", drawings::toMap(defaults.style)}, {"extendRight", defaults.extendRight}};
+    }
+    return all;
 }
 
 std::optional<ChartDrawing> ChartController::drawing(int index) const {
@@ -205,21 +215,28 @@ void ChartController::updateDrawing(int index, ChartDrawing next) {
     next.period = before->period;
     next.extendRight = before->extendRight;
     next.id = before->id;
+    next.style = before->style;
     if (drawings::settle(next) && next != *before)
         changeDrawings({{next.id, before, next}});
 }
 
+void ChartController::addNew(ChartDrawing drawing) {
+    if (m_backend)
+        drawing.style = m_backend->drawingDefaults(drawings::kindName(drawing)).style;
+    addDrawing(drawing);
+}
+
 void ChartController::addHorizontalLine(double price) {
-    addDrawing({0, price});
+    addNew({0, price});
 }
 
 void ChartController::addTrendLine(qint64 time1, double price1, qint64 time2, double price2, bool extendRight) {
-    addDrawing({int(m_period), price1, time1, price2, time2, Kind::Line, extendRight});
+    addNew({int(m_period), price1, time1, price2, time2, Kind::Line, extendRight});
 }
 
 void ChartController::addShape(const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset, bool extendRight) {
     if (const auto known = drawings::kindOf(kind))
-        addDrawing({int(m_period), price1, time1, price2, time2, *known, extendRight, offset});
+        addNew({int(m_period), price1, time1, price2, time2, *known, extendRight, offset});
 }
 
 void ChartController::updateHorizontalLine(int index, double price) {
@@ -236,13 +253,46 @@ void ChartController::updateShape(int index, const QString &kind, qint64 time1, 
         updateDrawing(index, {int(ChartPeriod::Day), price1, time1, price2, time2, *known, false, offset});
 }
 
-void ChartController::toggleDrawingExtend(int index) {
-    const auto before = drawing(index);
-    if (!before || !drawings::extends(*before))
+void ChartController::copyDrawing(int index, qint64 time1, double price1, qint64 time2, double price2, double offset) {
+    auto copy = drawing(index);
+    if (!copy)
         return;
-    ChartDrawing after = *before;
-    after.extendRight = !after.extendRight;
-    changeDrawings({{after.id, before, after}});
+    copy->time1 = time1;
+    copy->price1 = price1;
+    copy->time2 = time2;
+    copy->price2 = price2;
+    copy->offset = offset;
+    addDrawing(*copy);
+}
+
+void ChartController::restyleDrawing(int index, ChartDrawing next) {
+    const auto before = drawing(index);
+    if (!before || !drawings::settle(next))
+        return;
+    m_backend->rememberDrawingDefaults(drawings::kindName(next), {next.style, next.extendRight});
+    if (next != *before)
+        changeDrawings({{next.id, before, next}});
+}
+
+void ChartController::styleDrawing(int index, const QVariantMap &changes) {
+    auto next = drawing(index);
+    if (!next)
+        return;
+    drawings::change(next->style, changes, drawings::kindName(*next));
+    next->extendRight = changes.value("extendRight", next->extendRight).toBool();
+    restyleDrawing(index, *next);
+}
+
+void ChartController::resetDrawingStyle(int index) {
+    auto next = drawing(index);
+    if (!next)
+        return;
+    const QString kind = drawings::kindName(*next);
+    const drawings::Defaults defaults = drawings::defaultsOf(kind);
+    next->style = defaults.style;
+    if (drawings::remembersExtending(kind))
+        next->extendRight = defaults.extendRight;
+    restyleDrawing(index, *next);
 }
 
 void ChartController::removeDrawing(int index) {

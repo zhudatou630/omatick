@@ -65,6 +65,9 @@ class ChartController : public QObject {
     // functions below know it by, which it keeps for as long as the app runs.
     Q_PROPERTY(QVariantList drawings READ drawings NOTIFY drawingsChanged)
     Q_PROPERTY(bool canUndoDrawing READ canUndoDrawing NOTIFY drawingsChanged)
+    // What a new drawing of each kind starts with, {style, extendRight} by the
+    // kind's name. All charts share them.
+    Q_PROPERTY(QVariantMap drawingDefaults READ drawingDefaults NOTIFY drawingDefaultsChanged)
 
 public:
     ChartController(Backend *backend, SymbolGroup *group, omatick::ChartPeriod period = omatick::ChartPeriod::Intraday,
@@ -84,6 +87,7 @@ public:
     IndicatorEngine *indicators() const;
     QVariantList drawings() const;
     bool canUndoDrawing() const { return !m_undo.isEmpty(); }
+    QVariantMap drawingDefaults() const;
 
     Q_INVOKABLE void setPeriod(int period);
     // Between intraday and the candles shown last.
@@ -96,15 +100,22 @@ public:
     // Drawings go on the symbol's candles. Their ends may come in either
     // order; one that is all in one moment, a rectangle, retracement or channel
     // without height, or a price that isn't a number, is ignored. None turns into
-    // another kind. A shape is a "rect", "vline", "channel" or "fib"; a vertical
-    // line only has the first end, and only a channel the offset.
+    // another kind. A shape is a "rect", "vline", "channel", "fib" or "ratio"; a
+    // vertical line only has the first end, and only a channel and a ratio the
+    // offset. A ratio goes from the entry to the stop, with the target as far
+    // from the entry as the offset, on the other side.
     Q_INVOKABLE void addHorizontalLine(double price);
     Q_INVOKABLE void addTrendLine(qint64 time1, double price1, qint64 time2, double price2, bool extendRight = false);
     Q_INVOKABLE void addShape(const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset = 0, bool extendRight = false);
     Q_INVOKABLE void updateHorizontalLine(int index, double price);
     Q_INVOKABLE void updateTrendLine(int index, qint64 time1, double price1, qint64 time2, double price2);
     Q_INVOKABLE void updateShape(int index, const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset = 0);
-    Q_INVOKABLE void toggleDrawingExtend(int index); // For trendlines, channels and retracements.
+    // One like it in another place.
+    Q_INVOKABLE void copyDrawing(int index, qint64 time1, double price1, qint64 time2, double price2, double offset = 0);
+    // Some of a drawing's style, as drawings::change() takes it, or its
+    // extendRight. The next of its kind starts with the same.
+    Q_INVOKABLE void styleDrawing(int index, const QVariantMap &changes);
+    Q_INVOKABLE void resetDrawingStyle(int index);
     Q_INVOKABLE void removeDrawing(int index);
     Q_INVOKABLE void clearDrawings(); // All of `drawings`.
     // Takes back this chart's last change since its symbol and period were picked.
@@ -118,6 +129,7 @@ signals:
     void adjustTypeChanged();
     void chartDataChanged();
     void drawingsChanged();
+    void drawingDefaultsChanged();
 
 private:
     friend class Backend;
@@ -129,8 +141,11 @@ private:
     void show();
     std::optional<omatick::ChartDrawing> drawing(int index) const;
     void addDrawing(omatick::ChartDrawing drawing);
+    void addNew(omatick::ChartDrawing drawing); // In the style of its kind.
     void updateDrawing(int index, omatick::ChartDrawing drawing);
     void changeDrawings(const QVector<DrawingChange> &changes);
+    // Also what the next of its kind starts with.
+    void restyleDrawing(int index, omatick::ChartDrawing next);
     // Forgets the steps with these drawings, which another chart has changed.
     void dropUndoFor(QSet<quint64> ids);
 

@@ -40,23 +40,26 @@ Written in **C++20 + Qt 6 / Qt Quick** with a custom pixel-aligned chart engine 
 | Scroll / drag | Zoom at the pointer / pan history |
 | Drag or scroll / double-click the price axis | Scale prices by hand (the chart then pans vertically too) / back to automatic |
 | Drag / double-click the time axis | Widen (left) or narrow (right) the candles / back to the usual width at the latest candle |
-| Right-click the chart | Menu: forward-adjusted or unadjusted prices, volume, readout, log scale, reset |
+| Right-click the chart | Menu: reset the view, automatic price axis, delete all drawings, indicators, settings |
 | `Alt+R` or double-click | Reset the view (`»` only returns to the latest candles) |
 | `Shift`+click | Measure price, percent, candles and days up to the next click (or `Shift`+drag, up to the release); one more click or `Esc` clears it |
 | `Alt+H` / `Alt+T` / `Alt+B` | Draw a horizontal line / trendline / rectangle (click to place; click one to select it, then drag it or its ends) |
+| `Alt+C` / `Alt+F` | Draw a parallel channel / Fibonacci retracement |
+| `Alt+P` | Weigh risk and reward: click the entry, the stop, then the target; the stop's side makes it long or short |
+| Double-click a drawing | Its style: color, line, border, fill, extension, and a retracement's levels and labels; the next one of its kind starts the same, except that a trendline never starts extended (that is the ray) |
 | `Ctrl` while drawing or dragging an end | Snap to the candle's open, high, low or close |
 | `Shift` while dragging a trendline's end | Keep it level |
 | `Ctrl`+drag the selected drawing | Copy it |
 | `Delete` or `Backspace` | Delete the selected drawing |
 | `Ctrl+Z` | Undo drawing changes since the security and timeframe were picked |
 | `Esc` or right-click | `Esc` clears the measurement, cancels drawing or deselects; right-click cancels drawing or a measurement under way |
-| `Alt+L` | Toggle logarithmic scale |
+| `Alt+L` | Toggle logarithmic scale (on at first, then as it was left) |
 | `Alt+I` or `fx` | Indicators and their parameters (candle timeframes only); in the legend, a click on a name opens it, and on a line hides or shows that line |
 | `Alt+M` / `Alt+V` / `Alt+O` | Toggle moving averages / volume / the candle's prices |
 | `Alt+D` / `Shift+Alt+D` | Toggle Light/Dark mode / follow system theme |
 | `Ctrl+R` / `?` / `Ctrl+Q` | Refresh & reconnect / shortcuts & quote packages / quit |
 
-Horizontal lines show on every candle timeframe of a security, trendlines and rectangles only on the one they were drawn on. All are saved in `~/.local/share/omatick/drawings.json` and kept when the security leaves the watchlist. Candles are forward-adjusted by default, so after a dividend or split older prices shift while existing drawings keep the prices they were drawn at; move or redraw them if needed.
+Horizontal lines show on every candle timeframe of a security, all others only on the one they were drawn on. They can reach past the newest candle, into the room beside it. All are saved in `~/.local/share/omatick/drawings.json` and kept when the security leaves the watchlist. Candles are forward-adjusted by default, so after a dividend or split older prices shift while existing drawings keep the prices they were drawn at; move or redraw them if needed.
 
 ### Indicators
 

@@ -24,17 +24,17 @@ Item {
     }
     // What a click at the pointer would make, or null.
     readonly property var sketch: {
-        const kind = host.drawing ? host.drawTool : ""
+        const tool = host.drawing ? host.drawTool : ""
         const from = host.drawAnchor
-        if (kind === "" || !aim.valid)
+        if (tool === "" || !aim.valid)
             return null
         if (!from)
-            return aiming && (kind === "hline" || kind === "vline") ? { kind: kind, time1: aim.timestamp, price1: aim.price } : null
-        const to = host.drawEnd ?? aim
-        const line = { kind: kind === "ray" || (kind === "channel" && !host.drawEnd) ? "trend" : kind, extendRight: kind === "ray" || kind === "fib",
-                       time1: from.timestamp, price1: from.price, time2: to.timestamp, price2: to.price, offset: 0 }
+            return aiming && (tool === "hline" || tool === "vline") ? made(aim, aim) : null
+        const line = made(from, host.drawEnd ?? aim)
         if (host.drawEnd)
-            line.offset = apart(line, aim)
+            line.offset = third(line, aim)
+        else if (tool === "channel")
+            line.kind = "trend"
         return line
     }
     // From its first point to the second.
@@ -42,6 +42,8 @@ Item {
     // What the axes show the reach of.
     readonly property var marked: {
         const line = host.measured ?? host.dragged ?? host.picked
+        if (line?.kind === "ratio") // From the target to the stop.
+            return range(Object.assign({}, line, { price1: line.price1 + line.offset }))
         return !line ? stretch : line.kind === "hline" || line.kind === "vline" ? { valid: false } : range(line)
     }
     // Where a dragged end has snapped to, or null.
@@ -60,13 +62,28 @@ Item {
         const kind = line.kind
         if (kind === "hline") {
             const y = view.mapHorizontal(line.price1).y
-            return y === undefined ? { valid: false } : { valid: true, kind: kind, x1: 0, y1: y, endX: plot.width, endY: y, strokes: [[0, y, plot.width, y]] }
+            return y === undefined ? { valid: false } : { valid: true, kind: kind, style: line.style, x1: 0, y1: y, endX: plot.width, endY: y, strokes: [[0, y, plot.width, y]] }
         }
         const at = kind === "vline" ? view.mapRange(line.time1, line.price1, line.time1, line.price1)
+                 : kind === "ratio" ? view.mapRange(line.time1, line.price1, line.time2, line.price2)
                                     : view.mapTrend(line.time1, line.price1, line.time2, line.price2)
         if (!at.valid)
             return at
         at.kind = kind
+        at.style = line.style
+        if (kind === "ratio") {
+            const risk = line.price2 - line.price1
+            const y = view.mapHorizontal(line.price1 + line.offset).y
+            // The target is across the entry from the stop, or still to be set.
+            if (y === undefined || at.bars === 0 || risk === 0 || risk * line.offset > 0)
+                return { valid: false }
+            at.other = { valid: true, x1: at.x1, y1: y, x2: at.x2, y2: y }
+            at.reward = -line.offset / risk
+            at.gain = line.offset / Math.abs(line.price1) * 100
+            at.loss = risk / Math.abs(line.price1) * 100
+            at.strokes = [at.y1, at.y2, y].map(each => [at.x1, each, at.x2, each])
+            return at
+        }
         if (kind === "vline") {
             at.strokes = [[at.x1, 0, at.x1, plot.height]]
             return at
@@ -79,18 +96,24 @@ Item {
         end(at)
         at.strokes = [[at.x1, at.y1, at.endX, at.endY]]
         if (kind === "channel") {
-            const other = view.mapTrend(line.time1, line.price1 + line.offset, line.time2, line.price2 + line.offset)
+            // Parallel to see, which on a logarithmic axis is as much in proportion.
+            const beside = price => host.logScale ? price * (1 + line.offset / earlier(line)) : price + line.offset
+            const other = view.mapTrend(line.time1, beside(line.price1), line.time2, beside(line.price2))
             if (!other.valid)
                 return other
             end(other)
             at.other = other
             at.strokes.push([other.x1, other.y1, other.endX, other.endY])
         } else if (kind === "fib") {
+            if (!line.style.joined)
+                at.strokes = []
             // Back from the later end, to the earlier one.
             const [from, to] = line.time1 < line.time2 ? [line.price1, line.price2] : [line.price2, line.price1]
             at.reach = line.extendRight ? Math.max(at.x2, plot.width) : at.x2
             let last = -Infinity
-            at.levels = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1].map(ratio => {
+            // A logarithmic axis has no place for those at zero and less.
+            at.levels = line.style.levels.filter(level => level.shown && (!host.logScale || to + (from - to) * level.ratio > 0))
+                            .map(level => level.ratio).sort((a, b) => a - b).map(ratio => {
                 const price = to + (from - to) * ratio
                 const y = view.mapHorizontal(price).y ?? 0
                 const named = Math.abs(y - last) >= theme.textSize + 2 // Room for what it is.
@@ -111,13 +134,33 @@ Item {
             return Math.hypot(point.x - x1 - along * dx, point.y - y1 - along * dy) <= 6
         })
     }
-    // How far above the line between the two ends a point is, in price.
+    function earlier(line) { return line.time1 <= line.time2 ? line.price1 : line.price2 }
+    // How far above the line between the two ends a point is, in price at the earlier.
     function apart(line, point) {
         const at = view.mapTrend(line.time1, line.price1, line.time2, line.price2)
         if (!at.valid)
             return 0
         const under = view.pointAt(point.snapX, at.y1 + (at.y2 - at.y1) * (point.snapX - at.x1) / (at.x2 - at.x1))
-        return under.valid ? point.price - under.price : 0
+        return !under.valid ? 0 : host.logScale ? earlier(line) * (point.price / under.price - 1) : point.price - under.price
+    }
+    // What the tool in use makes of two points.
+    function made(from, to) {
+        const tool = host.drawTool
+        const kind = tool === "ray" ? "trend" : tool
+        const usual = host.drawingDefaults[kind]
+        const line = { kind: kind, style: usual.style, extendRight: tool === "ray" || usual.extendRight,
+                       time1: from.timestamp, price1: from.price, time2: to.timestamp, price2: to.price, offset: 0 }
+        // The stop is often right under the entry, which leaves no width to see.
+        if (kind === "ratio" && line.time1 === line.time2)
+            line.time2 = view.translateDrawing(false, line.time1, line.price1, line.time1, line.price1, 160, 0).time1 ?? line.time2
+        return line
+    }
+    // The offset a third point gives it, 0 where it can't be.
+    function third(line, point) {
+        if (line.kind !== "ratio")
+            return apart(line, point)
+        const offset = point.price - line.price1
+        return offset * (line.price2 - line.price1) < 0 ? offset : 0
     }
     function draw(position, modifiers) {
         const at = view.pointAt(position.x, position.y, host.snaps(modifiers))
@@ -127,20 +170,19 @@ Item {
         const tool = host.drawTool
         const point = { timestamp: at.timestamp, price: at.price }
         if (tool === "hline" || tool === "vline") {
-            finish({ kind: tool, time1: at.timestamp, price1: at.price })
+            finish(made(at, at))
         } else if (!from) {
             host.drawAnchor = point
         } else if (host.drawEnd) {
-            const line = { kind: tool, time1: from.timestamp, price1: from.price, time2: host.drawEnd.timestamp, price2: host.drawEnd.price, extendRight: false }
-            line.offset = apart(line, at)
+            const line = made(from, host.drawEnd)
+            line.offset = third(line, at)
             if (line.offset !== 0)
                 finish(line)
-        } else if (at.timestamp !== from.timestamp && (!["rect", "fib"].includes(tool) || at.price !== from.price)) {
-            if (tool === "channel")
+        } else if (tool === "ratio" ? at.price !== from.price : at.timestamp !== from.timestamp && (!["rect", "fib"].includes(tool) || at.price !== from.price)) {
+            if (tool === "channel" || tool === "ratio")
                 host.drawEnd = point
             else
-                finish({ kind: tool === "ray" ? "trend" : tool, time1: from.timestamp, price1: from.price, time2: at.timestamp, price2: at.price,
-                         offset: 0, extendRight: tool === "ray" || tool === "fib" })
+                finish(made(from, at))
         }
     }
     function finish(line) {
@@ -207,7 +249,7 @@ Item {
             const to = view.pointAt(position.x, within(position.y), host.snaps(centroid.modifiers))
             if (!to.valid)
                 return
-            next.offset = apart(next, to)
+            next.offset = line.kind === "ratio" ? to.price - next.price1 : apart(next, to)
         } else if (end === 0) {
             const horizontal = line.kind === "hline"
             const press = view.mapFromItem(null, centroid.scenePressPosition)
@@ -227,6 +269,10 @@ Item {
                 return
             next["price" + end] = level ? line["price" + (3 - end)] : to.price
             next["time" + end] = to.timestamp
+            if (line.kind === "ratio" && end === 1) // The target stays where it is.
+                next.offset = line.price1 + line.offset - next.price1
+            if (line.kind === "channel" && host.logScale) // As wide as it was.
+                next.offset = line.offset / earlier(line) * earlier(next)
             if (to.snapped)
                 snap = { x: to.snapX, y: to.y }
         }
@@ -240,7 +286,7 @@ Item {
             return
         if (line.copy)
             // Once the drag is over, as one drawing more replaces the item it is on.
-            Qt.callLater(add, line)
+            Qt.callLater(host.controller.copyDrawing, line.index, line.time1, line.price1, line.time2, line.price2, line.offset)
         else if (line.kind === "hline")
             host.controller.updateHorizontalLine(line.index, line.price1)
         else if (line.kind === "trend")
@@ -260,17 +306,71 @@ Item {
             host.controller.addShape(line.kind, line.time1, line.price1, line.time2, line.price2, line.offset, line.extendRight)
     }
 
+    // The color a drawing has been given, or else the one it would have.
+    function toneOf(line, usual) {
+        const color = line?.style?.color ?? -1
+        return color < 0 ? usual : host.drawingPalette[color]
+    }
+    // In whole pixels of the screen, and the thinnest is just one of them.
+    function hairline(width) { return (width > 1 ? Math.round(width * view.pixelRatio) : 1) / view.pixelRatio }
+    // How far before a line it begins to be in its middle, in those as well.
+    function half(thick) { return Math.floor(thick * view.pixelRatio / 2) / view.pixelRatio }
+    // From where to where along a stroke it is in sight, or its dashes would go
+    // on for as long as a steep one does.
+    function seen(at, shift) {
+        const dx = at.endX - at.x1
+        const dy = at.endY - at.y1
+        const length = Math.hypot(dx, dy)
+        let from = 0
+        let to = length
+        for (const [start, way, most] of [[at.x1 + shift, dx, plot.width], [at.y1, dy, plot.height]]) {
+            if (way === 0) {
+                if (start < 0 || start > most)
+                    return [0, 0]
+                continue
+            }
+            const one = -start / way * length
+            const other = (most - start) / way * length
+            from = Math.max(from, Math.min(one, other))
+            to = Math.min(to, Math.max(one, other))
+        }
+        return from < to ? [from, to] : [0, 0]
+    }
+
     // From (x1, y1) to (endX, endY) of what the chart's map functions answer.
     component Stroke: Rectangle {
+        id: stroke
         required property var at
+        property color tone
+        property bool dashed: false
         visible: at.valid
         x: at.valid ? at.x1 : 0
-        y: at.valid ? at.y1 : 0
+        y: at.valid ? at.y1 - overlay.half(height) : 0
         width: at.valid ? Math.hypot(at.endX - at.x1, at.endY - at.y1) : 0
         height: 1
-        transformOrigin: Item.TopLeft
+        transformOrigin: Item.Left
         rotation: at.valid ? Math.atan2(at.endY - at.y1, at.endX - at.x1) * 180 / Math.PI : 0
         antialiasing: rotation !== 0
+        color: dashed ? "transparent" : tone
+        Loader {
+            active: stroke.dashed && stroke.at.valid
+            sourceComponent: Shapes.Shape {
+                id: dashes
+                readonly property var part: stroke.at.valid ? overlay.seen(stroke.at, stroke.parent?.x ?? 0) : [0, 0]
+                Shapes.ShapePath {
+                    strokeColor: stroke.tone
+                    strokeWidth: stroke.height
+                    strokeStyle: Shapes.ShapePath.DashLine
+                    dashPattern: [6 / stroke.height, 4 / stroke.height]
+                    dashOffset: dashes.part[0] % 10 / stroke.height
+                    capStyle: Shapes.ShapePath.FlatCap
+                    fillColor: "transparent"
+                    startX: dashes.part[0]
+                    startY: stroke.height / 2
+                    PathLine { x: dashes.part[1]; y: stroke.height / 2 }
+                }
+            }
+        }
     }
 
     // One of the crosshair's two, along its longer side and as thick as the other.
@@ -294,23 +394,115 @@ Item {
         }
     }
 
+    // How far it is from the price at `from` to the one at `to`, between x and x + width.
+    component Way: Rectangle {
+        required property real from
+        required property real to
+        required property color tone
+        y: Math.min(from, to)
+        height: Math.abs(to - from)
+        color: Qt.alpha(tone, 0.14)
+    }
+    // Beyond the end of that.
+    component Percent: Label {
+        required property real from
+        required property real to
+        y: to < from ? to - height - 3 : to + 3
+        horizontalAlignment: Text.AlignHCenter
+        font.pixelSize: theme.textSize - 1
+        font.features: ({ "tnum": 1 })
+    }
+    // From the entry to the target and to the stop, and how the one way compares
+    // with the other.
+    component Ratio: Item {
+        id: ratio
+        required property var at
+        required property var look
+        readonly property var nothing: ({ x1: 0, x2: 0, y1: 0, y2: 0, other: { y1: 0 }, reward: 0, gain: 0, loss: 0, strokes: [] })
+        // Whichever of the two is the target.
+        readonly property color above: overlay.host.drawingPalette[look.color < 0 ? 4 : look.color]
+        readonly property color below: overlay.host.drawingPalette[look.color2 < 0 ? 6 : look.color2]
+        readonly property bool long: at.y2 > at.y1
+        readonly property color targetTone: long ? above : below
+        readonly property color stopTone: long ? below : above
+        x: Math.min(at.x1, at.x2)
+        width: Math.abs(at.x2 - at.x1)
+        Way { width: ratio.width; from: ratio.at.y1; to: ratio.at.other.y1; tone: ratio.targetTone }
+        Way { width: ratio.width; from: ratio.at.y1; to: ratio.at.y2; tone: ratio.stopTone }
+        Repeater {
+            model: 3
+            delegate: Stroke {
+                required property int index
+                readonly property real level: ratio.at.strokes[index]?.[1] ?? 0
+                at: ({ valid: true, x1: 0, y1: level, endX: ratio.width, endY: level })
+                tone: index === 0 ? overlay.host.faint : index === 1 ? ratio.stopTone : ratio.targetTone
+                height: ratio.look.width
+                dashed: ratio.look.dashed
+            }
+        }
+        Percent {
+            objectName: "gain"
+            visible: ratio.at.reward > 0
+            width: ratio.width
+            from: ratio.at.y1
+            to: ratio.at.other.y1
+            text: overlay.host.percent(ratio.at.gain)
+            color: ratio.targetTone
+        }
+        Percent {
+            objectName: "loss"
+            width: ratio.width
+            from: ratio.at.y1
+            to: ratio.at.y2
+            text: overlay.host.percent(ratio.at.loss)
+            color: ratio.stopTone
+        }
+        Rectangle {
+            visible: ratio.at.reward > 0
+            x: (ratio.width - width) / 2
+            y: ratio.at.y1 - height / 2
+            width: rewardText.implicitWidth + 12
+            height: rewardText.implicitHeight + 4
+            color: Qt.alpha(overlay.host.paper, 0.92)
+            border.color: overlay.host.line
+            radius: Math.min(4, theme.radius)
+            Label {
+                id: rewardText
+                objectName: "reward"
+                anchors.centerIn: parent
+                text: overlay.host.number(ratio.at.reward, 2)
+                color: overlay.host.ink
+                font.features: ({ "tnum": 1 })
+            }
+        }
+    }
+
     // A drawing, or one in the making, at what overlay.place() answers.
     component Shape: Item {
         id: shape
         required property var at
         property color tone: overlay.host.accentInk
         readonly property string kind: at.valid ? at.kind : ""
+        // A stretch between two points has none.
+        readonly property var look: at.style ?? ({ color: -1, color2: -1, width: 1, dashed: false, border: true, fill: true })
         Stroke {
-            at: ["hline", "trend", "channel"].includes(shape.kind) ? shape.at : { valid: false }
-            color: shape.tone
-            height: shape.kind === "hline" ? 1 / overlay.view.pixelRatio : 1
+            at: shape.kind === "hline" || shape.kind === "trend" || (shape.kind === "channel" && shape.look.border) ? shape.at : { valid: false }
+            tone: shape.tone
+            dashed: shape.look.dashed
+            height: shape.kind === "hline" ? overlay.hairline(shape.look.width) : shape.look.width
         }
         Rectangle {
-            visible: shape.kind === "vline"
-            x: visible ? Math.floor(shape.at.x1 * overlay.view.pixelRatio) / overlay.view.pixelRatio : 0
-            width: 1 / overlay.view.pixelRatio
+            visible: shape.kind === "vline" && !shape.look.dashed
+            x: visible ? Math.floor(shape.at.x1 * overlay.view.pixelRatio) / overlay.view.pixelRatio - overlay.half(width) : 0
+            width: overlay.hairline(shape.look.width)
             height: overlay.plot.height
             color: shape.tone
+        }
+        Stroke {
+            at: shape.kind === "vline" && shape.look.dashed ? { valid: true, x1: shape.at.x1, y1: 0, endX: shape.at.x1, endY: overlay.plot.height } : { valid: false }
+            tone: shape.tone
+            dashed: true
+            height: shape.look.width
         }
         Loader {
             active: shape.kind === "channel"
@@ -320,7 +512,7 @@ Item {
                 Shapes.Shape {
                     Shapes.ShapePath {
                         strokeColor: "transparent"
-                        fillColor: Qt.alpha(shape.tone, 0.08)
+                        fillColor: shape.look.fill ? Qt.alpha(shape.tone, 0.08) : "transparent"
                         startX: channel.at.x1
                         startY: channel.at.y1
                         PathLine { x: channel.at.endX; y: channel.at.endY }
@@ -328,27 +520,29 @@ Item {
                         PathLine { x: channel.at.x1; y: channel.at.other.y1 }
                     }
                 }
-                Stroke { at: channel.at.other; color: shape.tone }
+                Stroke { at: shape.look.border ? channel.at.other : { valid: false }; tone: shape.tone; dashed: shape.look.dashed; height: shape.look.width }
             }
         }
         Loader {
             active: shape.kind === "fib"
             sourceComponent: Item {
-                Stroke { at: shape.at; color: Qt.alpha(shape.tone, shape.tone.a * 0.4) }
+                Stroke { at: shape.look.joined ? shape.at : { valid: false }; tone: Qt.alpha(shape.tone, shape.tone.a * 0.4) }
                 Repeater {
-                    model: 7
-                    delegate: Rectangle {
+                    model: shape.at.levels?.length ?? 0
+                    delegate: Stroke {
                         required property int index
                         readonly property var level: shape.at.levels?.[index] ?? { ratio: 0, price: 0, y: 0, named: false }
-                        x: shape.at.x1 ?? 0
-                        y: Math.floor(level.y * overlay.view.pixelRatio) / overlay.view.pixelRatio
-                        width: Math.max(0, (shape.at.reach ?? 0) - x)
-                        height: 1 / overlay.view.pixelRatio
-                        color: shape.tone
+                        readonly property real across: Math.floor(level.y * overlay.view.pixelRatio) / overlay.view.pixelRatio
+                        at: shape.at.valid ? { valid: true, x1: shape.at.x1, y1: across, endX: shape.at.reach ?? shape.at.x1, endY: across } : { valid: false }
+                        tone: shape.tone
+                        dashed: shape.look.dashed
+                        height: overlay.hairline(shape.look.width)
                         Label {
                             visible: parent.level.named
                             anchors { right: parent.right; bottom: parent.top; rightMargin: 4 }
-                            text: parent.level.ratio + "  " + overlay.host.number(parent.level.price, overlay.view.priceDecimals)
+                            text: [...(shape.look.ratios ? [parent.level.ratio] : []),
+                                   ...(shape.look.percents ? [Number((parent.level.ratio * 100).toFixed(2)) + "%"] : []),
+                                   ...(shape.look.prices ? [overlay.host.number(parent.level.price, overlay.view.priceDecimals)] : [])].join("  ")
                             color: shape.tone
                             font.pixelSize: theme.textSize - 2
                             font.features: ({ "tnum": 1 })
@@ -363,8 +557,24 @@ Item {
             y: visible ? Math.min(shape.at.y1, shape.at.y2) : 0
             width: visible ? Math.abs(shape.at.x2 - shape.at.x1) : 0
             height: visible ? Math.abs(shape.at.y2 - shape.at.y1) : 0
-            color: Qt.alpha(shape.tone, 0.08)
+            color: shape.look.fill ? Qt.alpha(shape.tone, 0.08) : "transparent"
             border.color: shape.tone
+            border.width: shape.look.border && !shape.look.dashed ? shape.look.width : 0
+        }
+        Repeater {
+            model: shape.kind === "rect" && shape.look.border && shape.look.dashed ? 4 : 0
+            delegate: Stroke {
+                required property int index
+                readonly property var ends: shape.at.strokes?.[index] ?? [0, 0, 0, 0]
+                at: ({ valid: true, x1: ends[0], y1: ends[1], endX: ends[2], endY: ends[3] })
+                tone: shape.tone
+                dashed: true
+                height: shape.look.width
+            }
+        }
+        Loader {
+            active: shape.kind === "ratio"
+            sourceComponent: Ratio { at: shape.kind === "ratio" ? shape.at : nothing; look: shape.look }
         }
     }
 
@@ -404,7 +614,7 @@ Item {
         readonly property real nearest: (lineX + otherX) / 2 + (lineX < otherX ? -1 : 1) * (width + 1) / 2
         readonly property real center: lineX === otherX ? lineX : lineX < otherX ? Math.min(lineX, nearest) : Math.max(lineX, nearest)
         visible: shown && lineX >= overlay.plot.left && lineX <= overlay.plot.right
-        x: Math.round(Math.max(overlay.plot.left, Math.min(overlay.plot.right - width, center - width / 2)))
+        x: Math.round(Math.max(overlay.plot.left, Math.min(Math.floor(overlay.plot.right - width), center - width / 2)))
         y: overlay.plot.bottom + Math.round((overlay.height - overlay.plot.bottom - height) / 2)
     }
 
@@ -439,7 +649,7 @@ Item {
     DashedLine {
         objectName: "crosshair"
         visible: overlay.cursor.valid && overlay.aiming
-        x: visible ? Math.floor(overlay.cursor.snapX * overlay.view.pixelRatio) / overlay.view.pixelRatio : 0
+        x: visible ? Math.floor(overlay.aim.snapX * overlay.view.pixelRatio) / overlay.view.pixelRatio : 0
         width: 1 / overlay.view.pixelRatio
         height: overlay.plot.height
     }
@@ -463,7 +673,7 @@ Item {
             id: lines
             // Just how many, so a drag's end doesn't replace
             // the item it is on.
-            model: overlay.host.controller.drawings.length
+            model: overlay.host.drawings.length
             onCountChanged: overlay.host.clearTransient()
             delegate: Item {
                 id: drawing
@@ -472,14 +682,20 @@ Item {
                 height: overlay.plot.height
                 visible: !overlay.host.hideDrawings
                 required property int index
-                readonly property var saved: overlay.host.controller.drawings[index] ?? null
+                readonly property var saved: overlay.host.drawings[index] ?? null
                 readonly property string kind: saved?.kind ?? ""
                 readonly property bool selected: saved !== null && saved.index === overlay.host.selectedDrawing
                 readonly property var shown: selected && overlay.host.dragged && !overlay.host.dragged.copy ? overlay.host.dragged : saved
                 readonly property var at: overlay.place(shown)
-                readonly property color tone: selected ? overlay.host.accentInk : Qt.alpha(overlay.host.ink, 0.65)
+                readonly property color tone: overlay.toneOf(saved, selected ? overlay.host.accentInk : Qt.alpha(overlay.host.ink, 0.65))
 
                 Shape { at: drawing.at; tone: drawing.tone }
+                // Those without ends to hold have this to say that they are selected.
+                Dot {
+                    visible: drawing.selected && drawing.at.valid && (drawing.kind === "hline" || drawing.kind === "vline")
+                    x: (visible && drawing.kind === "vline" ? drawing.at.x1 : overlay.plot.width / 2) - 4
+                    y: (visible && drawing.kind === "hline" ? drawing.at.y1 : overlay.plot.height / 2) - 4
+                }
                 // Only its lines: what is between them is the chart's.
                 Item {
                     anchors.fill: parent
@@ -494,10 +710,11 @@ Item {
                         id: anchor
                         objectName: "anchor" + (index + 1)
                         required property int index
-                        // The ends change places when one is dragged past the other.
-                        readonly property bool swapped: drawing.shown !== null && drawing.shown.time1 > drawing.shown.time2
+                        // The ends change places when one is dragged past the other, but
+                        // an entry stays one.
+                        readonly property bool swapped: drawing.kind !== "ratio" && drawing.shown !== null && drawing.shown.time1 > drawing.shown.time2
                         readonly property bool first: (index === 0) !== swapped
-                        // The third is in the middle of a channel's other line.
+                        // The third is in the middle of a channel's other line, or of the target.
                         readonly property var other: drawing.at.other ?? null
                         visible: drawing.selected && drawing.at.valid && (index === 2 ? other !== null : drawing.kind !== "hline" && drawing.kind !== "vline")
                         x: (!visible ? 0 : index === 2 ? (other.x1 + other.x2) / 2 : first ? drawing.at.x1 : drawing.at.x2) - 8
@@ -516,7 +733,7 @@ Item {
             objectName: "copy"
             visible: overlay.host.dragged?.copy ?? false
             at: visible ? overlay.place(overlay.host.dragged) : { valid: false }
-            tone: Qt.alpha(overlay.host.accentInk, 0.6)
+            tone: Qt.alpha(overlay.toneOf(overlay.host.dragged, overlay.host.accentInk), 0.6)
         }
         // and what a click would, or at least how far that is.
         Shape {
@@ -524,7 +741,7 @@ Item {
             visible: at.valid
             readonly property var placed: overlay.place(overlay.sketch)
             at: placed.valid ? placed : overlay.stretch
-            tone: Qt.alpha(overlay.host.accentInk, 0.6)
+            tone: Qt.alpha(overlay.toneOf(overlay.sketch, overlay.host.accentInk), 0.6)
         }
         Dot {
             visible: overlay.stretch.valid
@@ -585,7 +802,7 @@ Item {
     // On the axes: the horizontal and vertical lines, then how far what is
     // being drawn, measured or held reaches, then the pointer.
     Repeater {
-        model: overlay.host.controller.drawings.length
+        model: overlay.host.drawings.length
         delegate: Item {
             id: lineTags
             required property int index
@@ -656,6 +873,15 @@ Item {
         }
     }
     PriceTag {
+        objectName: "entryTag"
+        readonly property var line: overlay.host.measured ? null : overlay.host.dragged ?? overlay.host.picked
+        shown: line?.kind === "ratio" && overlay.marked.valid
+        lineY: shown ? overlay.place(line).y1 ?? -1 : 0 // Which follows the axis.
+        text: shown ? overlay.host.number(line.price1, overlay.view.priceDecimals) : ""
+        tone: overlay.host.accentInk
+        filled: false
+    }
+    PriceTag {
         objectName: "cursorPriceTag"
         shown: overlay.aiming
         lineY: overlay.aim.y ?? 0
@@ -664,8 +890,8 @@ Item {
     TimeTag {
         objectName: "cursorTimeTag"
         shown: overlay.aiming && overlay.cursor.valid
-        lineX: overlay.cursor.snapX ?? 0
-        text: shown ? overlay.cursor.timeText : ""
+        lineX: overlay.aim.snapX ?? 0
+        text: shown ? overlay.aim.timeText : ""
     }
 
     TapHandler {

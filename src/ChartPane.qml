@@ -38,12 +38,19 @@ Item {
     required property var periods // Their names, by omatick::ChartPeriod.
     required property var tools // {tool, name}
 
+    // What the drawings pick from by number: the same and a red. What is above
+    // an entry is the fifth, green, and what is under it the red, as for all that
+    // rises and falls.
+    readonly property var drawingPalette: chartPalette.concat(isLight ? "#C93A3A" : "#E06C6C")
+
     // Where the pane is in the window, for the chart to start on a whole pixel of
     // the screen. For the container to bind: mapToItem() wouldn't follow a move.
     property real originX: x
     property real originY: y
     property real chartInset: 0 // Room before the chart, but not before the periods above it.
     property bool indicatorsOpen: false
+    // By a popup, whose own handlers don't keep a click from those of the chart.
+    property bool covered: false
     // Whether the keys are for this chart. What is half done ends with that.
     property bool active: true
     onActiveChanged: {
@@ -57,13 +64,16 @@ Item {
     signal toolCleared()
     signal contextMenuRequested(Item target, point position)
     signal adjustMenuRequested(Item target)
+    signal styleRequested() // For the selected drawing.
     signal openIndicatorsRequested(string indicatorId) // "" for all of them.
 
     property bool logScale: false
     property int selectedDrawing: -1 // The index the controller gives it.
-    readonly property var picked: controller.drawings.find(d => d.index === selectedDrawing) ?? null
+    readonly property var drawings: controller.drawings // Read once for all, as each time makes them anew.
+    readonly property var picked: drawings.find(d => d.index === selectedDrawing) ?? null
+    readonly property var drawingDefaults: controller.drawingDefaults
     property var drawAnchor: null // The first point of what takes more than one,
-    property var drawEnd: null // and the second of a channel.
+    property var drawEnd: null // and the second of what takes three.
     // The selected drawing as it is being dragged, or the copy a drag makes of
     // it, with `copy` set. Saved on release.
     property var dragged: null
@@ -147,8 +157,7 @@ Item {
                 }
             }
             Item { Layout.fillWidth: true }
-            // The indicators, and how the prices are shown. In place of that what can be
-            // done with the selected drawing, as a narrow window hasn't room for both.
+            // The indicators, and how the prices are shown.
             Row {
                 layoutDirection: Qt.RightToLeft
                 objectName: "tools"
@@ -166,7 +175,6 @@ Item {
                 }
                 Word {
                     objectName: "paneLogScale"
-                    visible: pane.picked === null
                     text: "Log"
                     Accessible.name: qsTr("Logarithmic price axis")
                     chosen: pane.logScale
@@ -178,32 +186,12 @@ Item {
                     id: adjustPick
                     objectName: "adjustPick"
                     readonly property bool raw: pane.controller.adjustType === 1
-                    visible: pane.picked === null
                     text: raw ? qsTr("Unadj.") : qsTr("Adj.")
                     Accessible.name: raw ? qsTr("Unadjusted") : qsTr("Forward adjusted")
                     chosen: false
                     onPicked: pane.adjustMenuRequested(adjustPick)
                     HoverHandler { id: adjustHover }
                     Hint { visible: adjustHover.hovered; text: adjustPick.Accessible.name }
-                }
-                Word {
-                    objectName: "deletePick"
-                    visible: pane.picked !== null
-                    text: "×"
-                    Accessible.name: qsTr("Delete selected drawing")
-                    chosen: false
-                    onPicked: pane.deleteDrawing()
-                    HoverHandler { id: deleteHover }
-                    Hint { visible: deleteHover.hovered; text: qsTr("Delete selected drawing") + "  Delete" }
-                }
-                Word {
-                    objectName: "extendPick"
-                    visible: ["trend", "channel", "fib"].includes(pane.picked?.kind)
-                    text: qsTr("Extend")
-                    chosen: pane.picked?.extendRight ?? false
-                    onPicked: pane.controller.toggleDrawingExtend(pane.selectedDrawing)
-                    HoverHandler { id: rayHover }
-                    Hint { visible: rayHover.hovered; text: qsTr("Go on to the right edge") }
                 }
             }
         }
@@ -340,14 +328,21 @@ Item {
                     // As the button went down, since Shift may be let go of first.
                     property bool shift: false
                     property bool measures: false // Then two quick clicks aren't a double one.
-                    enabled: !pane.drawing
+                    enabled: !pane.drawing && !pane.covered
                     onPressedChanged: if (pressed) shift = (point.modifiers & Qt.ShiftModifier) !== 0
                     onTapped: eventPoint => {
                         measures = overlay.tapMeasure(eventPoint.position, shift)
                         if (!measures)
                             overlay.select(eventPoint.position)
                     }
-                    onDoubleTapped: if (!measures) chart.resetView()
+                    onDoubleTapped: {
+                        if (measures)
+                            return
+                        if (pane.picked) // The first of the two has selected it.
+                            pane.styleRequested()
+                        else
+                            chart.resetView()
+                    }
                 }
                 TapHandler {
                     // While drawing or measuring it gives that up instead.
@@ -469,8 +464,10 @@ Item {
                     objectName: "drawPrompt"
                     width: parent.width
                     visible: pane.drawing
+                    readonly property string step: pane.drawTool === "ratio" ? (pane.drawEnd ? qsTr("Target") : pane.drawAnchor ? qsTr("Stop") : qsTr("Entry"))
+                                                 : pane.drawEnd ? qsTr("Width") : pane.drawAnchor ? qsTr("Second point") : qsTr("First point")
                     text: [pane.tools.find(each => each.tool === pane.drawTool)?.name ?? "",
-                           ...(pane.drawTool === "hline" || pane.drawTool === "vline" ? [] : [pane.drawEnd ? qsTr("Width") : pane.drawAnchor ? qsTr("Second point") : qsTr("First point")]),
+                           ...(pane.drawTool === "hline" || pane.drawTool === "vline" ? [] : [step]),
                            qsTr("Esc to cancel")].join(" · ")
                     color: pane.faint
                     elide: Text.ElideRight

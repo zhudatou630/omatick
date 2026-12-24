@@ -1,10 +1,9 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
-import QtQuick.Shapes
 
 // The drawing tools beside the chart, each one press away, and under them what
-// goes for all drawings.
+// goes for all drawings and then for the selected one.
 Flickable {
     id: rail
     required property bool rightToLeft
@@ -19,13 +18,15 @@ Flickable {
     required property bool magnet
     required property bool staying
     required property bool hiding
-    required property bool clearable
+    required property bool holding // A drawing is selected.
+    required property bool styling // Its style is open.
 
     signal picked(string tool)
     signal magnetToggled()
     signal stayingToggled()
     signal hidingToggled()
-    signal cleared()
+    signal styled()
+    signal deleted()
 
     implicitWidth: theme.textSize + 20
     contentHeight: buttons.height
@@ -34,7 +35,7 @@ Flickable {
     clip: true
     opacity: enabled ? 1 : 0.35
 
-    // A sign of thin lines on a grid of 18 by 18, underlined while it is on.
+    // A sign, underlined while it is on.
     component Press: Item {
         id: press
         required property string icon
@@ -62,20 +63,10 @@ Flickable {
             id: face
             anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
             height: theme.textSize + 18
-            Shape {
+            Sign {
                 anchors.centerIn: parent
-                width: 18
-                height: 18
-                scale: theme.textSize / 12
-                preferredRendererType: Shape.CurveRenderer
-                ShapePath {
-                    strokeColor: press.chosen || hover.hovered ? rail.ink : rail.faint
-                    strokeWidth: 1.15
-                    fillColor: "transparent"
-                    capStyle: ShapePath.RoundCap
-                    joinStyle: ShapePath.RoundJoin
-                    PathSvg { path: press.icon }
-                }
+                icon: press.icon
+                tone: press.chosen || hover.hovered ? rail.ink : rail.faint
             }
             Rectangle {
                 visible: press.chosen
@@ -144,12 +135,23 @@ Flickable {
             onPicked: rail.hidingToggled()
         }
         Press {
-            objectName: "clearPick"
-            enabled: rail.clearable
+            objectName: "stylePick"
+            apart: true
+            enabled: rail.holding
+            opacity: enabled ? 1 : 0.4
+            icon: "M2 5.5H9M13 5.5H16M2 12.5H5M9 12.5H16M9 5.5A2 2 0 1 0 13 5.5A2 2 0 1 0 9 5.5M5 12.5A2 2 0 1 0 9 12.5A2 2 0 1 0 5 12.5"
+            hint: qsTr("Style of the selected drawing, or double-click it")
+            chosen: rail.styling
+            onPicked: rail.styled()
+        }
+        Press {
+            objectName: "deletePick"
+            enabled: rail.holding
             opacity: enabled ? 1 : 0.4
             icon: "M3 5H15M7 5V3H11V5M4.5 5L5.5 15H12.5L13.5 5"
-            hint: qsTr("Delete all drawings on this chart, Ctrl+Z to undo")
-            onPicked: rail.cleared()
+            hint: qsTr("Delete selected drawing")
+            keys: "Delete"
+            onPicked: rail.deleted()
         }
     }
 }
