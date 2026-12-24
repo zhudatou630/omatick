@@ -13,6 +13,7 @@ Popup {
     required property color ink
     required property var tags
     required property var periods // Their names, by omatick::ChartPeriod.
+    signal periodPicked(int period)
 
     // Until the lookup answers, the list may not hold what was typed yet, so
     // Enter then means the text, unless the user has picked a row.
@@ -40,7 +41,7 @@ Popup {
         open()
     }
     function pickPeriod() {
-        backend.setChartPeriod(period)
+        periodPicked(period)
         close()
     }
 

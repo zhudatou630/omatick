@@ -1,6 +1,11 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file alias="ChartPane.qml">ChartPane.qml</file>
+        <file alias="ChartOverlay.qml">ChartOverlay.qml</file>
+        <file alias="Pick.qml">Pick.qml</file>
+        <file alias="Tip.qml">Tip.qml</file>
+        <file alias="format.js">format.js</file>
         <file alias="ToolRail.qml">ToolRail.qml</file>
         <file alias="WatchlistRow.qml">WatchlistRow.qml</file>
         <file alias="SearchPopup.qml">SearchPopup.qml</file>

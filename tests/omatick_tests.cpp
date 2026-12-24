@@ -1,3 +1,4 @@
+#include <QAccessible>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -382,7 +383,7 @@ struct Shown {
     QString text(const char *name) const { return part(name)->property("text").toString(); }
     QObject *popup(const char *name) const { return window->findChild<QObject *>(name); }
     QVariantMap drawing(int i) const { return backend.currentDrawings().value(i).toMap(); }
-    int selected() const { return window->property("selectedDrawing").toInt(); }
+    int selected() const { return part("chartPane")->property("selectedDrawing").toInt(); }
     QPoint at(double x, double y) const { return chart->mapToScene(QPointF(x, y)).toPoint(); }
 
     void key(int key, Qt::KeyboardModifiers modifiers = {}) { QTest::keyClick(window, Qt::Key(key), modifiers); }
@@ -424,6 +425,7 @@ private slots:
     void initTestCase() {
         QQuickStyle::setStyle("Material");
         qmlRegisterType<CandleChartItem>("Omatick", 1, 0, "CandleChartItem");
+        qmlRegisterUncreatableType<ChartController>("Omatick", 1, 0, "ChartController", "The backend makes these");
     }
 
     void resolvesSymbols_data() {
@@ -4709,6 +4711,8 @@ private slots:
             QVERIFY(!engine.rootObjects().isEmpty());
             auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
             QVERIFY(QTest::qWaitForWindowExposed(window));
+            window->requestActivate();
+            QVERIFY(QTest::qWaitForWindowActive(window));
             backend.start();
             auto *chart = qobject_cast<CandleChartItem *>(item(window->contentItem(), "chart"));
             QTRY_VERIFY(!chart->empty());
@@ -4717,18 +4721,163 @@ private slots:
             if (qEnvironmentVariableIsSet("QT_SCALE_FACTOR"))
                 QCOMPARE(ratio, qEnvironmentVariable("QT_SCALE_FACTOR").toDouble());
 
-            // The last sizes are ones a tiling window manager may well give.
-            for (const QSize size : {QSize(1080, 680), QSize(983, 611), QSize(1005, 702)}) {
-                window->resize(size);
+            const auto blur = [&] {
                 QTest::qWait(300);
                 const QPointF at = chart->mapToScene(QPointF(0, 0)) * ratio;
                 for (double edge : {at.x(), at.y(), chart->width() * ratio, chart->height() * ratio})
-                    QVERIFY2(std::abs(edge - std::round(edge)) < 1e-6, qPrintable(QString::number(edge)));
-                const QString blur = blurIn(window->grabWindow().convertToFormat(QImage::Format_RGB32),
-                                            panes(*chart, at.toPoint()), *chart);
-                QVERIFY2(blur.isEmpty(), qPrintable(QString("%1 %2: %3").arg(mode).arg(size.width()).arg(blur)));
+                    if (std::abs(edge - std::round(edge)) >= 1e-6)
+                        return "off the grid: " + QString::number(edge);
+                return blurIn(window->grabWindow().convertToFormat(QImage::Format_RGB32), panes(*chart, at.toPoint()), *chart);
+            };
+            // The last sizes are ones a tiling window manager may well give.
+            for (const QSize size : {QSize(1080, 680), QSize(983, 611), QSize(1005, 702)}) {
+                window->resize(size);
+                QString found = blur();
+                QVERIFY2(found.isEmpty(), qPrintable(QString("%1 %2: %3").arg(mode).arg(size.width()).arg(found)));
+                // Nor with what is beside the chart gone, and back again.
+                for (const char key : {'[', ']', '[', ']'}) {
+                    const double before = chart->mapToScene(QPointF(0, 0)).x();
+                    QTest::keyClick(window, key);
+                    found = blur();
+                    QVERIFY(chart->mapToScene(QPointF(0, 0)).x() != before);
+                    QVERIFY2(found.isEmpty(), qPrintable(QString("%1 %2 %3: %4").arg(mode).arg(size.width()).arg(key).arg(found)));
+                }
             }
         }
+    }
+
+    // Two of them in a window of their own, which has no backend to look at.
+    void chartPanesStandAlone() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        Theme theme(dir.path());
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setDebounceInterval(10);
+        ChartController &day = *backend.primaryChart();
+        day.setPeriod(int(ChartPeriod::Day));
+        const auto group = backend.createGroup();
+        group->select("AAPL.US");
+        const auto hour = backend.createChart(group.get(), ChartPeriod::Min60);
+        QStringList warnings;
+        QQmlApplicationEngine engine;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("dayChart", &day);
+        engine.rootContext()->setContextProperty("hourChart", hour.get());
+        engine.load(QUrl::fromLocalFile(QFINDTESTDATA("ChartPanes.qml")));
+        QVERIFY2(!engine.rootObjects().isEmpty(), qPrintable(warnings.join('\n')));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        backend.start();
+        auto *left = item(window->contentItem(), "left"), *right = item(window->contentItem(), "right");
+        const auto chartOf = [](QQuickItem *pane) { return qobject_cast<CandleChartItem *>(item(pane, "chart")); };
+        QTRY_VERIFY(!chartOf(left)->empty() && !chartOf(right)->empty());
+        QTest::qWait(300);
+        const auto click = [&](QQuickItem *pane, double x, double y, Qt::MouseButton button = Qt::LeftButton) {
+            QTest::mouseClick(window, button, {}, chartOf(pane)->mapToScene(QPointF(x, y)).toPoint(), QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+        };
+        const auto tool = [&] { return window->property("drawTool").toString(); };
+        const auto current = [&] { return window->property("current").value<QQuickItem *>(); };
+        const auto begun = [](QQuickItem *pane) { return !pane->property("drawAnchor").isNull(); };
+        QCOMPARE(item(left, "watermark")->property("text").toString(), day.name() + ", Day");
+        QCOMPARE(item(right, "watermark")->property("text").toString(), hour->name() + ", 60m");
+
+        // A line begun on one isn't finished on the other.
+        window->setProperty("drawTool", "trend");
+        click(right, 200, 200);
+        QCOMPARE(current(), right);
+        QVERIFY(begun(right) && !begun(left));
+        click(left, 200, 200);
+        QCOMPARE(current(), left);
+        QVERIFY(begun(left) && !begun(right));
+        QCOMPARE(tool(), QString("trend"));
+        click(left, 300, 250);
+        QCOMPARE(day.drawings().size(), 1);
+        QVERIFY(hour->drawings().isEmpty());
+        QCOMPARE(tool(), QString());
+
+        // What is picked on one is let go of as the other is used.
+        QTRY_VERIFY(item(left, "drawing0"));
+        click(left, 250, 225);
+        QCOMPARE(left->property("selectedDrawing").toInt(), 0);
+        QVERIFY(item(left, "deletePick")->isVisible() && !item(right, "deletePick")->isVisible());
+        click(right, 200, 200);
+        QCOMPARE(left->property("selectedDrawing").toInt(), -1);
+
+        // So is what was measured, or it would lie over what is drawn next.
+        const auto on = [&](QQuickItem *pane, double x, double y) { return chartOf(pane)->mapToScene(QPointF(x, y)).toPoint(); };
+        QTest::mousePress(window, Qt::LeftButton, Qt::ShiftModifier, on(left, 150, 150), 500);
+        for (int x = 160; x <= 250; x += 10)
+            QTest::mouseEvent(QTest::MouseMove, window, Qt::LeftButton, Qt::ShiftModifier, on(left, x, x));
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::ShiftModifier, on(left, 250, 250));
+        QVERIFY(item(left, "ruler")->isVisible());
+        click(right, 200, 200);
+        QVERIFY(!item(left, "ruler")->isVisible());
+        window->setProperty("drawTool", "trend");
+        click(left, 200, 200);
+        QVERIFY(begun(left) && left->property("measured").isNull());
+        click(left, 200, 200, Qt::RightButton);
+        QCOMPARE(tool(), QString());
+
+        // An accessible action makes its chart the current one first, as a press does.
+        backend.indicators()->toggle("ma");
+        const auto act = [&](QQuickItem *pane, QQuickItem *part) {
+            window->setProperty("current", QVariant::fromValue(pane == left ? right : left));
+            auto *accessible = QAccessible::queryAccessibleInterface(part);
+            if (!accessible || !accessible->actionInterface())
+                return false;
+            accessible->actionInterface()->doAction(QAccessibleActionInterface::pressAction());
+            return current() == pane;
+        };
+        QTRY_VERIFY(item(right, "legend-ma") && item(left, "legend-ma"));
+        for (auto *pane : {right, left}) {
+            QVERIFY(act(pane, item(pane, "indicatorsPick")));
+            QCOMPARE(window->property("openedFor").value<QQuickItem *>(), pane);
+            window->setProperty("openedFor", QVariant::fromValue<QQuickItem *>(nullptr));
+            QVERIFY(act(pane, item(pane, "legend-ma")->childItems().first())); // Its name.
+            QCOMPARE(window->property("openedFor").value<QQuickItem *>(), pane);
+            chartOf(pane)->scalePriceAxis(20);
+            QVERIFY(act(pane, item(pane, "autoScalePick")));
+            QVERIFY(chartOf(pane)->autoScale());
+            const bool hidden = chartOf(pane)->indicatorLegend()[0].toMap()["series"].toList()[0].toMap()["hidden"].toBool();
+            QVERIFY(act(pane, item(pane, "series-ma-5")));
+            QCOMPARE(chartOf(pane)->indicatorLegend()[0].toMap()["series"].toList()[0].toMap()["hidden"].toBool(), !hidden);
+        }
+        QVERIFY(act(right, item(right, "periods")->childItems().at(5)));
+        QCOMPARE(hour->period(), int(ChartPeriod::Week));
+        QCOMPARE(day.period(), int(ChartPeriod::Day));
+        hour->setPeriod(int(ChartPeriod::Min60));
+        QTRY_VERIFY(!chartOf(right)->empty());
+
+        // Each has its own axis, and the switch for it.
+        auto *log = item(right, "paneLogScale");
+        QVERIFY(log && log->isVisible());
+        QTest::mouseClick(window, Qt::LeftButton, {}, log->mapToScene(QPointF(log->width() / 2, log->height() / 2)).toPoint());
+        QVERIFY(right->property("logScale").toBool() && !left->property("logScale").toBool());
+
+        // The intraday chart leaves the tool alone, to either button.
+        hour->setPeriod(int(ChartPeriod::Intraday));
+        QTRY_VERIFY(!chartOf(right)->empty());
+        window->setProperty("drawTool", "hline");
+        QSignalSpy menus(right, SIGNAL(contextMenuRequested(QQuickItem*,QPointF)));
+        QVERIFY(menus.isValid());
+        click(right, 200, 200);
+        click(right, 200, 200, Qt::RightButton);
+        QCOMPARE(menus.size(), 1);
+        QCOMPARE(tool(), QString("hline"));
+        QVERIFY(!item(right, "preview")->isVisible() && !item(right, "drawPrompt")->isVisible());
+        click(left, 200, 300);
+        QCOMPARE(day.drawings().size(), 2);
+        QCOMPARE(tool(), QString());
+        window->setProperty("drawTool", "hline");
+        click(left, 200, 300, Qt::RightButton);
+        QCOMPARE(tool(), QString());
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
 
     void windowDrawsOnTheCandles() {
@@ -4768,9 +4917,10 @@ private slots:
         };
         const auto press = [&](double x, double y) { QTest::mousePress(window, Qt::LeftButton, {}, on(x, y), 500); };
         const auto line = [&](int i) { return backend.currentDrawings().value(i).toMap(); };
-        const auto selected = [&] { return window->property("selectedDrawing").toInt(); };
+        auto *pane = item(root, "chartPane");
+        const auto selected = [&] { return pane->property("selectedDrawing").toInt(); };
         const auto tool = [&] { return window->property("drawTool").toString(); };
-        const auto dragging = [&] { return window->property("dragged").toMap(); };
+        const auto dragging = [&] { return pane->property("dragged").toMap(); };
 
         // The averages and what they are now.
         auto *legend = item(root, "legend");
@@ -4826,7 +4976,7 @@ private slots:
         // A trendline takes two clicks on two candles, in either order.
         QTest::keyClick(window, Qt::Key_T, Qt::AltModifier);
         click(500, 250);
-        QVERIFY(!window->property("drawAnchor").isNull());
+        QVERIFY(!pane->property("drawAnchor").isNull());
         click(500, 200);
         QCOMPARE(backend.currentDrawings().size(), 1);
         QTest::mouseMove(window, on(300, 300));
@@ -4882,7 +5032,7 @@ private slots:
         QVERIFY(!item(root, "cursorLine")->isVisible());
         QTest::mouseRelease(window, Qt::LeftButton, {}, on(300, 210));
         QCOMPARE(line(0)["price1"].toDouble(), chart->pointAt(300, 210)["price"].toDouble());
-        QVERIFY(window->property("dragged").isNull());
+        QVERIFY(pane->property("dragged").isNull());
         QCOMPARE(chart->rightOffset(), rightOffset);
         QCOMPARE(selected(), 0);
         // Straight sideways, and up and out of the plot.
@@ -4965,12 +5115,12 @@ private slots:
         // Another period or symbol ends what was going on.
         QTest::keyClick(window, Qt::Key_T, Qt::AltModifier);
         click(300, 250);
-        QVERIFY(!window->property("drawAnchor").isNull());
+        QVERIFY(!pane->property("drawAnchor").isNull());
         QTest::keyClick(window, Qt::Key_6, Qt::AltModifier);
         QCOMPARE(tool(), QString());
-        QVERIFY(window->property("drawAnchor").isNull());
+        QVERIFY(pane->property("drawAnchor").isNull());
         QTRY_VERIFY(!chart->empty());
-        window->setProperty("selectedDrawing", 0);
+        pane->setProperty("selectedDrawing", 0);
         QTest::keyClick(window, Qt::Key_Down);
         QCOMPARE(selected(), -1);
         QTest::keyClick(window, Qt::Key_H, Qt::AltModifier);
@@ -5655,7 +5805,7 @@ private slots:
         for (int y = 60; y < 300; y += 24) {
             shown.move(200 + y, y);
             QVERIFY(shown.visible("crosshair") && shown.visible("cursorLine"));
-            QVERIFY(std::abs(shown.part("cursorLine")->y() - shown.part("overlay")->y() - y) <= 1);
+            QVERIFY(std::abs(shown.part("cursorLine")->y() - y) <= 1);
             QVERIFY(shown.text("cursorPriceTag").contains(number(chart->pointAt(200 + y, y)["price"].toDouble())));
             QCOMPARE(shown.text("cursorTimeTag"), chart->inspectAt(200 + y)["timeText"].toString());
         }
