@@ -64,8 +64,8 @@
    - `pointAt(qreal x, qreal y)` 放开分时模式支持（同时返回 `price`、`snapX`、`y`、`timeText`、`inPlot`），供 K 线和分时共用。
    - 鼠标悬停时：竖线吸附 `cursor.snapX`；**横线与右轴反色价格胶囊直接绑定 `hover.point.position.y`**（不经由按 K 线去重的 `cursor`），实现丝滑自由的 Y 轴测价；底轴显示反色时间胶囊。全程保持 0 次主图重绘。
    - **顶部两行紧凑布局**（外边距收敛至 10px，垂直间距 6px）：
-     - **Row 1**：标的名称 + 代码 + 现价 + 涨跌额/幅 + 盘前盘后（统一字号与常规字重，靠深浅色区分层级）；右侧 `Log`、明暗切换、异常状态。
-     - **Row 2**：周期栏（分时 / 5m / 15m / 60m / 日 / 周 / 月）；右侧常态放 `fx` / `─` / `╱` / `□`，**选中画线时原位替换为该画线的操作项**（趋势线射线切换、`×` 删除），确保 640px 窄窗不溢出。
+     - **Row 1**：标的名称 + 代码 + 现价 + 涨跌额/幅 + 盘前盘后（统一字号与常规字重，靠深浅色区分层级）；右侧异常状态、“设置”。
+     - **Row 2**：周期栏（分时 / 5m / 15m / 60m / 日 / 周 / 月）；右侧常态放复权 / `Log` / `fx`，**选中画线时原位替换为该画线的操作项**（延伸、`×` 删除），确保 640px 窄窗不溢出。
    - **砍掉悬浮读数卡片**：改为图内左上角单行静默 OHLC + 涨跌 + 成交量（绘图态时原地显示简短 `drawPrompt`；可通过 `Alt+O` 隐藏/显示并持久化至 `prefs.json`）；其下显示指标图例，**点击指标名直接打开 `IndicatorPopup` 并自动展开该指标参数**（同时使用 `TapHandler.ReleaseWithinBounds` 避免误点画布）。`RoomAbove` 从 `0.055` 调至 `0.08`。
 
 ### 模块 B：价格行为高频画线与临时测距
@@ -164,7 +164,7 @@
 ### 6.2 成交量显隐开关（`showVolume`）
 - `Backend` 新增持久化属性 `showVolume`（默认 `true`，写入 `prefs.json`）与 `toggleShowVolume()`；
 - `CandleChartItem` 新增 `showVolume` 属性（变更时必发 `dataChanged()` 以刷新 `layoutRevision`）：关闭时跳过绘制分时与 K 线的成交量柱，且 Auto 模式下 `RoomBelow` 从 `0.17` 收缩为 `0.08`（与 `RoomAbove` 对称，`paintLabels()` 复用同一 `roomBelow()`）；
-- 入口：图表右键菜单“显示成交量”与快捷键 `Alt+V`。
+- 入口：设置面板“成交量”与快捷键 `Alt+V`。
 
 ### 6.3 富途式图例单项点击显隐（单根均线/子序列快速开关）
 - `IndicatorPlot` 新增 `bool hidden = false`；`IndicatorEngine` 在每个指标的状态对象中持久化 `hiddenSeries`（被隐藏的 `label` 字符串数组，`resetParams()` 时一并清空），并提供 `toggleSeries(id, label)`；同指标下无标签 `band` 仅在该指标所有带标签折线全部隐藏时一并隐藏；
@@ -180,12 +180,12 @@
   - 新增 `omatick::AdjustType { Forward = 0, None = 1 }`，贯通 `QuoteSource` / `LongbridgeQuoteSource` / `FakeQuoteSource` / `Backend`，且 `candlesReceived` / `historyCandlesReceived` 必须回传 `AdjustType`，杜绝快速切换复权时错写缓存；
   - `candlesContext` 采用 `candles:<symbol>:<period>:<adjust>:<count>`（保留末尾 `:2` 供静默校准识别），`historyContext` 采用 `history:<symbol>:<period>:<adjust>`（保留 `removeSymbol()` 前缀清理）；
   - `Backend` 新增持久化属性 `adjustType`（`prefs.json` 键名 `adjustType`）与 `setAdjustType(int)`，切换复权时依次 `updateCandleTail()`、`showChart()`、`requestChart()`；
-  - `CandleChartItem` 单独检测复权变化：仅重置手动纵轴，**保留当前 `m_rightOffset` 浏览位置**；切换复权时清空 `win.measured` 与 `win.selectedDrawing`（不改动持久化画线）；不复权时在 OHLC 读数末尾显示简短“不复权 / Unadjusted”提示避免误读历史价格。
-- **图表右键菜单**：非绘图态右键点击图表弹出贴合主题的极简 `Menu`（绘图态右键仍保持取消绘图，`chartMenu.visible` 并入 `win.busy`）：
-  - 全部菜单项自定义 `win.paper` / `win.ink` / `win.line` 外观与自绘 `✓`（不用 `checkable` 避开二次点击取消勾选），不适用项用 `enabled: false`（不用 `visible: false` 避开 48px 空白），快捷键仅作右侧淡色文案展示（不绑 `Action.shortcut` 防冲突）：
-  - 复权方式：前复权 / 不复权（K 线模式可用）
-  - 视图开关：显示成交量（`Alt+V`）、显示 OHLC 读数（`Alt+O`）、对数坐标（`Alt+L`，K 线模式可用）、显示最新价线（仅 K 线模式可用，默认开；关闭后右轴价签保留）、显示十字线、显示水印（这三项无快捷键）、显示画图工具栏（`]`）
-  - 视图操作：恢复自动纵轴（手动纵轴时可用）、重置视图（`Alt+R`，K 线模式可用）
+  - `CandleChartItem` 单独检测复权变化：仅重置手动纵轴，**保留当前 `m_rightOffset` 浏览位置**；切换复权时清空 `win.measured` 与 `win.selectedDrawing`（不改动持久化画线）；当前复权口径常驻周期栏右侧，避免误读历史价格。
+- **设置各归其位**（取代原先把 11 项都放进右键菜单的做法）：影响读数的放图表行，设一次就不动的放设置面板，当场对图表做的放右键菜单。
+  - **周期栏右侧**：复权（“前复权 / 不复权”，点开二选一）、`Log`（`Alt+L`）、`fx`，均只管本图；选中画线时前两项让位给“延伸”与 `×`，确保 640px 窄窗不溢出；分时图下整组隐藏。
+  - **设置面板**（`src/SettingsPopup.qml`，标题行“设置”或 `Ctrl+,`）：外观（浅色 / 深色 / 跟随系统）与图表显示项（成交量、OHLC 读数、最新价线、十字线、水印、画图工具栏）；即时生效，不压暗图表，对所有图表共用。
+  - **右键菜单**：重置视图（`Alt+R`）、恢复自动纵轴（手动纵轴时可用）、指标…、设置…；绘图态右键仍为取消绘图。不适用项用 `enabled: false`（不用 `visible: false`，避开 48px 空白），快捷键仅作淡色文案展示。
+  - `Pick` 在弹窗内须用 `TapHandler.DragThreshold`：弹窗会夺走独占的按下，点击会被取消。
 
 ### 6.5 十字线与水印
 - 十字线为 4:4 物理像素虚线，平移图表时保留并跟随指针；测距、拖画线、拖坐标轴时仍隐藏；
@@ -199,12 +199,12 @@
 - 比全部已选标签中最细一级更高的加粗；整点与半点同级，分时图不加粗。
 
 ### 6.7 左侧画图工具栏
-- **定位**：看盘时的结构标注，不是绘图工作台。工具常驻、一击可达、位置固定；取代原先挤在右上角的 `─ ╱ □`，右上角只留 `fx` 与选中画线的操作（延伸、`×`）。
+- **定位**：看盘时的结构标注，不是绘图工作台。工具常驻、一击可达、位置固定；取代原先挤在右上角的 `─ ╱ □`，右上角只留图表状态（见 6.4）与选中画线的操作（延伸、`×`）。
 - **编排**（`src/ToolRail.qml`，图表左侧，自周期栏下方开始；标题与周期横跨其上，图标与文字左缘对齐，隐藏时只有图表补位）：趋势线、射线、水平线、垂直线｜平行通道、矩形、斐波那契｜磁吸、连续画、隐藏、清除本图。工具全部平铺，不做分组弹出；数量多到放不下时再分组。
 - **气质**：18×18 细线图标，常态淡色，启用时以强调色下划线标示，与周期栏一致；无底色、无边框。
 - **行为**：
   - 平行通道三次点击（两端 + 宽度），另一条线中点可拖动改宽；斐波那契以较晚一端为 0，默认延伸到右侧；射线即向右延伸的趋势线；垂直线只左右移动，在时间轴显示日期。
   - 磁吸持久化（`drawingMagnet`），`Ctrl` 临时反转；连续画与隐藏仅本次运行有效，重新选工具时自动取消隐藏；清除是一步操作，可 `Ctrl+Z` 撤销，水平线因各周期共用会一并清除。
-  - 分时图下工具栏变灰但不收起，避免图表左右跳动；`]` 或右键菜单显隐并持久化（`showDrawingTools`）。
+  - 分时图下工具栏变灰但不收起，避免图表左右跳动；`]` 或设置面板显隐并持久化（`showDrawingTools`）。
 - **存储**：`drawings.json` 旧条目写法不变，新种类以 `kind`（`vline` / `channel` / `fib`）与 `offset` 表示。
 - **后续**：颜色、粗细、虚实、锁定、文字标注。

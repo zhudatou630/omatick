@@ -157,6 +157,7 @@ public:
     // To the opposite of what is shown now, which while following the system is
     // the system's.
     Q_INVOKABLE void toggleAppearance(bool systemIsLight);
+    Q_INVOKABLE void setAppearance(int mode); // 0 as the system is, 1 light, 2 dark.
     Q_INVOKABLE void resetAppearanceToAuto() { setAppearance(0); }
     Q_INVOKABLE void toggleShowOhlc();
     Q_INVOKABLE void toggleShowVolume();
@@ -257,7 +258,6 @@ private:
 
     void loadWatchlist(const QString &legacyPath);
     void saveWatchlist();
-    void setAppearance(int mode);
     void savePreferences();
     void loadDrawings();
     void saveDrawings();

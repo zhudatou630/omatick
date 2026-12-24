@@ -43,7 +43,6 @@ Item {
     property real originX: x
     property real originY: y
     property real chartInset: 0 // Room before the chart, but not before the periods above it.
-    property bool showLogInHeader: true
     property bool indicatorsOpen: false
     // Whether the keys are for this chart. What is half done ends with that.
     property bool active: true
@@ -57,6 +56,7 @@ Item {
     signal activated() // Before what a press anywhere, or an accessible action, does.
     signal toolCleared()
     signal contextMenuRequested(Item target, point position)
+    signal adjustMenuRequested(Item target)
     signal openIndicatorsRequested(string indicatorId) // "" for all of them.
 
     property bool logScale: false
@@ -145,7 +145,8 @@ Item {
                 }
             }
             Item { Layout.fillWidth: true }
-            // What can be done with the selected drawing, and the indicators.
+            // The indicators, and how the prices are shown. In place of that what can be
+            // done with the selected drawing, as a narrow window hasn't room for both.
             Row {
                 layoutDirection: Qt.RightToLeft
                 objectName: "tools"
@@ -163,10 +164,25 @@ Item {
                 }
                 Word {
                     objectName: "paneLogScale"
-                    visible: pane.showLogInHeader
+                    visible: pane.picked === null
                     text: "Log"
+                    Accessible.name: qsTr("Logarithmic price axis")
                     chosen: pane.logScale
                     onPicked: pane.logScale = !pane.logScale
+                    HoverHandler { id: logHover }
+                    Hint { visible: logHover.hovered; text: qsTr("Logarithmic price axis") + "  Alt+L" }
+                }
+                Word {
+                    id: adjustPick
+                    objectName: "adjustPick"
+                    readonly property bool raw: pane.controller.adjustType === 1
+                    visible: pane.picked === null
+                    text: raw ? qsTr("Unadj.") : qsTr("Adj.")
+                    Accessible.name: raw ? qsTr("Unadjusted") : qsTr("Forward adjusted")
+                    chosen: false
+                    onPicked: pane.adjustMenuRequested(adjustPick)
+                    HoverHandler { id: adjustHover }
+                    Hint { visible: adjustHover.hovered; text: adjustPick.Accessible.name }
                 }
                 Word {
                     objectName: "deletePick"
@@ -463,14 +479,6 @@ Item {
                         elide: Text.ElideRight
                         font.pixelSize: theme.textSize - 1
                         font.features: ({ "tnum": 1 })
-                    }
-                    // Beside it, so that a narrow window doesn't cut off what the prices are.
-                    Label {
-                        objectName: "adjustNote"
-                        visible: pane.charting && pane.controller.adjustType === 1
-                        text: qsTr("Unadjusted")
-                        color: pane.faint
-                        font.pixelSize: theme.textSize - 1
                     }
                 }
                 // The scripts that fail, and then what the others draw. The models

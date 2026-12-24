@@ -172,20 +172,11 @@ Popup {
                             Accessible.onPressAction: backend.indicators.toggle(entry.item.id)
                             TapHandler { margin: 4; onTapped: backend.indicators.toggle(entry.item.id) }
 
-                            Rectangle {
-                                implicitWidth: 14
-                                implicitHeight: 14
-                                radius: Math.min(3, theme.radius)
-                                color: entry.item.enabled ? popup.accentInk : "transparent"
-                                border.color: entry.item.enabled ? popup.accentInk : popup.faint
-                                Label {
-                                    anchors.centerIn: parent
-                                    visible: entry.item.enabled
-                                    text: "✓"
-                                    color: popup.paper
-                                    font.pixelSize: 11
-                                    font.bold: true
-                                }
+                            Check {
+                                on: entry.item.enabled
+                                accentInk: popup.accentInk
+                                faint: popup.faint
+                                paper: popup.paper
                             }
                             Label {
                                 Layout.fillWidth: true

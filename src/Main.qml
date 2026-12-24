@@ -103,7 +103,7 @@ ApplicationWindow {
 
     // The shortcuts are off while a popup is up, and letters and digits are for
     // the search, so none of them is a shortcut by itself.
-    readonly property bool busy: search.visible || help.visible || indicatorsPopup.visible || chartMenu.visible
+    readonly property bool busy: search.visible || help.visible || indicatorsPopup.visible || settingsPopup.visible || chartMenu.visible || adjustMenu.visible
     onBusyChanged: if (!busy) content.forceActiveFocus()
     readonly property bool charting: !busy && activeChart.charting
     Shortcut { sequence: "/"; enabled: !win.busy; onActivated: search.open() }
@@ -131,6 +131,7 @@ ApplicationWindow {
     Shortcut { sequence: "Alt+D"; enabled: !win.busy; onActivated: backend.toggleAppearance(theme.light) }
     Shortcut { sequence: "Shift+Alt+D"; enabled: !win.busy; onActivated: backend.resetAppearanceToAuto() }
     Shortcut { sequence: "Alt+I"; enabled: win.charting; onActivated: indicatorsPopup.open() }
+    Shortcut { sequence: "Ctrl+,"; enabled: !win.busy; onActivated: settingsPopup.open() }
     Shortcut { sequence: "Alt+M"; enabled: win.charting; onActivated: backend.indicators.toggle("ma") }
     Shortcut { sequence: "Alt+H"; enabled: win.charting; onActivated: win.pickTool("hline") }
     Shortcut { sequence: "Alt+T"; enabled: win.charting; onActivated: win.pickTool("trend") }
@@ -354,38 +355,11 @@ ApplicationWindow {
                         ink: win.ink
                         faint: win.faint
                         accentInk: win.accentInk
-                        objectName: "logScale"
+                        objectName: "settingsPick"
                         Layout.alignment: Qt.AlignBaseline
-                        // The intraday chart has no use for it.
-                        opacity: win.activeChart.charting ? 1 : 0.5
-                        text: "Log"
-                        chosen: win.activeChart.logScale && win.activeChart.charting
-                        onPicked: win.activeChart.logScale = !win.activeChart.logScale
-                    }
-                    Pick {
-                        ink: win.ink
-                        faint: win.faint
-                        accentInk: win.accentInk
-                        objectName: "appearance"
-                        Layout.alignment: Qt.AlignBaseline
-                        // What it switches to.
-                        text: win.isLight ? qsTr("Dark") : qsTr("Light")
-                        chosen: false
-                        onPicked: backend.toggleAppearance(theme.light)
-                        TapHandler {
-                            acceptedButtons: Qt.RightButton
-                            margin: 5
-                            onTapped: backend.resetAppearanceToAuto()
-                        }
-                        HoverHandler { id: appearanceHover }
-
-                        Tip {
-                            paper: win.paper
-                            line: win.line
-                            ink: win.ink
-                            visible: appearanceHover.hovered
-                            text: qsTr("Click to switch, right-click to follow the system")
-                        }
+                        text: qsTr("Settings")
+                        chosen: settingsPopup.visible
+                        onPicked: settingsPopup.open()
                     }
                 }
 
@@ -454,7 +428,6 @@ ApplicationWindow {
                     chartInset: toolRail.visible ? toolRail.width : 0
                     controller: backend.primaryChart // qmllint disable missing-type
                     active: win.activeChart === chartPane
-                    showLogInHeader: false // It is in the row above.
                     indicatorsOpen: indicatorsPopup.visible
                     paper: win.paper
                     ink: win.ink
@@ -482,6 +455,10 @@ ApplicationWindow {
                     onContextMenuRequested: (target, position) => {
                         win.activeChart = chartPane
                         chartMenu.popup(target, position)
+                    }
+                    onAdjustMenuRequested: target => {
+                        win.activeChart = chartPane
+                        adjustMenu.popup(target, Qt.point(0, target.height + 4))
                     }
                     onOpenIndicatorsRequested: indicatorId => {
                         win.activeChart = chartPane
@@ -526,11 +503,7 @@ ApplicationWindow {
         }
     }
 
-    // What a right click on the chart offers.
-    Menu {
-        id: chartMenu
-        objectName: "chartMenu"
-        width: theme.textSize * 19
+    component Choices: Menu {
         topPadding: 4
         bottomPadding: 4
         background: Rectangle {
@@ -538,126 +511,105 @@ ApplicationWindow {
             border.color: win.line
             radius: Math.min(8, theme.radius)
         }
-
-        // The sign says what is chosen, and a click sets that: a checkable item
-        // would lose its own at the second click.
-        component Entry: MenuItem {
-            id: entry
-            property bool chosen: false
-            property string keys: ""
-            implicitHeight: theme.textSize + 18
-            topPadding: 0
-            bottomPadding: 0
-            leftPadding: 10
-            rightPadding: 12
-            indicator: null
-            arrow: null
-            Accessible.checked: chosen
-            contentItem: RowLayout {
-                spacing: 6
-                opacity: entry.enabled ? 1 : 0.4
-                Label {
-                    Layout.preferredWidth: theme.textSize
-                    text: entry.chosen ? "✓" : ""
-                    color: win.accentInk
-                }
-                Label {
-                    Layout.fillWidth: true
-                    text: entry.text
-                    color: win.ink
-                    elide: Text.ElideRight
-                    horizontalAlignment: Text.AlignLeft
-                }
-                Label {
-                    text: entry.keys
-                    color: win.faint
-                    font.pixelSize: theme.textSize - 2
-                }
+    }
+    // The sign says what is chosen, and a click sets that: a checkable item
+    // would lose its own at the second click.
+    component Entry: MenuItem {
+        id: entry
+        property bool choice: false // One of several, which leaves room for the sign.
+        property bool chosen: false
+        property string keys: ""
+        implicitHeight: theme.textSize + 18
+        topPadding: 0
+        bottomPadding: 0
+        leftPadding: 10
+        rightPadding: 12
+        indicator: null
+        arrow: null
+        Accessible.checked: chosen
+        contentItem: RowLayout {
+            spacing: 6
+            opacity: entry.enabled ? 1 : 0.4
+            Label {
+                Layout.preferredWidth: theme.textSize
+                visible: entry.choice
+                text: entry.chosen ? "✓" : ""
+                color: win.accentInk
             }
-            background: Rectangle { color: entry.highlighted && entry.enabled ? win.highlight : "transparent" }
+            Label {
+                Layout.fillWidth: true
+                text: entry.text
+                color: win.ink
+                elide: Text.ElideRight
+                horizontalAlignment: Text.AlignLeft
+            }
+            Label {
+                text: entry.keys
+                color: win.faint
+                font.pixelSize: theme.textSize - 2
+            }
         }
-        component Line: MenuSeparator {
-            topPadding: 4
-            bottomPadding: 4
-            contentItem: Rectangle { implicitHeight: 1; color: win.line }
-        }
+        background: Rectangle { color: entry.highlighted && entry.enabled ? win.highlight : "transparent" }
+    }
+    component Line: MenuSeparator {
+        topPadding: 4
+        bottomPadding: 4
+        contentItem: Rectangle { implicitHeight: 1; color: win.line }
+    }
 
+    // The prices as they were, or as if there had been no splits and dividends.
+    Choices {
+        id: adjustMenu
+        objectName: "adjustMenu"
+        width: theme.textSize * 14
         Entry {
             objectName: "adjustForwardItem"
-            enabled: win.activeChart.charting
             text: qsTr("Forward adjusted")
+            choice: true
             chosen: win.activeChart.controller.adjustType === 0
             onTriggered: win.activeChart.controller.setAdjustType(0)
         }
         Entry {
             objectName: "adjustNoneItem"
-            enabled: win.activeChart.charting
             text: qsTr("Unadjusted")
+            choice: true
             chosen: win.activeChart.controller.adjustType === 1
             onTriggered: win.activeChart.controller.setAdjustType(1)
         }
-        Line {}
-        Entry {
-            objectName: "volumeMenuItem"
-            text: qsTr("Show the volume")
-            keys: "Alt+V"
-            chosen: backend.showVolume
-            onTriggered: backend.toggleShowVolume()
-        }
-        Entry {
-            objectName: "ohlcMenuItem"
-            text: qsTr("Show the candle's prices")
-            keys: "Alt+O"
-            chosen: backend.showOhlc
-            onTriggered: backend.toggleShowOhlc()
-        }
-        Entry {
-            objectName: "lastPriceLineMenuItem"
-            enabled: win.activeChart.charting
-            text: qsTr("Show the last price line")
-            chosen: backend.showLastPriceLine
-            onTriggered: backend.toggleShowLastPriceLine()
-        }
-        Entry {
-            objectName: "crosshairMenuItem"
-            text: qsTr("Show the crosshair")
-            chosen: backend.showCrosshair
-            onTriggered: backend.toggleShowCrosshair()
-        }
-        Entry {
-            objectName: "watermarkMenuItem"
-            text: qsTr("Show the watermark")
-            chosen: backend.showWatermark
-            onTriggered: backend.toggleShowWatermark()
-        }
-        Entry {
-            objectName: "toolsMenuItem"
-            text: qsTr("Show the drawing tools")
-            keys: "]"
-            chosen: backend.showDrawingTools
-            onTriggered: backend.toggleShowDrawingTools()
-        }
-        Entry {
-            objectName: "logMenuItem"
-            enabled: win.activeChart.charting
-            text: qsTr("Logarithmic price axis")
-            keys: "Alt+L"
-            chosen: win.activeChart.logScale
-            onTriggered: win.activeChart.logScale = !win.activeChart.logScale
-        }
-        Line {}
-        Entry {
-            objectName: "autoScaleMenuItem"
-            enabled: win.activeChart.charting && !win.activeChart.chart.autoScale
-            text: qsTr("Automatic price axis")
-            onTriggered: win.activeChart.chart.resetAutoScale()
-        }
+    }
+
+    // What a right click on the chart offers: what can be done with it, and the
+    // way to what can be set.
+    Choices {
+        id: chartMenu
+        objectName: "chartMenu"
+        width: theme.textSize * 17
         Entry {
             objectName: "resetViewMenuItem"
             enabled: win.activeChart.charting
             text: qsTr("Reset the view")
             keys: "Alt+R"
             onTriggered: win.activeChart.chart.resetView()
+        }
+        Entry {
+            objectName: "autoScaleMenuItem"
+            enabled: win.activeChart.charting && !win.activeChart.chart.autoScale
+            text: qsTr("Automatic price axis")
+            onTriggered: win.activeChart.chart.resetAutoScale()
+        }
+        Line {}
+        Entry {
+            objectName: "indicatorsMenuItem"
+            enabled: win.activeChart.charting
+            text: qsTr("Indicators") + "…"
+            keys: "Alt+I"
+            onTriggered: indicatorsPopup.open()
+        }
+        Entry {
+            objectName: "settingsMenuItem"
+            text: qsTr("Settings") + "…"
+            keys: "Ctrl+,"
+            onTriggered: settingsPopup.open()
         }
     }
 
@@ -691,6 +643,23 @@ ApplicationWindow {
         accentInk: win.accentInk
         chartPalette: win.chartPalette
         legend: win.activeChart.chart.indicatorLegend
+    }
+
+    SettingsPopup {
+        id: settingsPopup
+        objectName: "settings"
+        // Where the indicators are too.
+        parent: Overlay.overlay
+        x: Math.max(16, win.activeChart.chartAreaOriginX + win.activeChart.chartAreaWidth - width)
+        y: win.activeChart.chartAreaOriginY
+        width: Math.min(320, win.width - 32)
+        height: Math.min(implicitHeight, win.height - y - 16)
+        rightToLeft: win.rightToLeft
+        faint: win.faint
+        highlight: win.highlight
+        paper: win.paper
+        ink: win.ink
+        accentInk: win.accentInk
     }
 
     Popup {
@@ -770,6 +739,7 @@ ApplicationWindow {
                         { keys: "Alt+O", action: qsTr("Show or hide the candle's prices") },
                         { keys: "Alt+D", action: qsTr("Switch between light and dark") },
                         { keys: "Shift+Alt+D", action: qsTr("Follow the system's light or dark") },
+                        { keys: "Ctrl+,", action: qsTr("Settings") },
                         { keys: "Ctrl+R", action: qsTr("Connect again") },
                         { keys: "Ctrl+Q", action: qsTr("Quit") },
                         { keys: "?", action: qsTr("Show or hide the shortcuts") }

@@ -10,6 +10,8 @@
         <file alias="WatchlistRow.qml">WatchlistRow.qml</file>
         <file alias="SearchPopup.qml">SearchPopup.qml</file>
         <file alias="IndicatorPopup.qml">IndicatorPopup.qml</file>
+        <file alias="SettingsPopup.qml">SettingsPopup.qml</file>
+        <file alias="Check.qml">Check.qml</file>
         <file alias="indicators/ma.js">indicators/ma.js</file>
         <file alias="indicators/boll.js">indicators/boll.js</file>
         <file alias="omatick.svg">../share/omatick.svg</file>

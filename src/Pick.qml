@@ -9,6 +9,7 @@ Label {
     required property color faint
     required property color accentInk
     required property bool chosen
+    property alias gesturePolicy: tap.gesturePolicy
     signal picked()
     color: chosen ? ink : faint
     bottomPadding: 4
@@ -23,5 +24,5 @@ Label {
         visible: pick.chosen
     }
     // Its own from the press on, or what is under it would be told as well.
-    TapHandler { margin: 5; gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: pick.picked() }
+    TapHandler { id: tap; margin: 5; gesturePolicy: TapHandler.ReleaseWithinBounds; onTapped: pick.picked() }
 }

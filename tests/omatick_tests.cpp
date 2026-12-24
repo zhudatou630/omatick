@@ -5058,7 +5058,8 @@ private slots:
         QVERIFY(shown.loaded());
         QCOMPARE(day.adjustType(), int(AdjustType::Forward));
         QVERIFY(view(shown.left) == days);
-        QVERIFY(item(shown.right, "adjustNote")->isVisible() && !item(shown.left, "adjustNote")->isVisible());
+        QCOMPARE(item(shown.right, "adjustPick")->property("text").toString(), QString("Unadj."));
+        QCOMPARE(item(shown.left, "adjustPick")->property("text").toString(), QString("Adj."));
         for (auto *pane : {shown.right, shown.left}) {
             QTest::mouseMove(shown.window, shown.at(pane, 100, 200));
             const auto read = [&] { return item(pane, "readout")->property("at").toMap()["close"].toDouble(); };
@@ -5441,7 +5442,10 @@ private slots:
         const auto right = [&](QQuickItem *of) { return of->mapToScene(QPointF(of->width(), 0)).x(); };
         QTRY_VERIFY(right(chart) <= 640 - 10);
         QVERIFY(item(root, "tools")->isVisible());
-        QTRY_VERIFY(right(item(root, "rectPick")) <= 640 - 10);
+        // Nor is the end of the row above it cut off, or over the periods.
+        QTRY_VERIFY(right(item(root, "indicatorsPick")) <= 640 - 10);
+        QVERIFY(item(root, "adjustPick")->isVisible());
+        QVERIFY(item(root, "adjustPick")->mapToScene(QPointF()).x() >= right(item(root, "periods")) + 10);
         QTest::keyClick(window, '?');
         auto *help = window->findChild<QObject *>("help");
         QTRY_VERIFY(help->property("opened").toBool());
@@ -5468,7 +5472,7 @@ private slots:
             }
         };
         check(content);
-        QCOMPARE(rows, 30);
+        QCOMPARE(rows, 31);
         QTest::keyClick(window, '?');
         QTRY_VERIFY(!help->property("visible").toBool());
 
@@ -5829,12 +5833,6 @@ private slots:
         QTest::keyClick(window, Qt::Key_D, Qt::AltModifier);
         QCOMPARE(backend.appearanceMode(), 2);
         QCOMPARE(window->color(), QColor("#131313"));
-        auto *appearance = item(root, "appearance");
-        const auto onAppearance = appearance->mapToScene(QPointF(appearance->width() / 2, 6)).toPoint();
-        QTest::mouseClick(window, Qt::LeftButton, {}, onAppearance);
-        QCOMPARE(backend.appearanceMode(), 1);
-        QTest::mouseClick(window, Qt::RightButton, {}, onAppearance);
-        QCOMPARE(backend.appearanceMode(), 0);
         QTest::keyClick(window, Qt::Key_D, Qt::AltModifier);
         QTest::keyClick(window, Qt::Key_D, Qt::AltModifier | Qt::ShiftModifier);
         QCOMPARE(backend.appearanceMode(), 0);
@@ -6595,12 +6593,23 @@ private slots:
         const auto closed = [&] { return QTest::qWaitFor([&] { return !menu->property("visible").toBool() && shown.part("content")->hasActiveFocus(); }); };
         const auto entry = [&](const char *name) { return shown.window->findChild<QQuickItem *>(name); };
         const auto chosen = [&](const char *name) { return entry(name)->property("chosen").toBool(); };
+        const auto press = [&](const char *name) {
+            auto *of = entry(name);
+            QTest::mouseClick(shown.window, Qt::LeftButton, {}, of->mapToScene(QPointF(of->width() / 2, of->height() / 2)).toPoint(), 500);
+        };
         const auto pick = [&](const char *name) {
             if (!open())
                 return false;
-            auto *of = entry(name);
-            QTest::mouseClick(shown.window, Qt::LeftButton, {}, of->mapToScene(QPointF(of->width() / 2, of->height() / 2)).toPoint(), 500);
+            press(name);
             return closed();
+        };
+        QObject *adjustMenu = shown.popup("adjustMenu");
+        const auto adjust = [&](const char *name) {
+            shown.press("adjustPick");
+            if (!QTest::qWaitFor([&] { return adjustMenu->property("opened").toBool(); }))
+                return false;
+            press(name);
+            return QTest::qWaitFor([&] { return !adjustMenu->property("visible").toBool() && shown.part("content")->hasActiveFocus(); });
         };
 
         // While drawing the right button gives that up, and nothing else.
@@ -6611,8 +6620,6 @@ private slots:
         QVERIFY(!menu->property("visible").toBool());
 
         QVERIFY(open());
-        QVERIFY(chosen("adjustForwardItem") && !chosen("adjustNoneItem"));
-        QVERIFY(chosen("volumeMenuItem") && chosen("ohlcMenuItem") && !chosen("logMenuItem"));
         QVERIFY(!entry("autoScaleMenuItem")->isEnabled() && entry("resetViewMenuItem")->isEnabled());
         // The window's keys rest meanwhile.
         shown.key(Qt::Key_V, Qt::AltModifier);
@@ -6628,42 +6635,119 @@ private slots:
         shown.click(300, chart->mapHorizontal(shown.drawing(0)["price1"].toDouble())["y"].toDouble());
         QCOMPARE(shown.selected(), 0);
         shown.drag({400, 300}, {500, 250}, Qt::ShiftModifier);
-        QVERIFY(shown.visible("ruler") && !shown.visible("adjustNote"));
-        QVERIFY(pick("adjustNoneItem"));
-        QCOMPARE(backend.adjustType(), 1);
+        QVERIFY(shown.visible("ruler"));
+        // The selected drawing's own take the place of these.
+        QVERIFY(shown.visible("deletePick") && !shown.visible("adjustPick") && !shown.visible("paneLogScale"));
+        backend.setAdjustType(1);
         QVERIFY(!shown.visible("ruler"));
         QCOMPARE(shown.selected(), -1);
         QCOMPARE(backend.currentDrawings().size(), 1);
         QTRY_COMPARE(chart->rightOffset(), offset);
-        QTRY_VERIFY(shown.visible("adjustNote"));
+        QTRY_VERIFY(shown.visible("adjustPick"));
+        QCOMPARE(shown.text("adjustPick"), QString("Unadj."));
         // Picked again it is still chosen.
-        QVERIFY(pick("adjustNoneItem"));
+        QVERIFY(adjust("adjustNoneItem"));
         QCOMPARE(backend.adjustType(), 1);
         QVERIFY(chosen("adjustNoneItem") && !chosen("adjustForwardItem"));
-        QVERIFY(pick("adjustForwardItem"));
-        QVERIFY(chosen("adjustForwardItem") && !shown.visible("adjustNote"));
+        QVERIFY(adjust("adjustForwardItem"));
+        QCOMPARE(backend.adjustType(), 0);
+        QVERIFY(chosen("adjustForwardItem") && !chosen("adjustNoneItem"));
+        QCOMPARE(shown.text("adjustPick"), QString("Adj."));
+        shown.press("paneLogScale");
+        QVERIFY(chart->logScale());
+        chart->scalePriceAxis(50);
+        QVERIFY(pick("autoScaleMenuItem"));
+        QVERIFY(chart->autoScale());
+        chart->zoomAt(300, 3);
+        QVERIFY(pick("resetViewMenuItem"));
+        QCOMPARE(chart->rightOffset(), -8);
 
-        QVERIFY(pick("volumeMenuItem"));
-        QVERIFY(!backend.showVolume() && !chart->showVolume() && !chosen("volumeMenuItem"));
-        shown.key(Qt::Key_V, Qt::AltModifier);
-        QVERIFY(chart->showVolume() && chosen("volumeMenuItem"));
-        QVERIFY(pick("ohlcMenuItem"));
+        // What it opens has the keys once the menu is gone.
+        for (const auto &[from, to] : {std::pair{"indicatorsMenuItem", "indicators"}, std::pair{"settingsMenuItem", "settings"}}) {
+            QVERIFY(open());
+            press(from);
+            QObject *popup = shown.popup(to);
+            QTRY_VERIFY(popup->property("opened").toBool() && !menu->property("visible").toBool());
+            shown.key(Qt::Key_Escape);
+            QTRY_VERIFY2(!popup->property("visible").toBool(), to);
+            QVERIFY(closed());
+        }
+
+        // Of the day's chart only some make sense.
+        shown.key(Qt::Key_1, Qt::AltModifier);
+        QVERIFY(open());
+        for (const char *name : {"autoScaleMenuItem", "resetViewMenuItem", "indicatorsMenuItem"})
+            QVERIFY2(!entry(name)->isEnabled(), name);
+        QVERIFY(entry("settingsMenuItem")->isEnabled());
+        shown.key(Qt::Key_Escape);
+        QVERIFY(closed());
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowKeepsTheSettings() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        Backend &backend = shown.backend;
+        QObject *settings = shown.popup("settings");
+        auto *content = settings->property("contentItem").value<QQuickItem *>();
+        const auto on = [&](const char *name) { return item(content, name)->property("on").toBool(); };
+        const auto chosen = [&](const char *name) { return item(content, name)->property("chosen").toBool(); };
+        const auto press = [&](const char *name) {
+            auto *of = item(content, name);
+            QTest::mouseClick(shown.window, Qt::LeftButton, {}, of->mapToScene(QPointF(of->width() / 2, of->height() / 2)).toPoint(), 500);
+        };
+        const auto close = [&] {
+            shown.key(Qt::Key_Escape);
+            return QTest::qWaitFor([&] { return !settings->property("visible").toBool() && shown.part("content")->hasActiveFocus(); });
+        };
+        const auto pick = [&](const char *name) {
+            shown.key(Qt::Key_Comma, Qt::ControlModifier);
+            if (!QTest::qWaitFor([&] { return settings->property("opened").toBool(); }))
+                return false;
+            press(name);
+            return close();
+        };
+
+        // Each applies at once, and the panel stays for the next one.
+        shown.press("settingsPick");
+        QTRY_VERIFY(settings->property("opened").toBool());
+        QVERIFY(settings->property("x").toDouble() > chart->mapToScene(QPointF(0, 0)).x()); // At its right.
+        QVERIFY(chosen("systemPick") && !chosen("lightPick") && !chosen("darkPick"));
+        press("lightPick");
+        QCOMPARE(backend.appearanceMode(), 1);
+        QCOMPARE(shown.window->color(), QColor("#FFFFFF"));
+        press("darkPick");
+        QCOMPARE(backend.appearanceMode(), 2);
+        QVERIFY(chosen("darkPick") && !chosen("lightPick"));
+        press("systemPick");
+        QCOMPARE(backend.appearanceMode(), 0);
+        QVERIFY(on("volumeSwitch") && on("ohlcSwitch") && on("lastPriceLineSwitch") && on("toolsSwitch"));
+        press("volumeSwitch");
+        QVERIFY(!backend.showVolume() && !chart->showVolume() && !on("volumeSwitch"));
+        press("volumeSwitch");
+        QVERIFY(chart->showVolume() && on("volumeSwitch"));
+        press("ohlcSwitch");
         QVERIFY(!backend.showOhlc() && !shown.visible("readout"));
-        shown.key(Qt::Key_O, Qt::AltModifier);
-
-        QVERIFY(chosen("lastPriceLineMenuItem"));
-        QVERIFY(pick("lastPriceLineMenuItem"));
-        QVERIFY(!chart->showLastPriceLine() && !chosen("lastPriceLineMenuItem"));
-        QVERIFY(pick("lastPriceLineMenuItem"));
+        press("ohlcSwitch");
+        press("lastPriceLineSwitch");
+        QVERIFY(!chart->showLastPriceLine() && !on("lastPriceLineSwitch"));
+        press("lastPriceLineSwitch");
         QVERIFY(chart->showLastPriceLine());
+        press("toolsSwitch");
+        QVERIFY(!shown.visible("toolRail"));
+        press("toolsSwitch");
+        QVERIFY(shown.visible("toolRail") && settings->property("opened").toBool());
+        shown.key(Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(!settings->property("visible").toBool());
 
         // Without the crosshair the candle under the pointer is still read, and
         // drawing has it all the same.
-        QVERIFY(chosen("crosshairMenuItem") && !chosen("watermarkMenuItem"));
+        QVERIFY(on("crosshairSwitch") && !on("watermarkSwitch"));
         shown.move(300, 120);
         QTRY_VERIFY(shown.visible("crosshair"));
-        QVERIFY(pick("crosshairMenuItem"));
-        QVERIFY(!backend.showCrosshair() && !chosen("crosshairMenuItem"));
+        QVERIFY(pick("crosshairSwitch"));
+        QVERIFY(!backend.showCrosshair() && !on("crosshairSwitch"));
         shown.move(300, 120);
         for (const char *name : {"crosshair", "cursorLine", "cursorPriceTag", "cursorTimeTag"})
             QVERIFY2(!shown.visible(name), name);
@@ -6673,34 +6757,25 @@ private slots:
             QVERIFY2(shown.visible(name), name);
         shown.key(Qt::Key_Escape);
         QVERIFY(!shown.visible("crosshair"));
-        QVERIFY(pick("crosshairMenuItem"));
+        QVERIFY(pick("crosshairSwitch"));
         shown.move(300, 120);
         QVERIFY(shown.visible("crosshair"));
 
         QVERIFY(!shown.visible("watermark"));
-        QVERIFY(pick("watermarkMenuItem"));
-        QVERIFY(chosen("watermarkMenuItem") && shown.visible("watermark"));
+        QVERIFY(pick("watermarkSwitch"));
+        QVERIFY(on("watermarkSwitch") && shown.visible("watermark"));
         QCOMPARE(shown.text("watermark"), shown.text("selectedName") + ", " + shown.window->property("periods").toStringList().value(4));
-        QVERIFY(pick("watermarkMenuItem"));
+        QVERIFY(pick("watermarkSwitch"));
         QVERIFY(!shown.visible("watermark"));
-        QVERIFY(pick("logMenuItem"));
-        QVERIFY(chart->logScale() && chosen("logMenuItem"));
-        chart->scalePriceAxis(50);
-        QVERIFY(pick("autoScaleMenuItem"));
-        QVERIFY(chart->autoScale());
-        chart->zoomAt(300, 3);
-        QVERIFY(pick("resetViewMenuItem"));
-        QCOMPARE(chart->rightOffset(), -8);
 
-        // Of the day's chart only some make sense.
-        shown.key(Qt::Key_1, Qt::AltModifier);
-        QVERIFY(open());
-        for (const char *name : {"adjustForwardItem", "adjustNoneItem", "logMenuItem", "lastPriceLineMenuItem", "autoScaleMenuItem", "resetViewMenuItem"})
-            QVERIFY2(!entry(name)->isEnabled(), name);
-        QVERIFY(entry("volumeMenuItem")->isEnabled() && entry("ohlcMenuItem")->isEnabled());
-        QVERIFY(entry("crosshairMenuItem")->isEnabled() && entry("watermarkMenuItem")->isEnabled());
-        shown.key(Qt::Key_Escape);
-        QVERIFY(closed());
+        // On the smallest window all of it is in reach.
+        shown.window->resize(640, 420);
+        QTRY_COMPARE(shown.window->height(), 420);
+        shown.key(Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settings->property("opened").toBool());
+        QVERIFY(settings->property("x").toDouble() + settings->property("width").toDouble() <= 640);
+        QVERIFY(settings->property("y").toDouble() + settings->property("height").toDouble() <= 420);
+        QVERIFY(close());
         QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
     }
 
