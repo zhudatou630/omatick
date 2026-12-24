@@ -114,6 +114,7 @@ struct ChartDrawing {
     Kind kind = Kind::Line;   // Of a rectangle the ends are opposite corners; a vertical line has one end twice.
     bool extendRight = false; // Whether a line, channel or retracement goes on past its later end.
     double offset = 0.0;      // How far above the line between its ends a channel's other line is.
+    quint64 id = 0;           // Among its symbol's, in the order they were drawn. Not saved, and never used again.
 
     bool isHorizontal() const { return period == 0; }
     bool operator==(const ChartDrawing &) const = default;

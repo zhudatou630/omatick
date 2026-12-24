@@ -7,13 +7,11 @@
 #include <QJsonObject>
 #include <QSaveFile>
 #include <algorithm>
-#include <array>
-#include <cmath>
 #include <limits>
-#include <optional>
 #include <tuple>
 
 #include "candleseries.h"
+#include "drawings.h"
 #include "jsonfile.h"
 #include "symbolresolver.h"
 
@@ -28,7 +26,12 @@ constexpr int fullCount = 1000;
 constexpr int compareCount = 2;
 // A chart request unanswered for this long is taken for lost.
 constexpr qint64 lostRequestMs = 15000;
-constexpr qsizetype undoLimit = 50;
+
+// To go through while signals are emitted, whose slots may delete some of them.
+template <typename T>
+QVector<QPointer<T>> alive(const QVector<T *> &objects) {
+    return {objects.begin(), objects.end()};
+}
 
 QJsonObject readPreferences(const QString &path) {
     QFile file(path);
@@ -36,48 +39,6 @@ QJsonObject readPreferences(const QString &path) {
 }
 
 using Kind = ChartDrawing::Kind;
-constexpr std::array<const char *, 5> kindNames{"trend", "rect", "vline", "channel", "fib"}; // By Kind.
-
-QString kindName(const ChartDrawing &drawing) {
-    return QString::fromLatin1(drawing.isHorizontal() ? "hline" : kindNames[size_t(drawing.kind)]);
-}
-
-std::optional<Kind> kindOf(const QString &name) {
-    const auto found = std::find(kindNames.begin(), kindNames.end(), name);
-    return found == kindNames.end() ? std::nullopt : std::optional(Kind(found - kindNames.begin()));
-}
-
-bool extends(const ChartDrawing &drawing) {
-    return !drawing.isHorizontal() && drawing.kind != Kind::Rect && drawing.kind != Kind::Vertical;
-}
-
-// Whether it can be drawn. Puts the earlier end first, and clears what its kind
-// doesn't have.
-bool settle(ChartDrawing &drawing) {
-    if (!std::isfinite(drawing.price1) || drawing.period < 0 || drawing.period > int(ChartPeriod::Month))
-        return false;
-    if (drawing.isHorizontal()) {
-        drawing = {0, drawing.price1};
-        return true;
-    }
-    if (drawing.kind == Kind::Vertical) {
-        drawing = {drawing.period, drawing.price1, drawing.time1, drawing.price1, drawing.time1, Kind::Vertical};
-        return true;
-    }
-    if (!extends(drawing))
-        drawing.extendRight = false;
-    if (drawing.kind != Kind::Channel)
-        drawing.offset = 0;
-    if (!std::isfinite(drawing.price2) || !std::isfinite(drawing.offset) || drawing.time1 == drawing.time2
-        || ((drawing.kind == Kind::Rect || drawing.kind == Kind::Fib) && drawing.price1 == drawing.price2)
-        || (drawing.kind == Kind::Channel && drawing.offset == 0))
-        return false;
-    if (drawing.time1 > drawing.time2) {
-        std::swap(drawing.time1, drawing.time2);
-        std::swap(drawing.price1, drawing.price2);
-    }
-    return true;
-}
 
 } // namespace
 
@@ -86,16 +47,13 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
     : QObject(parent), m_source(source), m_dataDirectory(dataDirectory),
       m_indicators(dataDirectory.isEmpty() ? QString() : dataDirectory + "/indicators.json", indicatorsDirectory) {
     m_clock.start();
-    for (QTimer *timer : {&m_refreshCloses, &m_resubscribe, &m_chartFetch, &m_chartRefresh, &m_compare, &m_olderRetry, &m_idle, &m_probeTimeout, &m_lookUp})
+    for (QTimer *timer : {&m_refreshCloses, &m_resubscribe, &m_chartRefresh, &m_compare, &m_idle, &m_probeTimeout, &m_lookUp})
         timer->setSingleShot(true);
     setDebounceInterval(300);
     setProbeIntervals(30000, 5000);
     setCandleIntervals(5000, 5000);
     connect(&m_compare, &QTimer::timeout, this, &Backend::compareCandles);
-    // The chart asks again if it still shows the oldest candles.
-    connect(&m_olderRetry, &QTimer::timeout, this, &Backend::showChart);
-    connect(&m_chartFetch, &QTimer::timeout, this, &Backend::requestChart);
-    connect(&m_chartRefresh, &QTimer::timeout, this, &Backend::showChart);
+    connect(&m_chartRefresh, &QTimer::timeout, this, &Backend::refreshCharts);
     connect(&m_idle, &QTimer::timeout, this, &Backend::probe);
     connect(&m_probeTimeout, &QTimer::timeout, this, [this] { setState(ConnectionState::Degraded); });
     connect(&m_lookUp, &QTimer::timeout, this, &Backend::lookUp);
@@ -105,10 +63,16 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
             m_source->fetchQuotes(m_staleClose.values());
     });
     connect(&m_watchlist, &WatchlistModel::dataChanged, this, [this](const QModelIndex &first, const QModelIndex &last) {
-        const int row = m_watchlist.indexOf(m_selected);
-        if (row >= first.row() && row <= last.row())
-            emit selectedQuoteChanged();
+        for (const auto &chart : alive(m_charts))
+            if (const int row = chart ? m_watchlist.indexOf(chart->symbol()) : -1; row >= first.row() && row <= last.row())
+                emit chart->securityChanged();
     });
+    connect(&m_primaryChart, &ChartController::symbolChanged, this, &Backend::selectedSymbolChanged);
+    connect(&m_primaryChart, &ChartController::securityChanged, this, &Backend::selectedQuoteChanged);
+    connect(&m_primaryChart, &ChartController::periodChanged, this, &Backend::chartPeriodChanged);
+    connect(&m_primaryChart, &ChartController::adjustTypeChanged, this, &Backend::adjustTypeChanged);
+    connect(&m_primaryChart, &ChartController::chartDataChanged, this, &Backend::chartDataChanged);
+    connect(&m_primaryChart, &ChartController::drawingsChanged, this, &Backend::drawingsChanged);
 
     if (m_source) {
         connect(m_source, &QuoteSource::connectionStateChanged, this, &Backend::onSourceState);
@@ -140,18 +104,13 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
         m_showLastPriceLine = preferences["showLastPriceLine"].toBool(true);
         m_showDrawingTools = preferences["showDrawingTools"].toBool(true);
         m_drawingMagnet = preferences["drawingMagnet"].toBool(false);
-        m_adjust = preferences["adjustType"] == "none" ? AdjustType::None : AdjustType::Forward;
+        m_primaryChart.m_adjust = preferences["adjustType"] == "none" ? AdjustType::None : AdjustType::Forward;
     }
     loadWatchlist(legacyWatchlist.isEmpty() ? m_dataDirectory + "/watchlist.json" : legacyWatchlist);
     loadDrawings();
     setStorageError("indicators", m_indicators.storageError());
     connect(&m_indicators, &IndicatorEngine::storageErrorChanged, this, &Backend::setStorageError);
-    m_selected = m_watchlist.symbols().value(0);
-}
-
-void Backend::setDebounceInterval(int ms) {
-    m_chartFetch.setInterval(ms);
-    m_lookUp.setInterval(ms);
+    m_defaultGroup.m_symbol = m_watchlist.symbols().value(0);
 }
 
 void Backend::setProbeIntervals(int idleMs, int timeoutMs) {
@@ -239,6 +198,7 @@ void Backend::onSourceState(ConnectionState state, const QString &message) {
     m_pending.clear();
     m_refreshingCatalog = false;
     m_compare.stop();
+    m_toCompare.clear();
     m_probeTimeout.stop();
     m_idle.stop();
     setState(state);
@@ -254,7 +214,7 @@ void Backend::onSourceState(ConnectionState state, const QString &message) {
     }
     m_lastHeard = m_clock.elapsed();
     scheduleProbe();
-    reloadChart();
+    reloadCharts();
     if (!m_lookingUp.isEmpty())
         lookUp();
     if (m_searchOpen)
@@ -334,7 +294,7 @@ void Backend::heardFromSource() {
     setState(ConnectionState::Connected);
     setError({});
     m_pending.clear();
-    reloadChart();
+    reloadCharts();
 }
 
 void Backend::onRequestFailed(const QString &context, const QString &message) {
@@ -366,13 +326,20 @@ void Backend::onRequestFailed(const QString &context, const QString &message) {
         return;
     } else if (context.startsWith("history:")) {
         m_pending.remove(context);
-        m_olderRetry.start();
+        m_olderCooling.insert(context); // The same as its seriesKey().
+        QTimer::singleShot(m_historyRetryMs, this, [this, context] {
+            m_olderCooling.remove(context);
+            // They ask again if they still show the oldest candles.
+            for (const auto &chart : showing(context))
+                if (chart)
+                    showChart(chart);
+        });
         return;
     } else {
         m_pending.remove(context);
         // Comparing goes on with the next push, so one miss isn't worth a word.
         // Nor is a chart that isn't shown: it is asked for again when it is.
-        if (context.startsWith("candles:") && context != QuoteSource::candlesContext(m_selected, m_period, fullCount, m_adjust))
+        if (context.startsWith("candles:") && !isMissed(context))
             return;
     }
     setError(message, context);
@@ -391,8 +358,8 @@ void Backend::onQuotes(const QVector<QuoteSnapshot> &quotes) {
         if (m_watchlist.quote(quote.symbol).prevClose > 0)
             m_staleClose.remove(quote.symbol);
     }
-    if (updateCandleTail())
-        chartChanged();
+    for (const ChartController *chart : std::as_const(m_charts))
+        updateCandleTail(chart->symbol(), chart->m_period, chart->m_adjust);
     refreshStaleCloses();
 }
 
@@ -433,13 +400,15 @@ void Backend::onPush(const QuoteSnapshot &push) {
         if (!m_refreshCloses.isActive() || m_refreshCloses.remainingTime() > 200)
             m_refreshCloses.start(200);
     }
-    if (push.symbol != m_selected)
-        return;
-    if (updateCandleTail())
-        chartChanged();
-    if (candles() && !m_compare.isActive())
+    for (const ChartController *chart : std::as_const(m_charts)) {
+        if (chart->symbol() != push.symbol || !chart->showsCandles())
+            continue;
+        updateCandleTail(push.symbol, chart->m_period, chart->m_adjust);
+        m_toCompare.insert(chart->seriesKey());
+    }
+    if (!m_toCompare.isEmpty() && m_windowVisible && !m_compare.isActive())
         m_compare.start(int(std::clamp<qint64>(m_compared + m_compareMs - m_clock.elapsed(), 0, m_compareMs)));
-    updateIntradayTail(push.timestamp);
+    updateIntradayTail(push.symbol, push.timestamp);
 }
 
 void Backend::onStaticInfo(const QVector<StaticSecurityInfo> &infos, quint64 request) {
@@ -603,7 +572,7 @@ void Backend::savePreferences() {
     preferences["showLastPriceLine"] = m_showLastPriceLine;
     preferences["showDrawingTools"] = m_showDrawingTools;
     preferences["drawingMagnet"] = m_drawingMagnet;
-    preferences["adjustType"] = m_adjust == AdjustType::None ? "none" : "forward";
+    preferences["adjustType"] = adjustType() == int(AdjustType::None) ? "none" : "forward";
     QSaveFile file(m_preferencesPath);
     setStorageError("prefs", saveJson(file, preferences) ? QString() : tr("The settings can't be saved: %1").arg(file.errorString()));
 }
@@ -628,15 +597,17 @@ void Backend::loadDrawings() {
     constexpr double none = std::numeric_limits<double>::quiet_NaN();
     for (auto symbol = symbols.begin(); symbol != symbols.end(); ++symbol)
         for (const QJsonValue &entry : symbol.value().toArray()) {
-            const auto kind = entry["rect"].toBool() ? Kind::Rect : kindOf(entry["kind"].toString("trend"));
+            const auto kind = entry["rect"].toBool() ? Kind::Rect : drawings::kindOf(entry["kind"].toString("trend"));
             if (!kind)
                 continue;
             // Trendlines from before there was a choice all went on to the right.
             ChartDrawing drawing{entry["period"].toInt(-1), entry["p1"].toDouble(none), entry["t1"].toInteger(),
                                  entry["p2"].toDouble(none), entry["t2"].toInteger(),
                                  *kind, entry["extendRight"].toBool(true), entry["offset"].toDouble()};
-            if (settle(drawing))
-                m_drawings[symbol.key()] << drawing;
+            if (!drawings::settle(drawing))
+                continue;
+            drawing.id = m_nextDrawingId[symbol.key()]++;
+            m_drawings[symbol.key()] << drawing;
         }
 }
 
@@ -656,8 +627,8 @@ void Backend::saveDrawings() {
                 if (drawing.kind == Kind::Rect)
                     entry["rect"] = true;
                 else if (drawing.kind != Kind::Line)
-                    entry["kind"] = kindName(drawing);
-                if (extends(drawing))
+                    entry["kind"] = drawings::kindName(drawing);
+                if (drawings::extends(drawing))
                     entry["extendRight"] = drawing.extendRight;
                 if (drawing.kind == Kind::Channel)
                     entry["offset"] = drawing.offset;
@@ -671,133 +642,45 @@ void Backend::saveDrawings() {
     setStorageError("drawings", saveJson(file, symbols) ? QString() : tr("The drawings can't be saved: %1").arg(file.errorString()));
 }
 
-QVariantList Backend::currentDrawings() const {
-    QVariantList shown;
-    if (!candles())
-        return shown;
-    const QVector<ChartDrawing> all = m_drawings.value(m_selected);
-    for (qsizetype i = 0; i < all.size(); ++i)
-        if (const ChartDrawing &drawing = all[i]; drawing.isHorizontal() || drawing.period == int(m_period))
-            shown << QVariantMap{{"index", int(i)}, {"kind", kindName(drawing)}, {"period", drawing.period},
-                                 {"price1", drawing.price1}, {"time1", qint64(drawing.time1)},
-                                 {"price2", drawing.price2}, {"time2", qint64(drawing.time2)},
-                                 {"offset", drawing.offset}, {"extendRight", drawing.extendRight}};
-    return shown;
-}
-
-void Backend::changeDrawings(const QVector<ChartDrawing> &drawings) {
-    QVector<ChartDrawing> &current = m_drawings[m_selected];
-    if (drawings == current)
+void Backend::changeDrawings(const QString &symbol, const QVector<DrawingChange> &changes, const ChartController *actor) {
+    if (symbol.isEmpty())
         return;
-    m_drawingUndo << current;
-    if (m_drawingUndo.size() > undoLimit)
-        m_drawingUndo.removeFirst();
-    current = drawings;
+    QVector<ChartDrawing> all = m_drawings.value(symbol);
+    QSet<quint64> changed;
+    for (const DrawingChange &change : changes) {
+        const auto at = std::lower_bound(all.begin(), all.end(), change.id, [](const ChartDrawing &drawing, quint64 id) { return drawing.id < id; });
+        const auto now = at != all.end() && at->id == change.id ? std::optional(*at) : std::nullopt;
+        if (now != change.before)
+            return;
+        if (!change.after)
+            all.erase(at);
+        else if (now)
+            *at = *change.after;
+        else
+            all.insert(at, *change.after);
+        changed << change.id;
+    }
+    m_drawings[symbol] = all;
     saveDrawings();
-    emit drawingsChanged();
-}
-
-void Backend::undoDrawing() {
-    if (m_drawingUndo.isEmpty())
-        return;
-    m_drawings[m_selected] = m_drawingUndo.takeLast();
-    saveDrawings();
-    emit drawingsChanged();
-}
-
-void Backend::addDrawing(ChartDrawing drawing) {
-    if (candles() && !m_selected.isEmpty() && settle(drawing))
-        changeDrawings(m_drawings.value(m_selected) + QVector{drawing});
-}
-
-void Backend::updateDrawing(int index, ChartDrawing drawing) {
-    QVector<ChartDrawing> all = m_drawings.value(m_selected);
-    if (index < 0 || index >= all.size() || all[index].isHorizontal() != drawing.isHorizontal() || all[index].kind != drawing.kind)
-        return;
-    drawing.period = all[index].period;
-    drawing.extendRight = all[index].extendRight;
-    if (!settle(drawing))
-        return;
-    all[index] = drawing;
-    changeDrawings(all);
-}
-
-void Backend::addHorizontalLine(double price) {
-    addDrawing({0, price});
-}
-
-void Backend::addTrendLine(qint64 time1, double price1, qint64 time2, double price2, bool extendRight) {
-    addDrawing({int(m_period), price1, time1, price2, time2, Kind::Line, extendRight});
-}
-
-void Backend::addShape(const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset, bool extendRight) {
-    if (const auto known = kindOf(kind))
-        addDrawing({int(m_period), price1, time1, price2, time2, *known, extendRight, offset});
-}
-
-void Backend::updateHorizontalLine(int index, double price) {
-    updateDrawing(index, {0, price});
-}
-
-// Any candle period will do in these two: the drawing keeps its own.
-void Backend::updateTrendLine(int index, qint64 time1, double price1, qint64 time2, double price2) {
-    updateDrawing(index, {int(ChartPeriod::Day), price1, time1, price2, time2});
-}
-
-void Backend::updateShape(int index, const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset) {
-    if (const auto known = kindOf(kind))
-        updateDrawing(index, {int(ChartPeriod::Day), price1, time1, price2, time2, *known, false, offset});
-}
-
-void Backend::toggleDrawingExtend(int index) {
-    QVector<ChartDrawing> all = m_drawings.value(m_selected);
-    if (index < 0 || index >= all.size() || !extends(all[index]))
-        return;
-    all[index].extendRight = !all[index].extendRight;
-    changeDrawings(all);
-}
-
-void Backend::removeDrawing(int index) {
-    QVector<ChartDrawing> all = m_drawings.value(m_selected);
-    if (index < 0 || index >= all.size())
-        return;
-    all.removeAt(index);
-    changeDrawings(all);
-}
-
-void Backend::clearDrawings() {
-    if (!candles())
-        return;
-    QVector<ChartDrawing> all = m_drawings.value(m_selected);
-    all.removeIf([this](const ChartDrawing &drawing) { return drawing.isHorizontal() || drawing.period == int(m_period); });
-    changeDrawings(all);
+    for (ChartController *chart : std::as_const(m_charts)) // All of them before the first is told.
+        if (chart != actor && chart->symbol() == symbol)
+            chart->dropUndoFor(changed);
+    for (const auto &chart : alive(m_charts))
+        if (chart && chart->symbol() == symbol)
+            emit chart->drawingsChanged();
 }
 
 // ---- Selection ----
 
-void Backend::selectSymbol(const QString &symbol) {
-    if (symbol == m_selected || (!symbol.isEmpty() && m_watchlist.indexOf(symbol) < 0))
-        return;
-    m_selected = symbol;
-    m_drawingUndo.clear();
-    m_intradayMinute = 0;
-    emit selectedSymbolChanged();
-    emit selectedQuoteChanged();
-    emit drawingsChanged();
-    updateCandleTail();
-    showChart();
-    m_chartFetch.start();
-}
-
 void Backend::moveSelected(int offset) {
-    if (m_watchlist.move(m_selected, offset))
+    if (m_watchlist.move(selectedSymbol(), offset))
         saveWatchlist();
 }
 
 void Backend::selectOffset(int offset) {
     const int rows = m_watchlist.rowCount();
     if (rows > 0)
-        selectSymbol(m_watchlist.symbols().at(std::clamp(m_watchlist.indexOf(m_selected) + offset, 0, rows - 1)));
+        selectSymbol(m_watchlist.symbols().at(std::clamp(m_watchlist.indexOf(selectedSymbol()) + offset, 0, rows - 1)));
 }
 
 void Backend::removeSymbol(const QString &symbol) {
@@ -809,14 +692,16 @@ void Backend::removeSymbol(const QString &symbol) {
     // Its drawings stay, for when it is added again.
     m_candles.removeIf([&](const auto &series) { return series.key().startsWith("history:" + symbol + ":"); });
     m_intraday.remove(symbol);
+    m_intradayMinute.remove(symbol);
     m_staleClose.remove(symbol);
     if (m_subscribed.remove(symbol) && online())
         m_source->unsubscribeQuotes({symbol});
     settleSubscriptions();
-    if (symbol == m_selected) {
-        const QStringList left = m_watchlist.symbols();
-        selectSymbol(left.value(std::min<qsizetype>(row, left.size() - 1)));
-    }
+    const QStringList left = m_watchlist.symbols();
+    const QString next = left.value(std::min<qsizetype>(row, left.size() - 1));
+    for (const auto &group : alive(m_groups))
+        if (group && group->symbol() == symbol)
+            group->select(next);
 }
 
 void Backend::addSymbol(const SymbolCandidate &found) {
@@ -866,7 +751,7 @@ void Backend::showSearch(const QVariantList &found, const QString &hint) {
 
 void Backend::openSearch() {
     m_searchOpen = true;
-    m_chartRefresh.stop(); // Behind the search the chart rests; closing it catches up.
+    m_chartRefresh.stop(); // Behind the search the charts rest; closing it catches up.
     if (!m_catalogPath.isEmpty())
         m_catalog.loadFromFile(m_catalogPath);
     refreshCatalog();
@@ -876,8 +761,7 @@ void Backend::closeSearch() {
     m_searchOpen = false;
     querySymbolInput({});
     m_catalog.unload();
-    if (m_chartDirty)
-        chartChanged();
+    scheduleRefresh();
 }
 
 void Backend::refreshCatalog() {
@@ -983,54 +867,49 @@ void Backend::addAndSelectSymbol(const QString &input) {
 
 // ---- Charts ----
 
-void Backend::setChartPeriod(int period) {
-    if (period == int(m_period) || period < int(ChartPeriod::Intraday) || period > int(ChartPeriod::Month))
-        return;
-    m_period = ChartPeriod(period);
-    m_drawingUndo.clear();
-    if (candles())
-        m_lastCandles = m_period;
-    emit chartPeriodChanged();
-    emit drawingsChanged();
-    updateCandleTail();
-    showChart();
-    if (!m_chartFetch.isActive())
-        requestChart();
+QVector<QPointer<ChartController>> Backend::showing(const QString &seriesKey) const {
+    QVector<QPointer<ChartController>> charts = alive(m_charts);
+    charts.removeIf([&](const QPointer<ChartController> &chart) { return chart->seriesKey() != seriesKey; });
+    return charts;
 }
 
-void Backend::setAdjustType(int adjust) {
-    if (adjust == int(m_adjust) || (adjust != int(AdjustType::Forward) && adjust != int(AdjustType::None)))
-        return;
-    m_adjust = AdjustType(adjust);
-    if (m_errorContext.startsWith("candles:")) // Of the chart that was shown until now.
+bool Backend::isMissed(const QString &candlesContext) const {
+    return std::any_of(m_charts.begin(), m_charts.end(), [&](const ChartController *chart) {
+        return candlesContext == QuoteSource::candlesContext(chart->symbol(), chart->m_period, fullCount, chart->m_adjust);
+    });
+}
+
+void Backend::onAdjustTypeChanged(ChartController *chart) {
+    if (m_errorContext.startsWith("candles:") && !isMissed(m_errorContext)) // Of the chart that was shown until now.
         setError({});
-    savePreferences();
-    emit adjustTypeChanged();
-    updateCandleTail();
-    showChart();
-    requestChart();
+    if (chart == &m_primaryChart)
+        savePreferences();
 }
 
-void Backend::toggleIntraday() {
-    setChartPeriod(int(candles() ? ChartPeriod::Intraday : m_lastCandles));
-}
-
-void Backend::requestChart() {
-    if (!online() || m_selected.isEmpty())
+void Backend::requestChart(ChartController *chart) {
+    // Until its symbol settles; then it is back here.
+    if (!online() || chart->symbol().isEmpty() || chart->m_fetchTimer.isActive())
         return;
-    if (candles())
-        compareCandles(); // What is loaded may have waited unseen for hours.
-    else
-        fetchIntraday(m_selected);
+    if (!chart->showsCandles())
+        fetchIntraday(chart->symbol());
+    else if (m_windowVisible)
+        fetchNewestCandles(chart); // What is loaded may have waited unseen for hours.
+    else {
+        m_toCompare.insert(chart->seriesKey());
+        m_compare.stop(); // They are due as soon as the window is seen.
+    }
 }
 
-// After a gap in the connection the shown chart may lack more than its end. It
-// stays until the reply is joined to it; the others are compared when shown.
-void Backend::reloadChart() {
-    if (candles() && !m_selected.isEmpty())
-        fetchCandles(m_selected, m_period, m_adjust, fullCount);
-    else
-        requestChart();
+// After a gap in the connection the shown charts may lack more than their end.
+// They stay until the reply is joined to them; the others are compared when shown.
+void Backend::reloadCharts() {
+    for (ChartController *chart : std::as_const(m_charts)) {
+        chart->m_fetchTimer.stop(); // This is what it was waiting to do.
+        if (chart->showsCandles() && !chart->symbol().isEmpty())
+            fetchCandles(chart->symbol(), chart->m_period, chart->m_adjust, fullCount);
+        else
+            requestChart(chart);
+    }
 }
 
 bool Backend::claim(const QString &context) {
@@ -1047,10 +926,14 @@ bool Backend::fetchCandles(const QString &symbol, ChartPeriod period, AdjustType
     if (!claim(context))
         return false;
     m_requestVersions[context] = m_quoteVersions.value(symbol);
-    if (seriesKey(symbol, period, adjust) == seriesKey())
+    if (!showing(seriesKey(symbol, period, adjust)).isEmpty())
         m_compared = m_clock.elapsed();
     m_source->fetchCandles(symbol, period, count, adjust);
     return true;
+}
+
+void Backend::fetchNewestCandles(const ChartController *chart) {
+    fetchCandles(chart->symbol(), chart->m_period, chart->m_adjust, chart->candles().isEmpty() ? fullCount : compareCount);
 }
 
 bool Backend::fetchIntraday(const QString &symbol) {
@@ -1063,10 +946,13 @@ bool Backend::fetchIntraday(const QString &symbol) {
 // Quotes give the current bar its prices, but not its volume or what a
 // skipped push would have said, and never start a new bar.
 void Backend::compareCandles() {
-    m_compareMissed = !m_windowVisible;
-    if (!online() || !candles() || m_selected.isEmpty() || !m_windowVisible || m_chartFetch.isActive())
+    if (!m_windowVisible)
         return;
-    fetchCandles(m_selected, m_period, m_adjust, currentCandles().isEmpty() ? fullCount : compareCount);
+    if (online())
+        for (const ChartController *chart : std::as_const(m_charts))
+            if (!chart->m_fetchTimer.isActive() && m_toCompare.remove(chart->seriesKey()))
+                fetchNewestCandles(chart);
+    m_toCompare.clear(); // The rest isn't shown any more, or about to be asked for.
 }
 
 void Backend::onCandles(const QString &symbol, ChartPeriod period, AdjustType adjust, int count, const QVector<CandleBar> &bars) {
@@ -1088,21 +974,28 @@ void Backend::onCandles(const QString &symbol, ChartPeriod period, AdjustType ad
         series = {bars, false};
     }
     series.quote = requested;
-    if (seriesKey(symbol, period, adjust) != seriesKey())
+    const auto charts = showing(seriesKey(symbol, period, adjust));
+    if (charts.isEmpty())
         return;
-    updateCandleTail(); // For pushes that came in while the request was under way.
-    if (count != compareCount)
-        showChart();
-    else if (series.bars != before)
-        chartChanged();
+    updateCandleTail(symbol, period, adjust); // For pushes that came in while the request was under way.
+    const bool changed = series.bars != before;
+    for (const auto &chart : charts) {
+        if (!chart)
+            continue;
+        if (count != compareCount)
+            showChart(chart);
+        else if (changed)
+            chartChanged(chart);
+    }
 }
 
-void Backend::loadOlderCandles() {
-    const auto series = m_candles.constFind(seriesKey());
-    if (!online() || !candles() || series == m_candles.constEnd() || series->bars.isEmpty() || series->complete
-        || m_olderRetry.isActive() || !claim(QuoteSource::historyContext(m_selected, m_period, m_adjust)))
+void Backend::fetchOlderCandles(const QString &symbol, ChartPeriod period, AdjustType adjust) {
+    const QString key = seriesKey(symbol, period, adjust);
+    const auto series = m_candles.constFind(key);
+    if (!online() || series == m_candles.constEnd() || series->bars.isEmpty() || series->complete
+        || m_olderCooling.contains(key) || !claim(key))
         return;
-    m_source->fetchHistoryCandlesBefore(m_selected, m_period, series->bars.first().timestamp, fullCount, m_adjust);
+    m_source->fetchHistoryCandlesBefore(symbol, period, series->bars.first().timestamp, fullCount, adjust);
 }
 
 void Backend::onHistoryCandles(const QString &symbol, ChartPeriod period, AdjustType adjust, qint64 oldest, const QVector<CandleBar> &bars) {
@@ -1116,19 +1009,24 @@ void Backend::onHistoryCandles(const QString &symbol, ChartPeriod period, Adjust
         return;
     }
     series->complete = series->bars.size() == before;
-    if (!series->complete && seriesKey(symbol, period, adjust) == seriesKey())
-        showChart();
+    if (!series->complete)
+        for (const auto &chart : showing(seriesKey(symbol, period, adjust)))
+            if (chart)
+                showChart(chart);
 }
 
-// Moves the shown chart's last candle to the selected symbol's quote.
-bool Backend::updateCandleTail() {
-    const auto series = m_candles.find(seriesKey());
-    const quint64 version = m_quoteVersions.value(m_selected);
+// Moves the last of some candles to their symbol's quote.
+void Backend::updateCandleTail(const QString &symbol, ChartPeriod period, AdjustType adjust) {
+    const QString key = seriesKey(symbol, period, adjust);
+    const auto series = m_candles.find(key);
+    const quint64 version = m_quoteVersions.value(symbol);
     // A quote the bars already reflect may be older than what the server sent.
-    if (!candles() || series == m_candles.end() || !m_subscribed.contains(m_selected) || version <= series->quote)
-        return false;
+    if (series == m_candles.end() || !m_subscribed.contains(symbol) || version <= series->quote)
+        return;
     series->quote = version;
-    return candles::applyQuote(series->bars, m_selected, m_period, m_watchlist.quote(m_selected));
+    if (candles::applyQuote(series->bars, symbol, period, m_watchlist.quote(symbol)))
+        for (const auto &chart : showing(key))
+            chartChanged(chart);
 }
 
 void Backend::onIntraday(const QString &symbol, const QVector<IntradayPoint> &points) {
@@ -1141,20 +1039,24 @@ void Backend::onIntraday(const QString &symbol, const QVector<IntradayPoint> &po
     if (!known.isEmpty() && (points.isEmpty() || points.last().timestamp < known.last().timestamp))
         return;
     m_intraday[symbol] = points;
-    if (symbol == m_selected && !candles())
-        showChart();
+    for (const auto &chart : alive(m_charts))
+        if (chart && chart->symbol() == symbol && !chart->showsCandles())
+            showChart(chart);
 }
 
 // A new minute has its own point, which the server makes. A chart that failed
 // to load, or came back empty, is asked for again the same way.
-void Backend::updateIntradayTail(std::int64_t timestamp) {
+void Backend::updateIntradayTail(const QString &symbol, std::int64_t timestamp) {
     const std::int64_t minute = timestamp / 60;
-    const QVector<IntradayPoint> points = currentIntraday();
-    if (candles() || !online() || m_chartFetch.isActive() || minute <= m_intradayMinute
+    const QVector<IntradayPoint> points = m_intraday.value(symbol);
+    const bool shown = std::any_of(m_charts.cbegin(), m_charts.cend(), [&](const ChartController *chart) {
+        return chart->symbol() == symbol && !chart->showsCandles() && !chart->m_fetchTimer.isActive();
+    });
+    if (!shown || !online() || minute <= m_intradayMinute.value(symbol)
         || (!points.isEmpty() && minute <= points.last().timestamp / 60))
         return;
-    if (fetchIntraday(m_selected))
-        m_intradayMinute = minute;
+    if (fetchIntraday(symbol))
+        m_intradayMinute[symbol] = minute;
 }
 
 void Backend::setWindowState(bool visible, bool active) {
@@ -1164,10 +1066,11 @@ void Backend::setWindowState(bool visible, bool active) {
     m_watchlist.setNotificationsPaused(!visible);
     if (!visible)
         m_chartRefresh.stop();
-    else if (shown && m_chartDirty)
-        showChart();
-    if (shown && m_compareMissed)
-        compareCandles();
+    else if (shown) {
+        refreshCharts();
+        if (!m_compare.isActive()) // Else they aren't due yet.
+            compareCandles();
+    }
     scheduleProbe();
 }
 
@@ -1190,22 +1093,32 @@ bool Backend::eventFilter(QObject *watched, QEvent *event) {
 }
 
 // The chart's data changed by itself: redraw it soon, but not on every push.
-void Backend::chartChanged() {
-    m_chartDirty = true;
+void Backend::chartChanged(ChartController *chart) {
+    chart->m_dirty = true;
+    scheduleRefresh();
+}
+
+void Backend::scheduleRefresh() {
     if (!m_windowVisible || m_searchOpen || m_chartRefresh.isActive())
         return;
     const int interval = m_windowActive ? activeRefreshMs : inactiveRefreshMs;
     m_chartRefresh.start(int(std::clamp<qint64>(m_chartShown + interval - m_clock.elapsed(), 0, interval)));
 }
 
-void Backend::showChart() {
-    m_chartRefresh.stop();
-    m_chartDirty = !m_windowVisible;
-    if (m_chartDirty)
+void Backend::refreshCharts() {
+    for (const auto &chart : alive(m_charts))
+        if (chart && chart->m_dirty)
+            showChart(chart);
+}
+
+// The timer goes on, as other charts may be waiting for it.
+void Backend::showChart(ChartController *chart) {
+    chart->m_dirty = !m_windowVisible;
+    if (chart->m_dirty)
         return;
     m_chartShown = m_clock.elapsed();
-    ++m_chartRevision;
-    emit chartDataChanged();
+    ++chart->m_revision;
+    emit chart->chartDataChanged();
 }
 
 void Backend::retranslate() {

@@ -12,7 +12,7 @@
 #include <cmath>
 #include <tuple>
 
-#include "backend.h"
+#include "chartcontroller.h"
 #include "markettypes.h"
 
 // The intraday line or the candles of one security, with volume below. It
@@ -27,7 +27,7 @@ class CandleChartItem : public QQuickPaintedItem {
     Q_OBJECT
     // When set, it supplies the data and every property about the security; the
     // colors and the font stay QML's.
-    Q_PROPERTY(Backend *backend READ backend WRITE setBackend NOTIFY backendChanged)
+    Q_PROPERTY(ChartController *controller READ controller WRITE setController NOTIFY controllerChanged)
     Q_PROPERTY(bool empty READ empty NOTIFY dataChanged)
     // An omatick::ChartPeriod.
     Q_PROPERTY(int period READ period WRITE setPeriod NOTIFY periodChanged)
@@ -86,7 +86,7 @@ public:
     // in front.
     void setCandles(const QVector<omatick::CandleBar> &bars);
     void setIntradayPoints(const QVector<omatick::IntradayPoint> &points);
-    // The backend's do this by themselves. For a chart without one, which
+    // The controller's do this by themselves. For a chart without one, which
     // forgets them with every setCandles(); what doesn't fit the bars is dropped.
     void setIndicators(const QVector<omatick::IndicatorOutput> &indicators);
 
@@ -156,7 +156,7 @@ public:
 
     void paint(QPainter *painter) override;
 
-    Backend *backend() const { return m_backend; }
+    ChartController *controller() const { return m_controller; }
     // Whether the current mode has nothing to draw.
     bool empty() const { return candles() ? m_bars.isEmpty() : m_points.isEmpty(); }
     int period() const { return int(m_period); }
@@ -184,7 +184,7 @@ public:
     quint64 layoutRevision() const { return m_layoutRevision; }
     int paintCount() const { return m_paintCount; }
 
-    void setBackend(Backend *backend);
+    void setController(ChartController *controller);
     void setPeriod(int period);
     void setLogScale(bool log);
     // Follows the window; for a chart without one.
@@ -209,7 +209,7 @@ public:
     void setPalette(const QVariantList &colors) { assign(m_palette, colors, &CandleChartItem::paletteChanged); }
 
 signals:
-    void backendChanged();
+    void controllerChanged();
     // What inspectAt() answers may be different now.
     void dataChanged();
     void periodChanged();
@@ -277,8 +277,10 @@ private:
         update();
     }
 
+    IndicatorEngine *indicators() const { return m_controller ? m_controller->indicators() : nullptr; }
     void readSecurity();
     void readData();
+    void clearData(); // As there is no controller any more.
     void evaluateIndicators();
     void assignIndicators(const QVector<omatick::IndicatorOutput> &indicators);
     bool candles() const { return m_period != omatick::ChartPeriod::Intraday; }
@@ -308,7 +310,8 @@ private:
     void paintIntraday(QPainter *painter, const Layout &layout) const;
     void paintLabels(QPainter *painter, const Layout &layout) const;
 
-    QPointer<Backend> m_backend;
+    QPointer<ChartController> m_controller;
+    QMetaObject::Connection m_indicatorsChanged; // To the engine, which outlives a controller.
     QVector<omatick::CandleBar> m_bars;
     QVector<omatick::IndicatorOutput> m_indicators; // Of these bars.
     QVariantList m_indicatorLegend;

@@ -24,6 +24,7 @@
 #include "backend.h"
 #include "candlechartitem.h"
 #include "candleseries.h"
+#include "chartcontroller.h"
 #include "fakequotesource.h"
 #include "indicatorengine.h"
 #include "longbridgequotesource.h"
@@ -575,6 +576,7 @@ private slots:
     void dailyTailFollowsTheRegularSession() {
         FakeQuoteSource source;
         Backend backend(&source);
+        backend.setCandleIntervals(50, 50);
         backend.setChartPeriod(4);
         backend.selectSymbol("AAPL.US");
         backend.start();
@@ -616,7 +618,6 @@ private slots:
         // The next day's regular session has a bar of its own, which comes from
         // the server, and a new previous close.
         const int quoteRequests = source.quoteRequests.size();
-        backend.setCandleIntervals(50, 50);
         auto &all = source.candles("AAPL.US", ChartPeriod::Day);
         all.last().close = 300;
         const std::int64_t nextDay = all.last().timestamp + 86400;
@@ -935,7 +936,7 @@ private slots:
         backend.selectSymbol("600519.SH");
         CandleChartItem chart;
         chart.setSize({290, 500}); // Narrow enough not to ask for older bars yet.
-        chart.setBackend(&backend);
+        chart.setController(backend.primaryChart());
         backend.start();
         QTRY_COMPARE(backend.currentCandles().size(), 400);
         QTRY_VERIFY(backend.selectedSubscribed());
@@ -1354,6 +1355,445 @@ private slots:
         QCOMPARE(backend.currentDrawings().size(), 12);
     }
 
+    void chartsOfAGroupShareTheirSymbol() {
+        QTemporaryDir dir;
+        FakeQuoteSource source;
+        Backend backend(&source, dir.path());
+        backend.setDebounceInterval(20);
+        backend.setCandleIntervals(100, 50);
+        ChartController &day = *backend.primaryChart();
+        day.setPeriod(int(ChartPeriod::Day));
+        const auto hour = backend.createChart(nullptr, ChartPeriod::Min60);
+        const auto twin = backend.createChart(nullptr, ChartPeriod::Min60);
+        const auto minute = backend.createChart();
+        const auto elsewhere = backend.createGroup();
+        const auto other = backend.createChart(elsewhere.get(), ChartPeriod::Day);
+        QVERIFY(other->symbol().isEmpty());
+        elsewhere->select("MSFT.US"); // Not listed.
+        QVERIFY(elsewhere->symbol().isEmpty());
+        elsewhere->select("AAPL.US");
+        QCOMPARE(day.symbol(), QString("700.HK"));
+
+        // The same candles are asked for once, however many charts show them.
+        backend.start();
+        const auto sorted = [&] {
+            QStringList all = source.candleRequests;
+            all.sort();
+            return all;
+        };
+        QTRY_VERIFY(hour->candles().size() == 120 && day.candles().size() == 120 && other->candles().size() == 120 && minute->intraday().size() == 180);
+        QCOMPARE(twin->candles(), hour->candles());
+        QCOMPARE(twin->candles().constData(), hour->candles().constData());
+        const auto once = [&](const QString &symbol, int count) {
+            return QStringList{QString("candles:%1:3:0:%2").arg(symbol).arg(count), QString("candles:%1:4:0:%2").arg(symbol).arg(count)};
+        };
+        QTest::qWait(60); // Nor again once the selection, which was just made, settles.
+        QCOMPARE(sorted(), once("700.HK", 1000) << "candles:AAPL.US:4:0:1000");
+        QCOMPARE(source.intradayRequests, QStringList{"700.HK"});
+        QTRY_VERIFY(backend.selectedSubscribed());
+        QTest::qWait(250);
+
+        // A push reaches all of them, each drawn once, and is compared once for each period.
+        source.candleRequests.clear();
+        QSignalSpy dayDraws(&day, &ChartController::chartDataChanged), hourDraws(hour.get(), &ChartController::chartDataChanged),
+            twinDraws(twin.get(), &ChartController::chartDataChanged), otherDraws(other.get(), &ChartController::chartDataChanged);
+        QuoteSnapshot push = source.snapshot("700.HK");
+        push.lastPrice += 0.1;
+        source.emitPush(push);
+        push.lastPrice += 0.1;
+        ++push.volume;
+        source.emitPush(push);
+        for (const ChartController *chart : {&day, hour.get(), twin.get()})
+            QCOMPARE(chart->candles().last().close, push.lastPrice);
+        source.setOffline(true); // The comparison would bring news of its own.
+        QTRY_COMPARE(dayDraws.size(), 1);
+        QCOMPARE(hourDraws.size(), 1);
+        QCOMPARE(twinDraws.size(), 1);
+        QCOMPARE(otherDraws.size(), 0);
+        QTRY_COMPARE(sorted(), once("700.HK", 2));
+        for (const QString &context : once("700.HK", 2))
+            emit source.requestFailed(context, "Simulated failure"); // Or they would still be under way.
+        source.setOffline(false);
+
+        // Another period of one, drawn at once, doesn't hold up the others.
+        twin->setPeriod(int(ChartPeriod::Week));
+        QCOMPARE(hour->period(), int(ChartPeriod::Min60));
+        QTRY_COMPARE(twin->candles().size(), 120);
+        QTest::qWait(250);
+        dayDraws.clear();
+        push.lastPrice += 0.1;
+        source.emitPush(push);
+        twin->setPeriod(int(ChartPeriod::Min60));
+        QTRY_COMPARE(dayDraws.size(), 1);
+
+        // Hidden, all of it waits for the window.
+        QTest::qWait(250);
+        source.candleRequests.clear();
+        source.setOffline(true);
+        backend.setWindowState(false, false);
+        dayDraws.clear();
+        hourDraws.clear();
+        push.lastPrice += 0.1;
+        source.emitPush(push);
+        QTest::qWait(250);
+        QVERIFY(source.candleRequests.isEmpty() && dayDraws.isEmpty() && hourDraws.isEmpty());
+        backend.setWindowState(true, true);
+        QCOMPARE(sorted(), once("700.HK", 2));
+        QCOMPARE(dayDraws.size(), 1);
+        QCOMPARE(hourDraws.size(), 1);
+
+        // After a reconnect all are loaded whole again.
+        source.candleRequests.clear();
+        source.intradayRequests.clear();
+        backend.retryConnection();
+        QTRY_VERIFY(source.candleRequests.size() >= 3);
+        QTest::qWait(60);
+        QCOMPARE(sorted(), once("700.HK", 1000) << "candles:AAPL.US:4:0:1000");
+        QCOMPARE(source.intradayRequests, QStringList{"700.HK"});
+        QTRY_VERIFY(backend.selectedSubscribed());
+
+        // One selection for the group, and the other group's stays.
+        QTest::qWait(250);
+        source.candleRequests.clear();
+        backend.selectSymbol("600519.SH");
+        for (const ChartController *chart : {&day, hour.get(), twin.get(), minute.get()})
+            QCOMPARE(chart->symbol(), QString("600519.SH"));
+        QCOMPARE(hour->name(), backend.selectedName());
+        QCOMPARE(other->symbol(), QString("AAPL.US"));
+        QVERIFY(source.candleRequests.isEmpty());
+        QTRY_VERIFY(hour->candles().size() == 120 && day.candles().size() == 120 && minute->intraday().size() == 180);
+        QCOMPARE(sorted(), once("600519.SH", 1000));
+
+        // Only the primary chart's adjustment is the one to remember.
+        hour->setAdjustType(int(AdjustType::None));
+        QCOMPARE(day.adjustType(), int(AdjustType::Forward));
+        QCOMPARE(twin->adjustType(), int(AdjustType::Forward));
+        QCOMPARE(backend.createChart()->adjustType(), int(AdjustType::Forward));
+        QVERIFY(!QFile::exists(dir.filePath("prefs.json")));
+        day.setAdjustType(int(AdjustType::None));
+        QCOMPARE(twin->adjustType(), int(AdjustType::Forward));
+        QCOMPARE(backend.createChart()->adjustType(), int(AdjustType::None));
+        QCOMPARE(QJsonDocument::fromJson(read(dir.filePath("prefs.json"))).object()["adjustType"].toString(), QString("none"));
+    }
+
+    // While one chart's symbol settles, another chart goes on.
+    void chartsWaitForTheirOwnSelection() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setCandleIntervals(20, 20);
+        const auto group = backend.createGroup();
+        group->select("AAPL.US");
+        const auto day = backend.createChart(group.get(), ChartPeriod::Day);
+        const auto minute = backend.createChart(group.get());
+        backend.setDebounceInterval(10);
+        backend.start();
+        QTRY_VERIFY(!backend.currentIntraday().isEmpty());
+        backend.selectSymbol("AAPL.US");
+        backend.selectSymbol("700.HK");
+        QTRY_VERIFY(!day->candles().isEmpty() && !minute->intraday().isEmpty());
+        QTRY_VERIFY(backend.selectedSubscribed());
+        backend.setDebounceInterval(60000);
+        backend.selectSymbol("600519.SH");
+        source.candleRequests.clear();
+        source.intradayRequests.clear();
+        QuoteSnapshot push = source.snapshot("AAPL.US");
+        push.timestamp += 60;
+        source.emitPush(push);
+        QCOMPARE(source.intradayRequests, QStringList{"AAPL.US"});
+        QTRY_COMPARE(source.candleRequests, QStringList{"candles:AAPL.US:4:0:2"});
+
+        // A failure is worth a word only for a chart that is shown.
+        source.setOffline(true);
+        emit source.requestFailed("candles:700.HK:4:0:1000", "Simulated failure");
+        QVERIFY(backend.errorMessage().isEmpty());
+        emit source.requestFailed("candles:AAPL.US:4:0:1000", "Simulated failure");
+        QVERIFY(!backend.errorMessage().isEmpty());
+        // It isn't the primary chart's to take back.
+        backend.setAdjustType(int(AdjustType::None));
+        QVERIFY(!backend.errorMessage().isEmpty());
+        day->setAdjustType(int(AdjustType::None));
+        QVERIFY(backend.errorMessage().isEmpty());
+
+        // Older candles that failed rest for themselves.
+        day->setAdjustType(int(AdjustType::Forward));
+        source.setOffline(false);
+        source.setFailNextFetch(true);
+        day->loadOlderCandles();
+        QSignalSpy redraws(day.get(), &ChartController::chartDataChanged), others(&backend, &Backend::chartDataChanged);
+        QTRY_COMPARE(redraws.size(), 1);
+        QCOMPARE(others.size(), 0);
+        day->loadOlderCandles();
+        QTRY_COMPARE(day->candles().size(), 239);
+    }
+
+    void chartsShareTheirDrawings() {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        ChartController &day = *backend.primaryChart();
+        day.setPeriod(int(ChartPeriod::Day));
+        const auto hour = backend.createChart(nullptr, ChartPeriod::Min60);
+        const auto elsewhere = backend.createGroup();
+        elsewhere->select("AAPL.US");
+        const auto other = backend.createChart(elsewhere.get(), ChartPeriod::Day);
+        const auto ids = [](const ChartController &chart) {
+            QList<int> all;
+            for (const QVariant &each : chart.drawings())
+                all << each.toMap()["index"].toInt();
+            return all;
+        };
+        const auto price = [](const ChartController &chart, int at) { return chart.drawings().value(at).toMap()["price1"].toDouble(); };
+
+        // A horizontal line is on both at once, a trendline on its own period only.
+        QSignalSpy hourChanges(hour.get(), &ChartController::drawingsChanged), otherChanges(other.get(), &ChartController::drawingsChanged);
+        day.addHorizontalLine(5);
+        QCOMPARE(hourChanges.size(), 1);
+        QCOMPARE(hour->drawings(), day.drawings());
+        day.addTrendLine(1, 1, 2, 2);
+        hour->addTrendLine(1, 3, 2, 4);
+        QCOMPARE(ids(day), (QList<int>{0, 1}));
+        QCOMPARE(ids(*hour), (QList<int>{0, 2}));
+        QVERIFY(other->drawings().isEmpty() && otherChanges.isEmpty());
+
+        // What one removes or takes back changes nothing about the other's.
+        day.removeDrawing(1);
+        QCOMPARE(ids(*hour), (QList<int>{0, 2}));
+        hour->updateTrendLine(2, 1, 7, 2, 8);
+        QCOMPARE(price(*hour, 1), 7.0);
+        day.undoDrawing();
+        QCOMPARE(ids(day), (QList<int>{0, 1}));
+        QCOMPARE(price(*hour, 1), 7.0);
+        hour->undoDrawing();
+        QCOMPARE(price(*hour, 1), 3.0);
+        QCOMPARE(ids(day), (QList<int>{0, 1}));
+
+        // An id isn't used again, and the order is the same in the file.
+        day.undoDrawing();
+        day.addTrendLine(1, 5, 2, 6);
+        QCOMPARE(ids(day), (QList<int>{0, 3}));
+        day.clearDrawings();
+        day.undoDrawing();
+        const QJsonArray saved = QJsonDocument::fromJson(read(dir.filePath("drawings.json"))).object()["700.HK"].toArray();
+        QCOMPARE(saved.size(), 3);
+        QCOMPARE(saved[1]["period"].toInt(), 3);
+        QVERIFY(!saved[0].toObject().contains("id"));
+
+        // A change that the other has changed since is passed over, for the one before it.
+        day.updateHorizontalLine(0, 6);
+        hour->updateHorizontalLine(0, 7);
+        QVERIFY(day.canUndoDrawing());
+        day.undoDrawing(); // Of its trendline.
+        QCOMPARE(price(day, 0), 7.0);
+        QCOMPARE(ids(day), QList<int>{0});
+        day.undoDrawing(); // The horizontal line isn't as it was drawn either.
+        QVERIFY(!day.canUndoDrawing());
+        QCOMPARE(price(day, 0), 7.0);
+        hour->undoDrawing();
+        QCOMPARE(price(day, 0), 6.0);
+
+        // What was cleared comes back in its place, and the other's newer line stays.
+        day.addTrendLine(1, 1, 2, 2);
+        day.clearDrawings();
+        hour->addHorizontalLine(9);
+        day.undoDrawing();
+        QCOMPARE(ids(day), (QList<int>{0, 4, 5}));
+        hour->removeDrawing(5);
+        day.undoDrawing();
+        QCOMPARE(ids(day), QList<int>{0});
+        day.setPeriod(int(ChartPeriod::Week));
+        QVERIFY(!day.canUndoDrawing() && hour->canUndoDrawing());
+    }
+
+    // What another chart made of a drawing stays, also when it looks like what this
+    // chart once made of it.
+    void undoPassesOverWhatAnotherChartChanged() {
+        Backend backend;
+        ChartController &day = *backend.primaryChart();
+        day.setPeriod(int(ChartPeriod::Day));
+        const auto hour = backend.createChart(nullptr, ChartPeriod::Min60);
+        day.addTrendLine(1, 1, 2, 2);
+        day.addHorizontalLine(5);
+        day.updateHorizontalLine(1, 6);
+        hour->updateHorizontalLine(1, 5);
+        const QVariantList shared = hour->drawings();
+        day.undoDrawing(); // The trendline, as the only one that is still as this chart left it.
+        QCOMPARE(day.drawings(), shared);
+        QVERIFY(!day.canUndoDrawing());
+
+        // Also when the other put it back as it was, and it is told at once.
+        hour->undoDrawing();
+        day.addHorizontalLine(5);
+        const int line = day.drawings().last().toMap()["index"].toInt();
+        bool undoable = true;
+        connect(&day, &ChartController::drawingsChanged, this, [&] { undoable = day.canUndoDrawing(); });
+        hour->updateHorizontalLine(line, 6);
+        QVERIFY(!undoable);
+        hour->updateHorizontalLine(line, 5);
+        const QVariantList back = day.drawings();
+        day.undoDrawing();
+        QVERIFY(!day.canUndoDrawing());
+        QCOMPARE(day.drawings(), back);
+        // Which takes nothing from the one who did.
+        hour->undoDrawing();
+        hour->undoDrawing();
+        QCOMPARE(day.drawings(), back);
+        // Another drawing's steps can still be undone.
+        day.addTrendLine(1, 1, 2, 2);
+        day.updateHorizontalLine(line, 7);
+        hour->updateHorizontalLine(line, 6);
+        hour->updateHorizontalLine(line, 7);
+        QVERIFY(undoable);
+        day.undoDrawing();
+        QVERIFY(!undoable);
+        QCOMPARE(day.drawings().size(), back.size());
+        QCOMPARE(day.drawings().last().toMap()["price1"].toDouble(), 7.0);
+        hour->removeDrawing(line);
+        hour->updateHorizontalLine(1, 6);
+
+        // They stay before and after the ones that are dropped.
+        day.addHorizontalLine(10);
+        const int other = day.drawings().last().toMap()["index"].toInt();
+        day.updateHorizontalLine(1, 8);
+        day.updateHorizontalLine(other, 11);
+        hour->updateHorizontalLine(1, 6);
+        const auto price = [&](int at) { return day.drawings().value(at).toMap()["price1"].toDouble(); };
+        day.undoDrawing();
+        QCOMPARE(price(1), 10.0);
+        day.undoDrawing();
+        QCOMPARE(day.drawings().size(), 1);
+        QCOMPARE(price(0), 6.0);
+    }
+
+    // A slot may delete a chart, or a group, that has yet to be told.
+    void chartsMayGoWhileOthersAreTold() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setDebounceInterval(10);
+        ChartController &day = *backend.primaryChart();
+        day.setPeriod(int(ChartPeriod::Day));
+        std::unique_ptr<SymbolGroup> group;
+        std::unique_ptr<ChartController> chart, grouped;
+        const auto goesOn = [&](void (ChartController::*signal)(), const std::function<void()> &act) {
+            group = backend.createGroup();
+            group->select(day.symbol());
+            chart = backend.createChart(nullptr, ChartPeriod::Day);
+            grouped = backend.createChart(group.get(), ChartPeriod::Day);
+            connect(&day, signal, this, [&] {
+                chart.reset();
+                grouped.reset();
+                group.reset();
+            }, Qt::SingleShotConnection);
+            act();
+            return QTest::qWaitFor([&] { return !chart && !grouped && !group; });
+        };
+        QVERIFY(goesOn(&ChartController::chartDataChanged, [&] { backend.start(); })); // The candles' reply.
+        QTRY_VERIFY(backend.selectedSubscribed());
+        QuoteSnapshot push = source.snapshot("700.HK");
+        const auto pushOne = [&] {
+            push.lastPrice += 0.1;
+            source.emitPush(push);
+        };
+        QVERIFY(goesOn(&ChartController::chartDataChanged, pushOne)); // The refresh.
+        QVERIFY(goesOn(&ChartController::securityChanged, pushOne));
+        QVERIFY(goesOn(&ChartController::drawingsChanged, [&] { day.addHorizontalLine(1); }));
+        QVERIFY(goesOn(&ChartController::chartDataChanged, [&] {
+            backend.setWindowState(false, false);
+            pushOne();
+            backend.setWindowState(true, true);
+        }));
+        QVERIFY(goesOn(&ChartController::chartDataChanged, [&] { day.loadOlderCandles(); }));
+        QVERIFY(goesOn(&ChartController::symbolChanged, [&] { backend.removeSymbol("700.HK"); }));
+        QCOMPARE(day.symbol(), QString("AAPL.US"));
+    }
+
+    void groupsLeaveARemovedSymbol() {
+        Backend backend; // 700.HK, AAPL.US and 600519.SH.
+        const auto same = backend.createGroup(), different = backend.createGroup();
+        const auto chart = backend.createChart(same.get(), ChartPeriod::Day);
+        backend.selectSymbol("AAPL.US");
+        same->select("AAPL.US");
+        different->select("700.HK");
+        backend.removeSymbol("AAPL.US");
+        QCOMPARE(backend.selectedSymbol(), QString("600519.SH"));
+        QCOMPARE(chart->symbol(), QString("600519.SH"));
+        QCOMPARE(different->symbol(), QString("700.HK"));
+        backend.removeSymbol("600519.SH");
+        QCOMPARE(chart->symbol(), QString("700.HK"));
+        backend.removeSymbol("700.HK");
+        for (const SymbolGroup *group : {backend.defaultGroup(), same.get(), different.get()})
+            QVERIFY(group->symbol().isEmpty());
+        chart->addHorizontalLine(1);
+        QVERIFY(chart->drawings().isEmpty());
+    }
+
+    void chartsComeAndGo() {
+        FakeQuoteSource source;
+        auto backend = std::make_unique<Backend>(&source);
+        backend->setDebounceInterval(10);
+        backend->start();
+        QTRY_VERIFY(backend->selectedSubscribed());
+        // One made while connected asks for its candles by itself.
+        auto gone = backend->createChart(nullptr, ChartPeriod::Day);
+        QTRY_COMPARE(gone->candles().size(), 120);
+        CandleChartItem item;
+        backend->indicators()->toggle("ma");
+        item.setController(gone.get());
+        QVERIFY(!item.empty() && !item.indicatorLegend().isEmpty());
+        item.setController(nullptr);
+        QVERIFY(item.empty() && item.indicatorLegend().isEmpty());
+        QVERIFY(!item.inspectAt(0)["valid"].toBool());
+        item.setController(gone.get());
+        QVERIFY(!item.empty());
+        QSignalSpy controllers(&item, &CandleChartItem::controllerChanged);
+        gone.reset();
+        QVERIFY(item.empty() && item.indicatorLegend().isEmpty() && !item.controller());
+        QCOMPARE(controllers.size(), 1);
+
+        gone = backend->createChart(nullptr, ChartPeriod::Day);
+        backend->selectSymbol("AAPL.US"); // Its timer is running, and its redraw waits.
+        gone.reset();
+        source.emitPush(source.snapshot("AAPL.US"));
+        QTest::qWait(50);
+        QVERIFY(!source.candleRequests.contains("candles:AAPL.US:4:0:1000"));
+
+        // A chart whose group goes has nothing to show, nor to undo.
+        auto lost = backend->createGroup();
+        lost->select("700.HK");
+        const auto lonely = backend->createChart(lost.get(), ChartPeriod::Day);
+        lonely->addHorizontalLine(1);
+        item.setController(lonely.get());
+        QVERIFY(!item.empty() && lonely->canUndoDrawing());
+        QSignalSpy symbols(lonely.get(), &ChartController::symbolChanged), drawn(lonely.get(), &ChartController::drawingsChanged);
+        lost.reset();
+        QCOMPARE(symbols.size(), 1);
+        QCOMPARE(drawn.size(), 1);
+        QVERIFY(lonely->symbol().isEmpty() && lonely->drawings().isEmpty() && !lonely->canUndoDrawing());
+        QVERIFY(item.empty() && item.indicatorLegend().isEmpty());
+
+        // The backend may go first, and what is left is a chart of nothing.
+        const auto group = backend->createGroup();
+        group->select("700.HK");
+        const auto left = backend->createChart(group.get(), ChartPeriod::Day);
+        left->addHorizontalLine(1);
+        group->select("AAPL.US");
+        left->addHorizontalLine(1);
+        group->select("700.HK");
+        item.setController(left.get());
+        QVERIFY(!item.empty());
+        backend.reset();
+        QVERIFY(item.empty() && item.indicatorLegend().isEmpty());
+        group->select("700.HK");
+        left->setPeriod(int(ChartPeriod::Week));
+        left->setAdjustType(int(AdjustType::None));
+        left->loadOlderCandles();
+        left->addHorizontalLine(2);
+        left->removeDrawing(0);
+        left->clearDrawings();
+        left->undoDrawing();
+        QVERIFY(left->symbol().isEmpty() && left->candles().isEmpty() && left->drawings().isEmpty() && !left->indicators());
+        item.pan(10);
+        QTest::qWait(30);
+    }
+
     void adjustmentsAreKeptApart() {
         QTemporaryDir dir;
         FakeQuoteSource source;
@@ -1418,7 +1858,7 @@ private slots:
         backend.setChartPeriod(4);
         CandleChartItem chart;
         chart.setSize({1000, 500});
-        chart.setBackend(&backend);
+        chart.setController(backend.primaryChart());
         backend.start();
         QTRY_VERIFY(backend.currentCandles().size() >= 350);
         chart.pan(1600);
@@ -1457,7 +1897,7 @@ private slots:
         backend.indicators()->toggle("boll");
         CandleChartItem chart;
         chart.setSize({1000, 500});
-        chart.setBackend(&backend);
+        chart.setController(backend.primaryChart());
         backend.start();
         QTRY_VERIFY(backend.currentCandles().size() >= 350);
         // MA, UP, MB and DN of the closes there are now, at the bar under x.
@@ -1508,7 +1948,7 @@ private slots:
             backend.setChartPeriod(4);
             CandleChartItem chart;
             chart.setSize({1000, 500});
-            chart.setBackend(&backend);
+            chart.setController(backend.primaryChart());
             auto &unadjusted = source.candles("700.HK", ChartPeriod::Day, AdjustType::None);
             const CandleBar newest = unadjusted.takeLast();
             backend.start();
@@ -3578,7 +4018,7 @@ private slots:
         backend.setChartPeriod(4);
         CandleChartItem followed;
         followed.setSize({600, 400});
-        followed.setBackend(&backend);
+        followed.setController(backend.primaryChart());
         backend.start();
         for (const auto &change : QList<std::function<void()>>{[&] { backend.selectSymbol("AAPL.US"); }, [&] { backend.setChartPeriod(5); }}) {
             QTRY_VERIFY(followed.mapHorizontal(1)["valid"].toBool());
@@ -3866,7 +4306,7 @@ private slots:
         backend.indicators()->setParam("ma", "periods", "250");
         CandleChartItem chart;
         chart.setSize({600, 400});
-        chart.setBackend(&backend);
+        chart.setController(backend.primaryChart());
         backend.start();
         // 120 are loaded at first, 66 of them visible.
         QTRY_VERIFY(!chart.empty());
@@ -3877,7 +4317,7 @@ private slots:
         backend.indicators()->toggle("ma");
         QVERIFY(chart.indicatorLegend().isEmpty());
         Backend another(&source);
-        chart.setBackend(&another);
+        chart.setController(another.primaryChart());
         backend.indicators()->toggle("ma");
         QVERIFY(chart.indicatorLegend().isEmpty());
     }
@@ -4828,7 +5268,7 @@ private slots:
         QVERIFY(chart->empty());
         backend.start();
         QTRY_VERIFY(!chart->empty());
-        QCOMPARE(chart->backend(), &backend);
+        QCOMPARE(chart->controller(), backend.primaryChart());
         QCOMPARE(chart->period(), 0);
         QCOMPARE(chart->timeZoneId(), QString("Asia/Hong_Kong"));
         QVERIFY(item(root, "selectedPrice")->property("text").toString().contains("612.50"));
@@ -5470,7 +5910,7 @@ private slots:
         QCOMPARE(shown.selected(), -1);
         for (const QPointF &edge : {QPointF(400, 152), QPointF(400, 298), QPointF(placed(0)["x1"].toDouble() + 2, 220), QPointF(placed(0)["x2"].toDouble() - 2, 220)}) {
             shown.click(edge.x(), edge.y());
-            QCOMPARE(shown.selected(), 0);
+            QCOMPARE(shown.selected(), shown.drawing(0)["index"].toInt());
             shown.click(400, 225);
             QCOMPARE(shown.selected(), -1);
         }
@@ -5487,7 +5927,7 @@ private slots:
         QCOMPARE(chart->paintCount(), painted); // All of that beside the chart.
         QTRY_VERIFY(shown.part("drawing1"));
         shown.click(440, 170);
-        QCOMPARE(shown.selected(), 0);
+        QCOMPARE(shown.selected(), shown.drawing(0)["index"].toInt());
         const int offset = chart->rightOffset();
         shown.drag({400, 240}, {480, 240}); // Inside.
         QVERIFY(chart->rightOffset() > offset);

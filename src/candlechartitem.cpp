@@ -181,22 +181,27 @@ CandleChartItem::CandleChartItem(QQuickItem *parent) : QQuickPaintedItem(parent)
     connect(this, &CandleChartItem::labelPixelSizeChanged, this, moved);
 }
 
-void CandleChartItem::setBackend(Backend *backend) {
-    if (m_backend == backend)
+void CandleChartItem::setController(ChartController *controller) {
+    if (m_controller == controller)
         return;
-    if (m_backend) {
-        disconnect(m_backend, nullptr, this, nullptr);
-        disconnect(m_backend->indicators(), nullptr, this, nullptr);
+    disconnect(m_indicatorsChanged);
+    if (m_controller)
+        disconnect(m_controller, nullptr, this, nullptr);
+    m_controller = controller;
+    emit controllerChanged();
+    if (!controller) {
+        clearData();
+        return;
     }
-    m_backend = backend;
-    emit backendChanged();
-    if (!backend)
-        return;
-    connect(backend, &Backend::selectedSymbolChanged, this, &CandleChartItem::readSecurity);
-    connect(backend, &Backend::selectedQuoteChanged, this, &CandleChartItem::readSecurity);
-    connect(backend, &Backend::chartPeriodChanged, this, &CandleChartItem::readSecurity);
-    connect(backend, &Backend::chartDataChanged, this, &CandleChartItem::readData);
-    connect(backend->indicators(), &IndicatorEngine::changed, this, [this] {
+    connect(controller, &QObject::destroyed, this, [this] {
+        disconnect(m_indicatorsChanged);
+        emit controllerChanged();
+        clearData();
+    });
+    connect(controller, &ChartController::securityChanged, this, &CandleChartItem::readSecurity);
+    connect(controller, &ChartController::periodChanged, this, &CandleChartItem::readSecurity);
+    connect(controller, &ChartController::chartDataChanged, this, &CandleChartItem::readData);
+    m_indicatorsChanged = connect(controller->indicators(), &IndicatorEngine::changed, this, [this] {
         evaluateIndicators();
         emit dataChanged();
         update();
@@ -206,16 +211,16 @@ void CandleChartItem::setBackend(Backend *backend) {
 }
 
 void CandleChartItem::readSecurity() {
-    setPeriod(m_backend->chartPeriod());
-    setPrevClose(m_backend->selectedPrevClose());
-    setIsIndex(m_backend->selectedIsIndex());
-    setPriceDecimals(m_backend->selectedPriceDecimals());
-    setTimeZoneId(QString::fromLatin1(SymbolResolver::timeZoneId(m_backend->selectedSymbol())));
+    setPeriod(m_controller->period());
+    setPrevClose(m_controller->prevClose());
+    setIsIndex(m_controller->isIndex());
+    setPriceDecimals(m_controller->priceDecimals());
+    setTimeZoneId(QString::fromLatin1(SymbolResolver::timeZoneId(m_controller->symbol())));
 }
 
-// Everything here sees the merged bars; the backend keeps the server's own.
+// Everything here sees the merged bars; the controller has the server's own.
 void CandleChartItem::readData() {
-    const QString shown = m_backend->selectedSymbol() + ":" + QString::number(m_backend->chartPeriod());
+    const QString shown = m_controller->symbol() + ":" + QString::number(m_controller->period());
     if (shown != m_shown) {
         m_shown = shown;
         m_bars.clear();
@@ -224,16 +229,16 @@ void CandleChartItem::readData() {
         m_manualScale = false;
     }
     // Other prices of the same days: the axis starts anew, the view stays.
-    if (m_shownAdjust != m_backend->adjustType()) {
-        m_shownAdjust = m_backend->adjustType();
+    if (m_shownAdjust != m_controller->adjustType()) {
+        m_shownAdjust = m_controller->adjustType();
         m_manualScale = false;
         const Layout area = layout();
         if (m_keptTime == 0 && candles() && area.count > 0 && rightOffset() > 0)
             m_keptTime = m_bars[area.first + area.count - 1].timestamp;
     }
-    setCandles(candles::mergeClosingAuction(m_backend->currentCandles(), SymbolResolver::market(m_backend->selectedSymbol()),
-                                            ChartPeriod(m_backend->chartPeriod())));
-    setIntradayPoints(m_backend->currentIntraday());
+    setCandles(candles::mergeClosingAuction(m_controller->candles(), SymbolResolver::market(m_controller->symbol()),
+                                            ChartPeriod(m_controller->period())));
+    setIntradayPoints(m_controller->intraday());
     if (m_keptTime == 0 || m_bars.isEmpty()) {
         viewChanged();
         return;
@@ -247,6 +252,12 @@ void CandleChartItem::readData() {
     // Not yet at the very end: a newer candle would then move the view along.
     if (offset > 0 && m_rightOffset == offset)
         m_keptTime = 0;
+}
+
+void CandleChartItem::clearData() {
+    m_shown.clear();
+    setCandles({});
+    setIntradayPoints({});
 }
 
 void CandleChartItem::setCandles(const QVector<CandleBar> &bars) {
@@ -266,7 +277,7 @@ void CandleChartItem::setCandles(const QVector<CandleBar> &bars) {
 }
 
 void CandleChartItem::evaluateIndicators() {
-    assignIndicators(m_backend ? m_backend->indicators()->evaluate(m_bars, m_period) : QVector<IndicatorOutput>());
+    assignIndicators(indicators() ? indicators()->evaluate(m_bars, m_period) : QVector<IndicatorOutput>());
 }
 
 void CandleChartItem::setIndicators(const QVector<IndicatorOutput> &indicators) {
@@ -372,8 +383,8 @@ void CandleChartItem::viewChanged() {
     if (candles() && area.count > 0) {
         const auto fit = qsizetype(area.price.width() / area.step);
         m_rightOffset = std::clamp(m_rightOffset, -double(fit / 2), double(std::max<qsizetype>(0, m_bars.size() - fit)));
-        if (m_backend && area.first < OlderMargin)
-            m_backend->loadOlderCandles();
+        if (m_controller && area.first < OlderMargin)
+            m_controller->loadOlderCandles();
     }
     emit dataChanged();
     update();
@@ -405,8 +416,8 @@ void CandleChartItem::setPeriod(int period) {
     if (period < int(ChartPeriod::Intraday) || period > int(ChartPeriod::Month) || period == int(m_period))
         return;
     assign(m_period, ChartPeriod(period), &CandleChartItem::periodChanged);
-    // The backend's bars of the new period are still to come, and evaluated then.
-    if (!m_backend)
+    // The controller's bars of the new period are still to come, and evaluated then.
+    if (!m_controller)
         evaluateIndicators();
     emit dataChanged();
 }

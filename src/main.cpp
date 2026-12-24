@@ -59,6 +59,8 @@ int main(int argc, char *argv[]) {
 
     QQuickStyle::setStyle("Material");
     qmlRegisterType<CandleChartItem>("Omatick", 1, 0, "CandleChartItem");
+    qmlRegisterUncreatableType<SymbolGroup>("Omatick", 1, 0, "SymbolGroup", "The backend makes these");
+    qmlRegisterUncreatableType<ChartController>("Omatick", 1, 0, "ChartController", "The backend makes these");
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.

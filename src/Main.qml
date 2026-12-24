@@ -38,8 +38,6 @@ ApplicationWindow {
     // What the indicators pick from by number.
     readonly property var chartPalette: isLight ? ["#C27D1A", "#2B7BB9", "#934B93", "#767E8A", "#2D8659", "#C25934"]
                                                 : ["#E2B76A", "#7AB8D9", "#C48EC4", "#8E97A4", "#7BBF9A", "#D98A6C"]
-    // A binding `backend: backend` on the chart would refer to itself.
-    readonly property QtObject source: backend
     readonly property bool connected: backend.connectionState === 2
     // Being connected isn't the same as this symbol being live.
     readonly property bool flowing: connected && (backend.selectedSubscribed || !backend.selectedHasQuote)
@@ -822,7 +820,7 @@ ApplicationWindow {
                         y: Math.ceil(chartArea.originY / chartArea.grid) * chartArea.grid - chartArea.originY
                         width: Math.floor((chartArea.width - x) / chartArea.grid) * chartArea.grid
                         height: Math.floor((chartArea.height - y) / chartArea.grid) * chartArea.grid
-                        backend: win.source
+                        controller: backend.primaryChart
                         logScale: win.logScale
                         showVolume: backend.showVolume
                         showLastPriceLine: backend.showLastPriceLine

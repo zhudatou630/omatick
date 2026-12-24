@@ -11,15 +11,18 @@
 #include <QVector>
 #include <QWindow>
 #include <algorithm>
+#include <memory>
 
+#include "chartcontroller.h"
 #include "indicatorengine.h"
 #include "markettypes.h"
 #include "quotesource.h"
 #include "securitycatalog.h"
 #include "watchlistmodel.h"
 
-// The app's state: the watchlist, the selected symbol with its charts, and the
-// connection to the quote source.
+// The app's state: the watchlist, the charts and the groups they show the symbols
+// of, and the connection to the quote source. What has to do with the selected
+// symbol or its chart is the default group's and the primary chart's.
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(WatchlistModel *watchlist READ watchlist CONSTANT)
@@ -44,6 +47,7 @@ class Backend : public QObject {
 
     // An omatick::ChartPeriod.
     Q_PROPERTY(int chartPeriod READ chartPeriod WRITE setChartPeriod NOTIFY chartPeriodChanged)
+    Q_PROPERTY(ChartController *primaryChart READ primaryChart CONSTANT)
     Q_PROPERTY(QVector<omatick::CandleBar> currentCandles READ currentCandles NOTIFY chartDataChanged)
     Q_PROPERTY(QVector<omatick::IntradayPoint> currentIntraday READ currentIntraday NOTIFY chartDataChanged)
     Q_PROPERTY(quint64 chartRevision READ chartRevision NOTIFY chartDataChanged)
@@ -59,11 +63,9 @@ class Backend : public QObject {
     Q_PROPERTY(bool showDrawingTools READ showDrawingTools NOTIFY showDrawingToolsChanged)
     Q_PROPERTY(bool drawingMagnet READ drawingMagnet NOTIFY drawingMagnetChanged)
     Q_PROPERTY(bool showWatermark READ showWatermark NOTIFY showWatermarkChanged)
-    // An omatick::AdjustType, for all candles.
+    // An omatick::AdjustType.
     Q_PROPERTY(int adjustType READ adjustType NOTIFY adjustTypeChanged)
     Q_PROPERTY(IndicatorEngine *indicators READ indicators CONSTANT)
-    // The selected symbol's drawings that belong on the current period, each with
-    // the index the functions below know it by.
     Q_PROPERTY(QVariantList currentDrawings READ currentDrawings NOTIFY drawingsChanged)
     Q_PROPERTY(bool canUndoDrawing READ canUndoDrawing NOTIFY drawingsChanged)
 
@@ -87,7 +89,7 @@ public:
     WatchlistModel *watchlist() { return &m_watchlist; }
     IndicatorEngine *indicators() { return &m_indicators; }
 
-    QString selectedSymbol() const { return m_selected; }
+    QString selectedSymbol() const { return m_defaultGroup.symbol(); }
     QString selectedName() const { return selected(WatchlistModel::NameRole).toString(); }
     double selectedPrice() const { return selected(WatchlistModel::LastPriceRole).toDouble(); }
     double selectedPrevClose() const { return selected(WatchlistModel::PrevCloseRole).toDouble(); }
@@ -103,10 +105,21 @@ public:
     bool selectedSubscribed() const { return selected(WatchlistModel::SubscribedRole).toBool(); }
     bool selectedHasQuote() const { return selected(WatchlistModel::HasValidQuoteRole).toBool(); }
 
-    int chartPeriod() const { return int(m_period); }
-    QVector<omatick::CandleBar> currentCandles() const { return m_candles.value(seriesKey()).bars; }
-    QVector<omatick::IntradayPoint> currentIntraday() const { return m_intraday.value(m_selected); }
-    quint64 chartRevision() const { return m_chartRevision; }
+    SymbolGroup *defaultGroup() { return &m_defaultGroup; }
+    ChartController *primaryChart() { return &m_primaryChart; }
+    // A group starts without a symbol, and a chart without a group is in the
+    // default one. Both may outlive the backend, and then do nothing.
+    std::unique_ptr<SymbolGroup> createGroup() { return std::make_unique<SymbolGroup>(this); }
+    std::unique_ptr<ChartController> createChart(SymbolGroup *group = nullptr, omatick::ChartPeriod period = omatick::ChartPeriod::Intraday) {
+        return std::make_unique<ChartController>(this, group ? group : &m_defaultGroup, period);
+    }
+    // What the watchlist has about a symbol.
+    QVariant security(const QString &symbol, WatchlistModel::Role role) const { return m_watchlist.value(symbol, role); }
+
+    int chartPeriod() const { return m_primaryChart.period(); }
+    QVector<omatick::CandleBar> currentCandles() const { return m_primaryChart.candles(); }
+    QVector<omatick::IntradayPoint> currentIntraday() const { return m_primaryChart.intraday(); }
+    quint64 chartRevision() const { return m_primaryChart.chartRevision(); }
 
     int appearanceMode() const { return m_appearance; }
     bool showOhlc() const { return m_showOhlc; }
@@ -116,9 +129,10 @@ public:
     bool showLastPriceLine() const { return m_showLastPriceLine; }
     bool showDrawingTools() const { return m_showDrawingTools; }
     bool drawingMagnet() const { return m_drawingMagnet; }
-    int adjustType() const { return int(m_adjust); }
-    QVariantList currentDrawings() const;
-    bool canUndoDrawing() const { return !m_drawingUndo.isEmpty(); }
+    int adjustType() const { return m_primaryChart.adjustType(); }
+    int defaultAdjustType() const { return m_primaryChart.adjustType(); }
+    QVariantList currentDrawings() const { return m_primaryChart.drawings(); }
+    bool canUndoDrawing() const { return m_primaryChart.canUndoDrawing(); }
     int connectionState() const { return int(m_state); }
     QString statusMessage() const;
     QStringList quotePackages() const { return m_quotePackages; }
@@ -128,17 +142,14 @@ public:
     QString searchHint() const { return m_hint; }
 
     Q_INVOKABLE void start();
-    Q_INVOKABLE void selectSymbol(const QString &symbol);
+    Q_INVOKABLE void selectSymbol(const QString &symbol) { m_defaultGroup.select(symbol); }
     Q_INVOKABLE void selectNext() { selectOffset(1); }
     Q_INVOKABLE void selectPrevious() { selectOffset(-1); }
     // Moves the selected symbol up (-1) or down (1) in the watchlist.
     Q_INVOKABLE void moveSelected(int offset);
-    Q_INVOKABLE void setChartPeriod(int period);
-    // Between intraday and the candles shown last.
-    Q_INVOKABLE void toggleIntraday();
-    // Asks for the candles before the oldest loaded one, unless there are none
-    // or they are on their way.
-    void loadOlderCandles();
+    Q_INVOKABLE void setChartPeriod(int period) { m_primaryChart.setPeriod(period); }
+    Q_INVOKABLE void toggleIntraday() { m_primaryChart.toggleIntraday(); }
+    void loadOlderCandles() { m_primaryChart.loadOlderCandles(); }
     // The catalog of all securities is in memory only between these two.
     Q_INVOKABLE void openSearch();
     Q_INVOKABLE void closeSearch();
@@ -154,23 +165,25 @@ public:
     Q_INVOKABLE void toggleShowLastPriceLine();
     Q_INVOKABLE void toggleShowDrawingTools();
     Q_INVOKABLE void toggleDrawingMagnet();
-    Q_INVOKABLE void setAdjustType(int adjust);
-    // Drawings go on the selected symbol's candles. Their ends may come in either
-    // order; one that is all in one moment, a rectangle, retracement or channel
-    // without height, or a price that isn't a number, is ignored. None turns into
-    // another kind. A shape is a "rect", "vline", "channel" or "fib"; a vertical
-    // line only has the first end, and only a channel the offset.
-    Q_INVOKABLE void addHorizontalLine(double price);
-    Q_INVOKABLE void addTrendLine(qint64 time1, double price1, qint64 time2, double price2, bool extendRight = false);
-    Q_INVOKABLE void addShape(const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset = 0, bool extendRight = false);
-    Q_INVOKABLE void updateHorizontalLine(int index, double price);
-    Q_INVOKABLE void updateTrendLine(int index, qint64 time1, double price1, qint64 time2, double price2);
-    Q_INVOKABLE void updateShape(int index, const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset = 0);
-    Q_INVOKABLE void toggleDrawingExtend(int index); // For trendlines, channels and retracements.
-    Q_INVOKABLE void removeDrawing(int index);
-    Q_INVOKABLE void clearDrawings(); // All of currentDrawings.
-    // Takes back the last change since this symbol and period were picked.
-    Q_INVOKABLE void undoDrawing();
+    Q_INVOKABLE void setAdjustType(int adjust) { m_primaryChart.setAdjustType(adjust); }
+    Q_INVOKABLE void addHorizontalLine(double price) { m_primaryChart.addHorizontalLine(price); }
+    Q_INVOKABLE void addTrendLine(qint64 time1, double price1, qint64 time2, double price2, bool extendRight = false) {
+        m_primaryChart.addTrendLine(time1, price1, time2, price2, extendRight);
+    }
+    Q_INVOKABLE void addShape(const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset = 0, bool extendRight = false) {
+        m_primaryChart.addShape(kind, time1, price1, time2, price2, offset, extendRight);
+    }
+    Q_INVOKABLE void updateHorizontalLine(int index, double price) { m_primaryChart.updateHorizontalLine(index, price); }
+    Q_INVOKABLE void updateTrendLine(int index, qint64 time1, double price1, qint64 time2, double price2) {
+        m_primaryChart.updateTrendLine(index, time1, price1, time2, price2);
+    }
+    Q_INVOKABLE void updateShape(int index, const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset = 0) {
+        m_primaryChart.updateShape(index, kind, time1, price1, time2, price2, offset);
+    }
+    Q_INVOKABLE void toggleDrawingExtend(int index) { m_primaryChart.toggleDrawingExtend(index); }
+    Q_INVOKABLE void removeDrawing(int index) { m_primaryChart.removeDrawing(index); }
+    Q_INVOKABLE void clearDrawings() { m_primaryChart.clearDrawings(); }
+    Q_INVOKABLE void undoDrawing() { m_primaryChart.undoDrawing(); }
     // Finds the input in the catalog by code, name or pinyin initials. Without a
     // catalog, or when it lacks the code, the watchlist is searched and the input
     // looked up as a symbol. Looked-up candidates come first; searchHint is empty once the
@@ -189,7 +202,10 @@ public:
     // Texts made in C++, again after a language switch.
     void retranslate();
 
-    void setDebounceInterval(int ms);
+    // How long a chart's symbol, or what is typed in the search, has to stay
+    // before it is asked for.
+    void setDebounceInterval(int ms) { m_lookUp.setInterval(ms); }
+    int debounceInterval() const { return m_lookUp.interval(); }
     void setProbeIntervals(int idleMs, int timeoutMs);
     // How long to wait before each further try; the last one repeats.
     void setRetryDelays(const QList<int> &ms) { m_retryDelays = ms; }
@@ -197,7 +213,7 @@ public:
     // how long a failed request for older ones rests.
     void setCandleIntervals(int compareMs, int historyRetryMs) {
         m_compareMs = compareMs;
-        m_olderRetry.setInterval(historyRetryMs);
+        m_historyRetryMs = historyRetryMs;
     }
 
 signals:
@@ -222,7 +238,10 @@ signals:
     void symbolAdded(const QString &symbol);
 
 private:
-    QVariant selected(WatchlistModel::Role role) const { return m_watchlist.value(m_selected, role); }
+    friend class SymbolGroup;
+    friend class ChartController;
+
+    QVariant selected(WatchlistModel::Role role) const { return security(selectedSymbol(), role); }
     bool online() const;
     void setState(omatick::ConnectionState state);
     // The context is what failed, so the same thing succeeding clears it.
@@ -242,10 +261,9 @@ private:
     void savePreferences();
     void loadDrawings();
     void saveDrawings();
-    // All changes to the selected symbol's drawings but undoing them.
-    void changeDrawings(const QVector<omatick::ChartDrawing> &drawings);
-    void addDrawing(omatick::ChartDrawing drawing);
-    void updateDrawing(int index, omatick::ChartDrawing drawing);
+    // Makes all the changes, or none when one of the drawings isn't what it was
+    // before. The other charts can't undo theirs to the same drawings any more.
+    void changeDrawings(const QString &symbol, const QVector<DrawingChange> &changes, const ChartController *actor);
     void selectOffset(int offset);
     void addSymbol(const omatick::SymbolCandidate &found);
     void lookUp();
@@ -273,20 +291,28 @@ private:
     void scheduleProbe();
     void probe();
 
-    bool candles() const { return m_period != omatick::ChartPeriod::Intraday; }
     static QString seriesKey(const QString &symbol, omatick::ChartPeriod period, omatick::AdjustType adjust) { return QuoteSource::historyContext(symbol, period, adjust); }
-    QString seriesKey() const { return seriesKey(m_selected, m_period, m_adjust); }
-    void requestChart();
-    void reloadChart();
+    // The charts that show these candles.
+    QVector<QPointer<ChartController>> showing(const QString &seriesKey) const;
+    // Whether a failed request with this context leaves a chart without its candles.
+    bool isMissed(const QString &candlesContext) const;
+    // For a chart that has something else to show, or shows it again.
+    void requestChart(ChartController *chart);
+    void reloadCharts();
     // Notes a request as under way, or returns false when it already is.
     bool claim(const QString &context);
     bool fetchCandles(const QString &symbol, omatick::ChartPeriod period, omatick::AdjustType adjust, int count);
+    void fetchNewestCandles(const ChartController *chart);
+    void fetchOlderCandles(const QString &symbol, omatick::ChartPeriod period, omatick::AdjustType adjust);
     bool fetchIntraday(const QString &symbol);
     void compareCandles();
-    bool updateCandleTail();
-    void updateIntradayTail(std::int64_t timestamp);
-    void chartChanged();
-    void showChart();
+    void updateCandleTail(const QString &symbol, omatick::ChartPeriod period, omatick::AdjustType adjust);
+    void updateIntradayTail(const QString &symbol, std::int64_t timestamp);
+    void onAdjustTypeChanged(ChartController *chart);
+    void chartChanged(ChartController *chart);
+    void scheduleRefresh();
+    void refreshCharts();
+    void showChart(ChartController *chart);
 
     QPointer<QuoteSource> m_source;
     QString m_dataDirectory;
@@ -299,13 +325,11 @@ private:
     bool m_showLastPriceLine = true;
     bool m_showDrawingTools = true;
     bool m_drawingMagnet = false;
-    omatick::AdjustType m_adjust = omatick::AdjustType::Forward;
     QString m_drawingsPath; // Empty to keep them in memory only.
-    QHash<QString, QVector<omatick::ChartDrawing>> m_drawings; // By symbol, listed or not.
-    QVector<QVector<omatick::ChartDrawing>> m_drawingUndo;     // What the selected symbol had before each change.
+    QHash<QString, QVector<omatick::ChartDrawing>> m_drawings; // By symbol, listed or not, and in order of their ids.
+    QHash<QString, quint64> m_nextDrawingId;
     IndicatorEngine m_indicators;
     WatchlistModel m_watchlist;
-    QString m_selected;
     omatick::ConnectionState m_state = omatick::ConnectionState::Disconnected;
     QString m_error;
     QString m_errorContext;
@@ -323,8 +347,6 @@ private:
     QTimer m_refreshCloses;
     int m_closeTries = 0;
 
-    omatick::ChartPeriod m_period = omatick::ChartPeriod::Intraday;
-    omatick::ChartPeriod m_lastCandles = omatick::ChartPeriod::Day;
     struct Series {
         QVector<omatick::CandleBar> bars;
         bool complete = false; // Nothing older exists.
@@ -338,15 +360,13 @@ private:
     QHash<QString, QVector<omatick::IntradayPoint>> m_intraday;
     QHash<QString, qint64> m_pending; // Chart requests by context: when, on m_clock.
     QTimer m_compare;                 // Until the newest candles are compared.
+    QSet<QString> m_toCompare;        // Which ones, by seriesKey(). Kept while the window is hidden.
     int m_compareMs = 5000;
     qint64 m_compared = 0;
-    bool m_compareMissed = false; // Put off because the window was hidden.
-    QTimer m_olderRetry;
-    std::int64_t m_intradayMinute = 0;       // The last minute asked for.
-    quint64 m_chartRevision = 0;
-    bool m_chartDirty = false;
-    QTimer m_chartFetch;   // Waits until the selection settles.
-    QTimer m_chartRefresh; // Limits how often pushes redraw the chart.
+    int m_historyRetryMs = 5000;
+    QSet<QString> m_olderCooling;                 // Whose older candles failed to load just now, by seriesKey().
+    QHash<QString, std::int64_t> m_intradayMinute; // The last minute asked for, by symbol.
+    QTimer m_chartRefresh; // Limits how often pushes redraw the charts, all at once.
     qint64 m_chartShown = 0;
     QElapsedTimer m_clock;
 
@@ -370,4 +390,10 @@ private:
     QString m_adding; // The symbol to add once a lookup confirms it.
     QTimer m_lookUp;
     quint64 m_query = 0; // Tells the current lookup's reply from an older one's.
+
+    QVector<SymbolGroup *> m_groups;
+    QVector<ChartController *> m_charts;
+    // Last, as they use all of the above from their first moment to their last.
+    SymbolGroup m_defaultGroup{this};
+    ChartController m_primaryChart{this, &m_defaultGroup};
 };
