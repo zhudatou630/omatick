@@ -152,10 +152,6 @@ Item {
     // The drawing at a place on the chart, or none. One handler for all
     // of them, as a drawing's own and the chart's would both be told.
     function select(position) {
-        if (host.measured) {
-            host.measured = null
-            return
-        }
         if (!view.pointAt(position.x, position.y).inPlot)
             return
         host.selectedDrawing = -1
@@ -172,12 +168,31 @@ Item {
     }
     // Within the plot, or what is dragged would be lost from sight.
     function within(y) { return Math.max(plot.top, Math.min(plot.bottom - 1, y)) }
-    // From where the pointer went down to where it is.
-    function measure(centroid) {
-        const from = view.pointAt(centroid.pressPosition.x, centroid.pressPosition.y)
-        const to = view.pointAt(centroid.position.x, within(centroid.position.y))
+    function measure(start, end, open) {
+        const from = view.pointAt(start.x, start.y)
+        const to = view.pointAt(end.x, within(end.y))
         if (from.valid && from.inPlot && to.valid)
-            host.measured = { time1: from.timestamp, price1: from.price, time2: to.timestamp, price2: to.price }
+            host.measured = { time1: from.timestamp, price1: from.price, time2: to.timestamp, price2: to.price, open: open }
+    }
+    function measureTo(position) {
+        const to = view.pointAt(position.x, within(position.y))
+        if (to.valid)
+            host.measured = Object.assign({}, host.measured, { time2: to.timestamp, price2: to.price })
+    }
+    // A click with Shift starts a measure, the next one ends it and one more clears
+    // it. Answers whether this one did any of that.
+    function tapMeasure(position, shift) {
+        if (host.measuring) {
+            measureTo(position)
+            host.measured = Object.assign({}, host.measured, { open: false })
+        } else if (shift && host.charting) {
+            measure(position, position, true)
+        } else if (host.measured) {
+            host.measured = null
+        } else {
+            return false
+        }
+        return true
     }
     // Moves the first or second end of the selected drawing to the
     // pointer, with 3 a channel's other line, or with 0 all of it as

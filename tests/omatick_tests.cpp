@@ -5472,7 +5472,7 @@ private slots:
             }
         };
         check(content);
-        QCOMPARE(rows, 31);
+        QCOMPARE(rows, 32);
         QTest::keyClick(window, '?');
         QTRY_VERIFY(!help->property("visible").toBool());
 
@@ -6220,6 +6220,71 @@ private slots:
         // Nor does it outlive its candles.
         shown.drag({400, 300}, {500, 200}, Qt::ShiftModifier);
         shown.key(Qt::Key_Down);
+        QVERIFY(!shown.visible("ruler"));
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowMeasuresByClicks() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        const auto at = [&](const char *key) { return shown.part("ruler")->property("at").toMap()[key].toDouble(); };
+        const auto snapX = [&](double x) { return chart->pointAt(x, 200)["snapX"].toDouble(); };
+        const auto quickClick = [&](double x, double y) { QTest::mouseClick(shown.window, Qt::LeftButton, {}, shown.at(x, y)); };
+
+        // Shift may be let go of before the button, and then neither is needed.
+        shown.move(300, 300);
+        QTest::mousePress(shown.window, Qt::LeftButton, Qt::ShiftModifier, shown.at(300, 300), 500);
+        shown.release({300, 300});
+        QVERIFY(shown.visible("ruler"));
+        shown.move(400, 200);
+        shown.move(500, 160);
+        QCOMPARE(at("x1"), snapX(300));
+        QCOMPARE(at("x2"), snapX(500));
+        QVERIFY(std::abs(at("y1") - 300) < 1e-6 && std::abs(at("y2") - 160) < 1e-6);
+        QVERIFY(!shown.visible("cursorLine"));
+        // The end stays under the pointer as the chart moves.
+        chart->pan(80);
+        QCOMPARE(at("x2"), snapX(500));
+        QVERIFY(at("x1") > snapX(300));
+        chart->pan(-80);
+
+        // A slip of the next click, with Shift still down, leaves its start alone.
+        shown.drag({420, 180}, {450, 200}, Qt::ShiftModifier);
+        QCOMPARE(at("x1"), snapX(300));
+        QVERIFY(shown.part("chartPane")->property("measuring").toBool());
+        shown.move(500, 160);
+
+        // The next click ends it, and one more clears it, however soon.
+        const int offset = chart->rightOffset();
+        chart->pan(160);
+        const int panned = chart->rightOffset();
+        QVERIFY(panned != offset);
+        shown.click(500, 160);
+        shown.move(600, 250);
+        QCOMPARE(at("x2"), snapX(500));
+        QVERIFY(shown.visible("ruler") && shown.visible("cursorLine"));
+        shown.move(500, 160);
+        shown.click(500, 160, Qt::ShiftModifier); // Or starts another.
+        QCOMPARE(at("x1"), snapX(500));
+        shown.move(560, 200);
+        shown.click(560, 200);
+        quickClick(560, 200);
+        QVERIFY(!shown.visible("ruler"));
+        QCOMPARE(chart->rightOffset(), panned);
+
+        // Escape and the right button give it up, the latter without its menu.
+        shown.click(300, 300, Qt::ShiftModifier);
+        QVERIFY(shown.visible("ruler"));
+        shown.key(Qt::Key_Escape);
+        shown.move(350, 250);
+        QVERIFY(!shown.visible("ruler"));
+        shown.click(300, 300, Qt::ShiftModifier);
+        QTest::mouseClick(shown.window, Qt::RightButton, {}, shown.at(300, 300));
+        QVERIFY(!shown.visible("ruler") && !shown.window->property("busy").toBool());
+        shown.click(300, 300, Qt::ShiftModifier);
+        shown.key(Qt::Key_Down);
+        shown.move(360, 250);
         QVERIFY(!shown.visible("ruler"));
         QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
     }

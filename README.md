@@ -42,14 +42,14 @@ Written in **C++20 + Qt 6 / Qt Quick** with a custom pixel-aligned chart engine 
 | Drag / double-click the time axis | Widen (left) or narrow (right) the candles / back to the usual width at the latest candle |
 | Right-click the chart | Menu: forward-adjusted or unadjusted prices, volume, readout, log scale, reset |
 | `Alt+R` or double-click | Reset the view (`»` only returns to the latest candles) |
-| `Shift`+drag | Measure price, percent, candles and days; click or `Esc` clears it |
+| `Shift`+click | Measure price, percent, candles and days up to the next click (or `Shift`+drag, up to the release); one more click or `Esc` clears it |
 | `Alt+H` / `Alt+T` / `Alt+B` | Draw a horizontal line / trendline / rectangle (click to place; click one to select it, then drag it or its ends) |
 | `Ctrl` while drawing or dragging an end | Snap to the candle's open, high, low or close |
 | `Shift` while dragging a trendline's end | Keep it level |
 | `Ctrl`+drag the selected drawing | Copy it |
 | `Delete` or `Backspace` | Delete the selected drawing |
 | `Ctrl+Z` | Undo drawing changes since the security and timeframe were picked |
-| `Esc` or right-click | `Esc` clears the measurement, cancels drawing or deselects; right-click cancels drawing |
+| `Esc` or right-click | `Esc` clears the measurement, cancels drawing or deselects; right-click cancels drawing or a measurement under way |
 | `Alt+L` | Toggle logarithmic scale |
 | `Alt+I` or `fx` | Indicators and their parameters (candle timeframes only); in the legend, a click on a name opens it, and on a line hides or shows that line |
 | `Alt+M` / `Alt+V` / `Alt+O` | Toggle moving averages / volume / the candle's prices |

@@ -67,8 +67,10 @@ Item {
     // The selected drawing as it is being dragged, or the copy a drag makes of
     // it, with `copy` set. Saved on release.
     property var dragged: null
-    // What was measured last, from {time1, price1} to {time2, price2}. Never saved.
+    // What was measured last, from {time1, price1} to {time2, price2}, which follows
+    // the pointer while `open`. Never saved.
     property var measured: null
+    readonly property bool measuring: measured?.open ?? false
 
     readonly property bool charting: controller.period > 0
     // The intraday chart takes no drawings, and leaves the tool for the others.
@@ -248,14 +250,16 @@ Item {
                 if (!sameCursor(found, cursor))
                     cursor = found
             }
-            // Not while something is being dragged.
-            readonly property bool still: !drag.active && !measure.active && !axisDrag.active && !timeAxisDrag.active && pane.dragged === null
+            // Not while something is being dragged or measured.
+            readonly property bool still: !drag.active && !measure.active && !pane.measuring && !axisDrag.active && !timeAxisDrag.active && pane.dragged === null
             // The very place of the pointer, or while drawing where a click would
             // put a point: with Ctrl on the candle's nearest price.
             readonly property var aim: {
                 void chart.layoutRevision
                 return over ? chart.pointAt(at.x, at.y, pane.drawing && pane.snaps(hover.point.modifiers)) : { valid: false }
             }
+            // As the pointer moves, or the chart under it.
+            onAimChanged: if (pane.measuring && over) overlay.measureTo(at)
             // Of the drags only a pan keeps the crosshair, and drawing always has it.
             readonly property bool aiming: (still || drag.active) && over && (pane.showCrosshair || pane.drawing) && (aim.inPlot ?? false)
             // Under the pointer, or else of the last visible candle.
@@ -324,22 +328,37 @@ Item {
                 }
                 DragHandler {
                     id: measure
-                    enabled: pane.charting && !pane.drawing && pane.dragged === null
+                    // Nor in the middle of one, which has its start.
+                    enabled: pane.charting && !pane.drawing && !pane.measuring && pane.dragged === null
                     target: null
                     acceptedModifiers: active ? Qt.KeyboardModifierMask : Qt.ShiftModifier
-                    onActiveChanged: if (active) overlay.measure(centroid)
-                    onActiveTranslationChanged: if (active) overlay.measure(centroid)
+                    onActiveChanged: if (active) overlay.measure(centroid.pressPosition, centroid.position, false)
+                    onActiveTranslationChanged: if (active) overlay.measure(centroid.pressPosition, centroid.position, false)
                 }
                 TapHandler {
+                    id: tap
+                    // As the button went down, since Shift may be let go of first.
+                    property bool shift: false
+                    property bool measures: false // Then two quick clicks aren't a double one.
                     enabled: !pane.drawing
-                    onTapped: eventPoint => overlay.select(eventPoint.position)
-                    onDoubleTapped: chart.resetView()
+                    onPressedChanged: if (pressed) shift = (point.modifiers & Qt.ShiftModifier) !== 0
+                    onTapped: eventPoint => {
+                        measures = overlay.tapMeasure(eventPoint.position, shift)
+                        if (!measures)
+                            overlay.select(eventPoint.position)
+                    }
+                    onDoubleTapped: if (!measures) chart.resetView()
                 }
                 TapHandler {
-                    // While drawing it gives that up instead.
+                    // While drawing or measuring it gives that up instead.
                     enabled: !pane.drawing
                     acceptedButtons: Qt.RightButton
-                    onTapped: eventPoint => pane.contextMenuRequested(chart, eventPoint.position)
+                    onTapped: eventPoint => {
+                        if (pane.measuring)
+                            pane.measured = null
+                        else
+                            pane.contextMenuRequested(chart, eventPoint.position)
+                    }
                 }
             }
             Connections {
