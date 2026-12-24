@@ -1,7 +1,7 @@
 # Omatick — 架构方案与路线图
 
 > **定位**：面向 Omarchy（Arch Linux + Hyprland / Wayland）的极致轻量、低功耗、原生多市场（A / 美 / 港）桌面行情软件（应用短名 `omatick`，淘汰旧版 Go+Chromium 实现）。  
-> **文档边界**：只明确目标、分层边界、硬约束与关键取舍，不锁定具体类结构与实现细节。实测证据见 `docs/phase0-report.md` 与 `docs/phase0-longbridge-report.md`。
+> **文档边界**：只明确目标、分层边界、硬约束与关键取舍，不锁定具体类结构与实现细节。实测证据见 `docs/phase0-report.md`、`docs/phase0-longbridge-report.md` 与 `docs/chart-component-perf.md`。
 
 ---
 

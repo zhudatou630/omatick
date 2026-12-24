@@ -312,6 +312,17 @@ QRect panes(const CandleChartItem &chart, const QPoint &at) {
     return QRect(at, QSize(qRound(found["plotRight"].toDouble() * ratio), qRound(chart.height() * ratio) - qRound(20 * ratio)));
 }
 
+// What is wrong with a chart in a picture of its window: it has to be on whole
+// pixels of the screen, and have no blur.
+QString flawIn(const QImage &window, const CandleChartItem &chart) {
+    const double ratio = chart.pixelRatio();
+    const QPointF at = chart.mapToScene(QPointF(0, 0)) * ratio;
+    for (double edge : {at.x(), at.y(), chart.width() * ratio, chart.height() * ratio})
+        if (std::abs(edge - std::round(edge)) >= 1e-6)
+            return "off the grid: " + QString::number(edge);
+    return blurIn(window.convertToFormat(QImage::Format_RGB32), panes(chart, at.toPoint()), chart);
+}
+
 // Daily bars from Monday 2024-01-01 in Shanghai, rising and falling in turn.
 QVector<omatick::CandleBar> dailyBars(int count) {
     QVector<omatick::CandleBar> bars;
@@ -413,6 +424,64 @@ struct Shown {
     void drag(const QPointF &from, const QPointF &to, Qt::KeyboardModifiers modifiers = {}) {
         hold(from, to, modifiers);
         release(to, modifiers);
+    }
+};
+
+// Two charts of one symbol side by side, the days of it and its hours, with all
+// the candles they want loaded.
+struct ShownPair {
+    QTemporaryDir dir;
+    Translator translator{dir.path() + "/language"};
+    Theme theme{dir.path()};
+    FakeQuoteSource source;
+    Backend backend{&source};
+    ChartController &day = *backend.primaryChart();
+    std::unique_ptr<ChartController> hour = backend.createChart(nullptr, ChartPeriod::Min60);
+    QStringList warnings;
+    QQmlApplicationEngine engine; // Goes first, as its bindings use the others.
+    QQuickWindow *window = nullptr;
+    QQuickItem *left = nullptr;
+    QQuickItem *right = nullptr;
+
+    bool show() {
+        backend.setDebounceInterval(10);
+        day.setPeriod(int(ChartPeriod::Day));
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [this](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("dayChart", &day);
+        engine.rootContext()->setContextProperty("hourChart", hour.get());
+        engine.load(QUrl::fromLocalFile(QFINDTESTDATA("ChartPanes.qml")));
+        window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0));
+        if (!window || !QTest::qWaitForWindowExposed(window))
+            return false;
+        left = item(window->contentItem(), "left");
+        right = item(window->contentItem(), "right");
+        backend.start();
+        return loaded();
+    }
+    // With their older candles, after which nothing changes by itself.
+    bool loaded() {
+        const bool all = QTest::qWaitFor([this] { return chart(left)->inspectAt(0)["index"].toInt() >= 200 && chart(right)->inspectAt(0)["index"].toInt() >= 200; });
+        QTest::qWait(300);
+        return all;
+    }
+    CandleChartItem *chart(QQuickItem *pane) const { return qobject_cast<CandleChartItem *>(item(pane, "chart")); }
+    QPoint at(QQuickItem *pane, double x, double y) const { return chart(pane)->mapToScene(QPointF(x, y)).toPoint(); }
+    void clickAt(const QPoint &at) {
+        // Past the double click interval of the click before.
+        QTest::mouseClick(window, Qt::LeftButton, {}, at, QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+    }
+    void click(QQuickItem *pane, double x, double y) { clickAt(at(pane, x, y)); }
+    void press(QQuickItem *part) { clickAt(part->mapToScene(QPointF(part->width() / 2, part->height() / 2)).toPoint()); }
+    void drag(const QPoint &from, const QPoint &to) {
+        QTest::mousePress(window, Qt::LeftButton, {}, from, 500);
+        for (int i = 1; i <= 20; ++i)
+            QTest::mouseEvent(QTest::MouseMove, window, Qt::LeftButton, {}, from + (to - from) * i / 20);
+        QTest::mouseRelease(window, Qt::LeftButton, {}, to);
     }
 };
 
@@ -4723,11 +4792,7 @@ private slots:
 
             const auto blur = [&] {
                 QTest::qWait(300);
-                const QPointF at = chart->mapToScene(QPointF(0, 0)) * ratio;
-                for (double edge : {at.x(), at.y(), chart->width() * ratio, chart->height() * ratio})
-                    if (std::abs(edge - std::round(edge)) >= 1e-6)
-                        return "off the grid: " + QString::number(edge);
-                return blurIn(window->grabWindow().convertToFormat(QImage::Format_RGB32), panes(*chart, at.toPoint()), *chart);
+                return flawIn(window->grabWindow(), *chart);
             };
             // The last sizes are ones a tiling window manager may well give.
             for (const QSize size : {QSize(1080, 680), QSize(983, 611), QSize(1005, 702)}) {
@@ -4878,6 +4943,236 @@ private slots:
         click(left, 200, 300, Qt::RightButton);
         QCOMPARE(tool(), QString());
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+
+    void dualChartPanesShareTheirSymbol() {
+        ShownPair shown;
+        QVERIFY(shown.show());
+        FakeQuoteSource &source = shown.source;
+        ChartController &day = shown.day, &hour = *shown.hour;
+        const auto text = [](QQuickItem *pane, const char *name) { return item(pane, name)->property("text").toString(); };
+        const auto shows = [&](QQuickItem *pane, const ChartController &chart) {
+            const CandleChartItem *item = shown.chart(pane);
+            const QVariantMap last = item->inspectAt(1000);
+            return item->period() == chart.period() && last["timestamp"].toLongLong() == chart.candles().last().timestamp
+                && last["close"].toDouble() == chart.candles().last().close;
+        };
+        source.candleRequests.clear();
+        shown.backend.defaultGroup()->select("AAPL.US");
+        QCOMPARE(hour.symbol(), QString("AAPL.US"));
+        QCOMPARE(day.symbol(), QString("AAPL.US"));
+        QVERIFY(shown.loaded());
+        QVERIFY(shows(shown.left, day) && shows(shown.right, hour));
+        QVERIFY(day.candles().last().timestamp != hour.candles().last().timestamp);
+        QVERIFY(day.candles() != hour.candles());
+        QCOMPARE(text(shown.left, "watermark"), day.name() + ", Day");
+        QCOMPARE(text(shown.right, "watermark"), day.name() + ", 60m");
+        source.candleRequests.sort();
+        QCOMPARE(source.candleRequests, (QStringList{"candles:AAPL.US:3:0:1000", "candles:AAPL.US:4:0:1000"}));
+        // Pushed once for each symbol on the list, whoever shows it.
+        source.subscribed.sort();
+        QCOMPARE(source.subscribed, (QStringList{"600519.SH", "700.HK", "AAPL.US"}));
+
+        // A push moves both, and is told from the one quote.
+        QuoteSnapshot push = source.snapshot("AAPL.US");
+        push.lastPrice += 1;
+        push.highPrice = std::max(push.highPrice, push.lastPrice);
+        source.emitPush(push);
+        QTRY_VERIFY(shows(shown.left, day) && shows(shown.right, hour));
+        QCOMPARE(day.candles().last().close, push.lastPrice);
+        QCOMPARE(hour.candles().last().close, push.lastPrice);
+
+        // On the same period there is one request, and one copy of the candles.
+        source.candleRequests.clear();
+        source.historyRequests.clear();
+        for (auto *pane : {shown.left, shown.right})
+            shown.press(item(pane, "periods")->childItems().at(5));
+        QCOMPARE(day.period(), int(ChartPeriod::Week));
+        QCOMPARE(hour.period(), int(ChartPeriod::Week));
+        QVERIFY(shown.loaded());
+        // The first click loads the full series; the second hits the cache and only checks the tail.
+        QCOMPARE(source.candleRequests, (QStringList{"candles:AAPL.US:5:0:1000", "candles:AAPL.US:5:0:2"}));
+        QCOMPARE(day.candles().constData(), hour.candles().constData());
+        QVERIFY(shows(shown.left, day) && shows(shown.right, hour));
+        // Each page of older ones as well: 120, and then 119 more at a time.
+        QCOMPARE(day.candles().size(), 120 + 119 * source.historyRequests.size());
+        // Switching together on the same period coalesces into a single full request.
+        source.candleRequests.clear();
+        shown.backend.defaultGroup()->select("600519.SH");
+        QVERIFY(shown.loaded());
+        QCOMPARE(source.candleRequests, QStringList{"candles:600519.SH:5:0:1000"});
+        QCOMPARE(day.candles().constData(), hour.candles().constData());
+        QVERIFY(shows(shown.left, day) && shows(shown.right, hour));
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void dualChartPanesAreIndependent() {
+        ShownPair shown;
+        QVERIFY(shown.show());
+        ChartController &day = shown.day, &hour = *shown.hour;
+        const auto view = [&](QQuickItem *pane) {
+            const CandleChartItem *chart = shown.chart(pane);
+            return std::tuple(chart->period(), chart->barStep(), chart->rightOffset(), chart->autoScale(), chart->logScale(),
+                              chart->inspectAt(100)["timestamp"].toLongLong(), chart->inspectAt(100)["close"].toDouble());
+        };
+
+        // The view of either, by hand, at no repaint of the other.
+        for (auto *pane : {shown.left, shown.right}) {
+            auto *other = pane == shown.left ? shown.right : shown.left;
+            CandleChartItem *chart = shown.chart(pane);
+            const auto before = view(other);
+            const int painted = shown.chart(other)->paintCount();
+            const double step = chart->barStep();
+            QTest::wheelEvent(shown.window, shown.at(pane, 200, 200), QPoint(0, 240));
+            QVERIFY(chart->barStep() > step);
+            const int offset = chart->rightOffset();
+            shown.drag(shown.at(pane, 100, 200), shown.at(pane, 300, 200));
+            QVERIFY(chart->rightOffset() > offset);
+            const double axis = chart->plotGeometry()["right"].toDouble() + 20;
+            shown.drag(shown.at(pane, axis, 150), shown.at(pane, axis, 200));
+            QVERIFY(!chart->autoScale());
+            shown.press(item(pane, "paneLogScale"));
+            QVERIFY(chart->logScale());
+            QTest::qWait(100);
+            QVERIFY(view(other) == before);
+            QCOMPARE(shown.chart(other)->paintCount(), painted);
+            shown.press(item(pane, "paneLogScale"));
+            chart->resetView();
+            QTest::qWait(100);
+        }
+
+        // The period,
+        const auto hours = view(shown.right);
+        shown.press(item(shown.left, "periods")->childItems().at(5));
+        QCOMPARE(day.period(), int(ChartPeriod::Week));
+        QVERIFY(shown.loaded());
+        QVERIFY(view(shown.right) == hours);
+        QCOMPARE(hour.period(), int(ChartPeriod::Min60));
+        shown.press(item(shown.left, "periods")->childItems().at(4));
+        QVERIFY(shown.loaded());
+
+        // and the adjustment: only the right one has the prices from before the split.
+        const auto days = view(shown.left);
+        const double close = shown.chart(shown.right)->inspectAt(100)["close"].toDouble();
+        hour.setAdjustType(int(AdjustType::None));
+        QVERIFY(shown.loaded());
+        QCOMPARE(day.adjustType(), int(AdjustType::Forward));
+        QVERIFY(view(shown.left) == days);
+        QVERIFY(item(shown.right, "adjustNote")->isVisible() && !item(shown.left, "adjustNote")->isVisible());
+        for (auto *pane : {shown.right, shown.left}) {
+            QTest::mouseMove(shown.window, shown.at(pane, 100, 200));
+            const auto read = [&] { return item(pane, "readout")->property("at").toMap()["close"].toDouble(); };
+            QTRY_VERIFY(std::abs(read() - (pane == shown.right ? close * 1.25 : std::get<6>(days))) < 1e-9);
+        }
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void dualChartPanesShareTheirDrawings() {
+        ShownPair shown;
+        QVERIFY(shown.show());
+        ChartController &day = shown.day, &hour = *shown.hour;
+        auto *left = shown.left, *right = shown.right;
+        const auto ids = [](const ChartController &chart) {
+            QList<int> all;
+            for (const QVariant &each : chart.drawings())
+                all << each.toMap()["index"].toInt();
+            return all;
+        };
+        const auto price = [&] { return day.drawings().value(0).toMap()["price1"].toDouble(); };
+        const auto yOf = [&](QQuickItem *pane) { return shown.chart(pane)->mapHorizontal(price())["y"].toDouble(); };
+        // Where the first drawing of a pane is drawn, and what its axis says.
+        const auto drawnAt = [&](QQuickItem *pane) { return item(pane, "drawing0")->property("at").toMap()["y1"].toDouble(); };
+        const auto tagged = [&](QQuickItem *pane) {
+            auto *tag = item(pane, "lineTag0");
+            return tag->isVisible() && tag->property("text").toString().contains(QString::number(price(), 'f', 2));
+        };
+        const auto draw = [&](QQuickItem *pane, const char *tool, const QList<QPointF> &points) {
+            shown.window->setProperty("drawTool", tool);
+            for (const QPointF &point : points)
+                shown.click(pane, point.x(), point.y());
+        };
+
+        // A horizontal line of the left one, at a price that is in sight on both.
+        const double both = shown.chart(right)->pointAt(200, 200)["price"].toDouble();
+        draw(left, "hline", {{200, shown.chart(left)->mapHorizontal(both)["y"].toDouble()}});
+        QCOMPARE(ids(day), QList<int>{0});
+        QTRY_VERIFY(item(left, "drawing0") && item(right, "drawing0"));
+        QVERIFY(item(right, "drawing0")->isVisible());
+        QTRY_VERIFY(tagged(left) && tagged(right));
+        QCOMPARE(drawnAt(right), yOf(right));
+        // Dragged on the right one, it follows on the left.
+        const double before = price(), y = yOf(right);
+        shown.click(right, 200, y);
+        QCOMPARE(right->property("selectedDrawing").toInt(), 0);
+        shown.drag(shown.at(right, 200, y), shown.at(right, 200, y + 40));
+        QVERIFY(price() < before);
+        QVERIFY(std::abs(yOf(right) - y - 40) <= 1);
+        QTRY_VERIFY(tagged(left) && tagged(right));
+        QCOMPARE(drawnAt(left), yOf(left));
+        QCOMPARE(drawnAt(right), yOf(right));
+
+        // A trendline is only on its own.
+        draw(left, "trend", {{100, 100}, {250, 140}});
+        QCOMPARE(ids(day), (QList<int>{0, 1}));
+        QCOMPARE(ids(hour), QList<int>{0});
+        QTRY_VERIFY(item(left, "drawing1"));
+        QVERIFY(!item(right, "drawing1"));
+        draw(right, "trend", {{100, 300}, {250, 340}});
+        QCOMPARE(ids(day), (QList<int>{0, 1}));
+        QCOMPARE(ids(hour), (QList<int>{0, 2}));
+        QTRY_VERIFY(item(right, "drawing1"));
+        QCOMPARE(item(left, "drawing1")->property("kind").toString(), QString("trend"));
+        QVERIFY(item(left, "drawing1")->property("saved").toMap()["price1"] != item(right, "drawing1")->property("saved").toMap()["price1"]);
+
+        // What is picked on the left stays that, whatever comes and goes on the right.
+        shown.click(left, 175, 120);
+        const auto picked = [&] { return left->property("picked").toMap()["index"].toInt(); };
+        QCOMPARE(picked(), 1);
+        hour.addTrendLine(1, 1, 2, 2);
+        QCOMPARE(picked(), 1);
+        hour.removeDrawing(2);
+        QCOMPARE(picked(), 1);
+        QCOMPARE(ids(hour), (QList<int>{0, 3}));
+        // One before it on the same chart goes: nothing is picked rather than another.
+        hour.removeDrawing(0);
+        QCOMPARE(ids(day), QList<int>{1});
+        QCOMPARE(left->property("selectedDrawing").toInt(), -1);
+        hour.undoDrawing();
+        hour.undoDrawing();
+        QCOMPARE(ids(hour), (QList<int>{0, 2, 3}));
+
+        // Undoing on the left takes back what it drew, and nothing of the right's.
+        const QVariantList kept = hour.drawings();
+        day.undoDrawing();
+        QCOMPARE(ids(day), QList<int>{0});
+        QVERIFY(!day.canUndoDrawing()); // The right one has moved the horizontal line since.
+        QCOMPARE(hour.drawings(), kept);
+        QTRY_VERIFY(!item(left, "drawing1") && item(right, "drawing2"));
+        hour.undoDrawing();
+        QCOMPARE(ids(hour), (QList<int>{0, 2}));
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void dualChartPanesAreSharp() {
+        ShownPair shown;
+        QVERIFY(shown.show());
+        shown.window->setProperty("bare", true);
+        if (qEnvironmentVariableIsSet("QT_SCALE_FACTOR"))
+            QCOMPARE(shown.window->devicePixelRatio(), qEnvironmentVariable("QT_SCALE_FACTOR").toDouble());
+        for (const bool light : {false, true}) {
+            shown.window->setProperty("light", light);
+            for (const QSize size : {QSize(1080, 680), QSize(983, 611), QSize(1005, 702)}) {
+                shown.window->resize(size);
+                QTest::qWait(300);
+                const QImage image = shown.window->grabWindow();
+                for (auto *pane : {shown.left, shown.right}) {
+                    QCOMPARE(shown.chart(pane)->pixelRatio(), shown.window->devicePixelRatio());
+                    const QString flaw = flawIn(image, *shown.chart(pane));
+                    QVERIFY2(flaw.isEmpty(), qPrintable(QString("%1 %2 %3: %4").arg(light ? "light" : "dark").arg(size.width()).arg(pane->objectName(), flaw)));
+                }
+            }
+        }
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
     }
 
     void windowDrawsOnTheCandles() {

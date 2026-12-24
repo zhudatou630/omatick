@@ -37,7 +37,7 @@ target_link_libraries(omatick_tests PRIVATE omatick_core Qt6::Test)
 add_test(NAME omatick_tests COMMAND omatick_tests)
 set_tests_properties(omatick_tests PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 # The scale is one for the whole process, so the fractional one gets its own.
-add_test(NAME omatick_tests_scaled COMMAND omatick_tests windowChartIsSharp)
+add_test(NAME omatick_tests_scaled COMMAND omatick_tests windowChartIsSharp dualChartPanesAreSharp)
 set_tests_properties(omatick_tests_scaled PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1.6")
 
 # `cmake --install build --prefix ~/.local` puts the app in the launcher
