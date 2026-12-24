@@ -47,6 +47,8 @@ class CandleChartItem : public QQuickPaintedItem {
     Q_PROPERTY(QColor downColor READ downColor WRITE setDownColor NOTIFY downColorChanged)
     // Without the volume the prices take its room.
     Q_PROPERTY(bool showVolume READ showVolume WRITE setShowVolume NOTIFY showVolumeChanged)
+    // Only the line across the candles; its price stays on the axis.
+    Q_PROPERTY(bool showLastPriceLine READ showLastPriceLine WRITE setShowLastPriceLine NOTIFY showLastPriceLineChanged)
     // Outlines a rising candle instead of filling it.
     Q_PROPERTY(bool hollowRises READ hollowRises WRITE setHollowRises NOTIFY hollowRisesChanged)
     Q_PROPERTY(QColor accentColor READ accentColor WRITE setAccentColor NOTIFY accentColorChanged)
@@ -170,6 +172,7 @@ public:
     QColor upColor() const { return m_upColor; }
     QColor downColor() const { return m_downColor; }
     bool showVolume() const { return m_showVolume; }
+    bool showLastPriceLine() const { return m_showLastPriceLine; }
     bool hollowRises() const { return m_hollowRises; }
     QColor accentColor() const { return m_accentColor; }
     QColor accentForegroundColor() const { return m_accentForegroundColor; }
@@ -196,6 +199,7 @@ public:
     void setUpColor(const QColor &color) { assign(m_upColor, color, &CandleChartItem::upColorChanged); }
     void setDownColor(const QColor &color) { assign(m_downColor, color, &CandleChartItem::downColorChanged); }
     void setShowVolume(bool show);
+    void setShowLastPriceLine(bool show) { assign(m_showLastPriceLine, show, &CandleChartItem::showLastPriceLineChanged); }
     void setHollowRises(bool hollow) { assign(m_hollowRises, hollow, &CandleChartItem::hollowRisesChanged); }
     void setAccentColor(const QColor &color) { assign(m_accentColor, color, &CandleChartItem::accentColorChanged); }
     void setAccentForegroundColor(const QColor &color) { assign(m_accentForegroundColor, color, &CandleChartItem::accentForegroundColorChanged); }
@@ -221,6 +225,7 @@ signals:
     void upColorChanged();
     void downColorChanged();
     void showVolumeChanged();
+    void showLastPriceLineChanged();
     void hollowRisesChanged();
     void accentColorChanged();
     void accentForegroundColorChanged();
@@ -333,6 +338,7 @@ private:
     QColor m_upColor{"#B5B5B5"};
     QColor m_downColor{"#28579C"};
     bool m_showVolume = true;
+    bool m_showLastPriceLine = true;
     bool m_hollowRises = false;
     QColor m_accentColor{"#FFD60A"};
     QColor m_accentForegroundColor{"#000000"};

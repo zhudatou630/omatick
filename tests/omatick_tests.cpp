@@ -36,6 +36,10 @@ using namespace omatick;
 
 namespace {
 
+// Before the application, whichever way the tests are run: the desktop's input
+// method would take their windows' focus for real, and clear what is being typed.
+const bool noInputMethod = qunsetenv("QT_IM_MODULES") && qputenv("QT_IM_MODULE", "none");
+
 QByteArray read(const QString &path) {
     QFile file(path);
     return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
@@ -1061,7 +1065,7 @@ private slots:
             QCOMPARE(backend.appearanceMode(), 2);
         }
         QCOMPARE(QJsonDocument::fromJson(read(path)).object(),
-                 (QJsonObject{{"other", true}, {"appearanceMode", 2}, {"showOhlc", true}, {"showVolume", true}, {"showCrosshair", true}, {"showWatermark", false}, {"adjustType", "forward"}}));
+                 (QJsonObject{{"other", true}, {"appearanceMode", 2}, {"showOhlc", true}, {"showVolume", true}, {"showCrosshair", true}, {"showWatermark", false}, {"showLastPriceLine", true}, {"showDrawingTools", true}, {"drawingMagnet", false}, {"adjustType", "forward"}}));
         QCOMPARE(Backend(nullptr, dir.path()).appearanceMode(), 2);
         for (const char *broken : {"nonsense", "{\"appearanceMode\": 7}", "[1]"}) {
             QVERIFY(write(path, broken));
@@ -1087,9 +1091,9 @@ private slots:
             backend.addTrendLine(200, 2.5, 100, 1.5); // Later end first.
             backend.addHorizontalLine(410.5);
             QCOMPARE(changes.size(), 2);
-            QCOMPARE(line(backend, 0), (QVariantMap{{"index", 0}, {"horizontal", false}, {"period", 4}, {"price1", 1.5},
+            QCOMPARE(line(backend, 0), (QVariantMap{{"index", 0}, {"kind", "trend"}, {"period", 4}, {"price1", 1.5},
                                                     {"time1", 100LL}, {"price2", 2.5}, {"time2", 200LL},
-                                                    {"rect", false}, {"extendRight", false}}));
+                                                    {"offset", 0.0}, {"extendRight", false}}));
 
             // A trendline is its own period's; a horizontal line is on them all,
             // and is still known by its place among all of the symbol's.
@@ -1174,6 +1178,29 @@ private slots:
         QVERIFY(!backend.showCrosshair() && backend.showWatermark());
     }
 
+    void lastPriceLineCanBeLeftOut() {
+        QTemporaryDir dir;
+        {
+            Backend backend(nullptr, dir.path());
+            QVERIFY(backend.showLastPriceLine());
+            backend.toggleShowLastPriceLine();
+        }
+        QVERIFY(!Backend(nullptr, dir.path()).showLastPriceLine());
+
+        CandleChartItem chart;
+        chart.setSize({1000, 500});
+        chart.setPeriod(4);
+        chart.setCandles(dailyBars(200));
+        const QImage with = render(chart);
+        chart.setShowLastPriceLine(false);
+        const QImage without = render(chart);
+        // Gone from the candles, while the axis still has its price.
+        const QRect plot(0, 0, int(chart.plotGeometry()["right"].toDouble()), 500);
+        const QRect axis(plot.width(), 0, 1000 - plot.width(), 500);
+        QVERIFY(with.copy(plot) != without.copy(plot));
+        QCOMPARE(with.copy(axis), without.copy(axis));
+    }
+
     void drawingKindsAreKept() {
         QTemporaryDir dir;
         const QString path = dir.filePath("drawings.json");
@@ -1185,7 +1212,7 @@ private slots:
             QStringList all;
             for (const QVariant &each : backend.currentDrawings()) {
                 const QVariantMap drawing = each.toMap();
-                all << (drawing["horizontal"].toBool() ? "h" : drawing["rect"].toBool() ? "r" : "t") + QString(drawing["extendRight"].toBool() ? ">" : "");
+                all << drawing["kind"].toString().first(1) + QString(drawing["extendRight"].toBool() ? ">" : "");
             }
             return all;
         };
@@ -1195,26 +1222,26 @@ private slots:
             QCOMPARE(kinds(backend), (QStringList{"t>", "h", "r", "h"}));
             backend.addTrendLine(1, 1, 2, 2);
             backend.addTrendLine(1, 1, 2, 2, true);
-            backend.addRectDrawing(20, 5, 10, 6);
+            backend.addShape("rect", 20, 5, 10, 6);
             QCOMPARE(kinds(backend), (QStringList{"t>", "h", "r", "h", "t", "t>", "r"}));
 
             QSignalSpy changes(&backend, &Backend::drawingsChanged);
             backend.updateTrendLine(2, 3, 3, 4, 4); // Each is only changed as what it is.
             backend.updateHorizontalLine(2, 3);
-            backend.updateRectDrawing(0, 3, 3, 4, 4);
-            backend.updateRectDrawing(1, 3, 3, 4, 4);
+            backend.updateShape(0, "rect", 3, 3, 4, 4);
+            backend.updateShape(1, "rect", 3, 3, 4, 4);
             backend.toggleDrawingExtend(1);
             backend.toggleDrawingExtend(2);
             backend.toggleDrawingExtend(-1);
             backend.toggleDrawingExtend(7);
-            backend.addRectDrawing(5, 1, 5, 2);
-            backend.addRectDrawing(5, 1, 6, 1); // No height.
-            backend.updateRectDrawing(2, 5, 1, 6, 1);
+            backend.addShape("rect", 5, 1, 5, 2);
+            backend.addShape("rect", 5, 1, 6, 1); // No height.
+            backend.updateShape(2, "rect", 5, 1, 6, 1);
             QCOMPARE(changes.size(), 0);
             QVERIFY(backend.canUndoDrawing());
 
             backend.updateTrendLine(0, 3, 4, 4, 4); // A line may well be level.
-            backend.updateRectDrawing(6, 40, 1, 30, 2);
+            backend.updateShape(6, "rect", 40, 1, 30, 2);
             backend.toggleDrawingExtend(4);
             backend.toggleDrawingExtend(5);
             QCOMPARE(changes.size(), 4);
@@ -1227,6 +1254,54 @@ private slots:
         QCOMPARE(rect["price1"].toDouble(), 2.0);
     }
 
+    void otherShapesAreKept() {
+        QTemporaryDir dir;
+        const auto kinds = [](const Backend &backend) {
+            QStringList all;
+            for (const QVariant &each : backend.currentDrawings())
+                all << each.toMap()["kind"].toString();
+            return all;
+        };
+        QVariantList saved;
+        {
+            Backend backend(nullptr, dir.path());
+            backend.setChartPeriod(4);
+            backend.addShape("vline", 7, 5, 9, 6);
+            backend.addShape("channel", 20, 5, 10, 6, -2);
+            backend.addShape("fib", 10, 5, 20, 6, 3, true);
+            backend.addHorizontalLine(4);
+            QSignalSpy changes(&backend, &Backend::drawingsChanged);
+            backend.addShape("channel", 10, 5, 20, 6); // No height,
+            backend.addShape("fib", 10, 5, 20, 5);
+            backend.addShape("circle", 10, 5, 20, 6); // or not known.
+            backend.updateShape(1, "fib", 10, 5, 20, 6);
+            backend.toggleDrawingExtend(0);
+            QCOMPARE(changes.size(), 0);
+            backend.toggleDrawingExtend(1);
+            backend.updateShape(1, "channel", 10, 6, 20, 5, 3);
+            saved = backend.currentDrawings();
+            QCOMPARE(saved[0].toMap()["time2"].toLongLong(), 7);
+            QCOMPARE(saved[1].toMap()["offset"].toDouble(), 3.0);
+            QVERIFY(saved[1].toMap()["extendRight"].toBool() && saved[2].toMap()["extendRight"].toBool());
+            QCOMPARE(saved[2].toMap()["offset"].toDouble(), 0.0);
+        }
+        Backend backend(nullptr, dir.path());
+        backend.setChartPeriod(4);
+        QCOMPARE(backend.currentDrawings(), saved);
+
+        // Clearing takes what is on this chart, the horizontal line with it, in one step.
+        backend.setChartPeriod(5);
+        backend.addShape("rect", 1, 1, 2, 2);
+        backend.setChartPeriod(4);
+        backend.clearDrawings();
+        QVERIFY(backend.currentDrawings().isEmpty());
+        backend.undoDrawing();
+        QCOMPARE(kinds(backend), (QStringList{"vline", "channel", "fib", "hline"}));
+        backend.clearDrawings();
+        backend.setChartPeriod(5);
+        QCOMPARE(kinds(backend), QStringList{"rect"});
+    }
+
     void drawingsAreUndone() {
         QTemporaryDir dir;
         Backend backend(nullptr, dir.path());
@@ -1237,11 +1312,11 @@ private slots:
         const QList<std::function<void()>> steps{
             [&] { backend.addHorizontalLine(5); },
             [&] { backend.addTrendLine(1, 1, 2, 2); },
-            [&] { backend.addRectDrawing(1, 1, 2, 2); },
+            [&] { backend.addShape("rect", 1, 1, 2, 2); },
             [&] { backend.toggleDrawingExtend(1); },
             [&] { backend.updateHorizontalLine(0, 6); },
             [&] { backend.updateTrendLine(1, 1, 3, 2, 4); },
-            [&] { backend.updateRectDrawing(2, 1, 3, 2, 4); },
+            [&] { backend.updateShape(2, "rect", 1, 3, 2, 4); },
             [&] { backend.removeDrawing(1); },
         };
         for (const auto &step : steps) {
@@ -4342,8 +4417,7 @@ private slots:
         QCOMPARE(selected(), -1); // It ends where it was drawn to,
         click(400, middle);
         QCOMPARE(selected(), 1);
-        QVERIFY(!item(root, "trendPick")->isVisible());
-        auto *ray = item(root, "rayPick");
+        auto *ray = item(root, "extendPick");
         QTest::qWait(50); // Until it is in its place.
         QTest::mouseClick(window, Qt::LeftButton, {}, ray->mapToScene(QPointF(4, 4)).toPoint(), 500);
         QVERIFY(line(1)["extendRight"].toBool());
@@ -4509,7 +4583,7 @@ private slots:
             }
         };
         check(content);
-        QCOMPARE(rows, 27);
+        QCOMPARE(rows, 30);
         QTest::keyClick(window, '?');
         QTRY_VERIFY(!help->property("visible").toBool());
 
@@ -5309,7 +5383,7 @@ private slots:
         const QPointF middle((start["x1"].toDouble() + start["x2"].toDouble()) / 2, (start["y1"].toDouble() + start["y2"].toDouble()) / 2);
         shown.click(middle.x(), middle.y());
         QCOMPARE(shown.selected(), 0);
-        QVERIFY(shown.visible("timeSpan") && shown.visible("rayPick"));
+        QVERIFY(shown.visible("timeSpan") && shown.visible("extendPick"));
         shown.drag(middle, middle + QPointF(80, 40));
         QVERIFY(near(placed(0)["x1"], start["x1"].toDouble() + 80) && near(placed(0)["x2"], start["x2"].toDouble() + 80));
         QVERIFY(near(placed(0)["y1"], start["y1"].toDouble() + 40) && near(placed(0)["y2"], start["y2"].toDouble() + 40));
@@ -5328,7 +5402,7 @@ private slots:
         QVERIFY(!shown.visible("snapRing"));
         QCOMPARE(count(), 1);
         // and with Ctrl its body leaves a copy, once let go.
-        shown.press("rayPick");
+        shown.press("extendPick");
         const auto kept = shown.drawing(0);
         const auto from = placed(0);
         const QPointF body((from["x1"].toDouble() + from["x2"].toDouble()) / 2, (from["y1"].toDouble() + from["y2"].toDouble()) / 2);
@@ -5390,7 +5464,7 @@ private slots:
         shown.click(500, 300);
         shown.click(300, 150);
         QCOMPARE(count(), 1);
-        QVERIFY(shown.drawing(0)["rect"].toBool());
+        QCOMPARE(shown.drawing(0)["kind"].toString(), QString("rect"));
         QTRY_VERIFY(shown.part("drawing0"));
         shown.click(400, 225);
         QCOMPARE(shown.selected(), -1);
@@ -5401,14 +5475,14 @@ private slots:
             QCOMPARE(shown.selected(), -1);
         }
         shown.click(400, 150);
-        QVERIFY(!shown.visible("rayPick") && shown.visible("deletePick"));
+        QVERIFY(!shown.visible("extendPick") && shown.visible("deletePick"));
         const auto box = placed(0);
         shown.drag({400, 150}, {440, 170});
         QVERIFY(near(placed(0)["x1"], box["x1"].toDouble() + 40) && near(placed(0)["y2"], box["y2"].toDouble() + 20));
         QVERIFY(near(placed(0)["x2"], box["x2"].toDouble() + 40) && near(placed(0)["y1"], box["y1"].toDouble() + 20));
         shown.drag({440, 170}, {440, 100}, Qt::ControlModifier);
         QTRY_COMPARE(count(), 2);
-        QVERIFY(shown.drawing(1)["rect"].toBool());
+        QCOMPARE(shown.drawing(1)["kind"].toString(), QString("rect"));
         QTest::qWait(200);
         QCOMPARE(chart->paintCount(), painted); // All of that beside the chart.
         QTRY_VERIFY(shown.part("drawing1"));
@@ -5437,6 +5511,127 @@ private slots:
         chart->scalePriceAxis(-200);
         chart->pan(0, -400);
         QTRY_VERIFY(!shown.visible("lineTag2"));
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowDrawsFromTheRail() {
+        Shown shown;
+        QVERIFY(shown.show());
+        CandleChartItem *chart = shown.chart;
+        Backend &backend = shown.backend;
+        const auto count = [&] { return backend.currentDrawings().size(); };
+        const auto tool = [&] { return shown.window->property("drawTool").toString(); };
+        const auto priceAt = [&](double x, double y) { return chart->pointAt(x, y)["price"].toDouble(); };
+        QVERIFY(shown.visible("toolRail"));
+        shown.move(300, 300);
+        QTest::qWait(200);
+        const int painted = chart->paintCount();
+
+        // A vertical line, which says its time on the axis and only moves sideways.
+        shown.press("vlinePick");
+        QCOMPARE(tool(), QString("vline"));
+        shown.click(200, 200);
+        QCOMPARE(tool(), QString());
+        QCOMPARE(count(), 1);
+        QCOMPARE(shown.drawing(0)["time1"].toLongLong(), chart->pointAt(200, 200)["timestamp"].toLongLong());
+        QTRY_VERIFY(shown.visible("timeTag0"));
+        QCOMPARE(shown.text("timeTag0"), chart->pointAt(200, 200)["timeText"].toString());
+        QVERIFY(!shown.visible("lineTag0"));
+        const auto upright = shown.drawing(0);
+        shown.click(chart->pointAt(200, 0)["snapX"].toDouble() + 2, 350);
+        QCOMPARE(shown.selected(), 0);
+        QVERIFY(shown.visible("deletePick") && !shown.visible("extendPick"));
+        shown.drag({200, 350}, {280, 250});
+        QVERIFY(std::abs(chart->mapRange(shown.drawing(0)["time1"].toLongLong(), 1, upright["time1"].toLongLong(), 1)["bars"].toInt() - 10) <= 1);
+        QCOMPARE(shown.drawing(0)["price1"], upright["price1"]);
+
+        // A channel: the ends of one line, and then how far off the other is.
+        shown.press("channelPick");
+        shown.click(320, 300);
+        shown.click(480, 260);
+        QCOMPARE(count(), 1);
+        shown.move(400, 200);
+        QVERIFY(shown.visible("preview"));
+        shown.click(400, 200);
+        QCOMPARE(count(), 2);
+        const auto near = [](double a, double b) { return std::abs(a - b) < 0.02 * std::abs(b); };
+        QCOMPARE(shown.drawing(1)["kind"].toString(), QString("channel"));
+        QVERIFY2(near(shown.drawing(1)["offset"].toDouble(), priceAt(0, 200) - priceAt(0, 280)), qPrintable(shown.drawing(1)["offset"].toString()));
+        // Held by either line but not in between, and widened by the handle on the other one.
+        QTRY_VERIFY(shown.part("drawing1"));
+        shown.click(400, 240);
+        QCOMPARE(shown.selected(), -1);
+        shown.click(360, 290);
+        QCOMPARE(shown.selected(), 1);
+        shown.click(400, 240);
+        shown.click(360, 210);
+        QCOMPARE(shown.selected(), 1);
+        QVERIFY(shown.visible("extendPick"));
+        const auto narrow = shown.drawing(1);
+        shown.drag({400, 200}, {400, 160});
+        QVERIFY2(near(shown.drawing(1)["offset"].toDouble(), priceAt(0, 160) - priceAt(0, 280)), qPrintable(shown.drawing(1)["offset"].toString()));
+        QCOMPARE(shown.drawing(1)["price1"], narrow["price1"]);
+        QCOMPARE(shown.drawing(1)["time2"], narrow["time2"]);
+
+        // A retracement goes on to the right, and a ray is a trendline that does.
+        shown.key(Qt::Key_F, Qt::AltModifier);
+        shown.click(520, 380);
+        shown.click(620, 180);
+        QCOMPARE(shown.drawing(2)["kind"].toString(), QString("fib"));
+        QVERIFY(shown.drawing(2)["extendRight"].toBool());
+        QTRY_VERIFY(shown.part("drawing2"));
+        shown.click(700, 280); // Half way.
+        QCOMPARE(shown.selected(), 2);
+        shown.press("rayPick");
+        shown.click(100, 100);
+        shown.click(180, 60);
+        QCOMPARE(shown.drawing(3)["kind"].toString(), QString("trend"));
+        QVERIFY(shown.drawing(3)["extendRight"].toBool());
+
+        // Hidden ones can't be picked, until one is drawn again.
+        shown.press("hidePick");
+        QVERIFY(!shown.visible("drawing2") && !shown.visible("timeTag0"));
+        shown.click(700, 280);
+        QCOMPARE(shown.selected(), -1);
+        // The tool stays when it is told to.
+        shown.press("stayPick");
+        shown.press("hlinePick");
+        QVERIFY(shown.visible("drawing2"));
+        shown.click(300, 100);
+        shown.click(300, 130);
+        QCOMPARE(count(), 6);
+        QCOMPARE(tool(), QString("hline"));
+        shown.key(Qt::Key_Escape);
+        QCOMPARE(tool(), QString());
+        shown.press("stayPick");
+
+        // With the magnet it takes Ctrl not to snap.
+        const auto bar = chart->inspectAt(240);
+        const double high = bar["high"].toDouble();
+        const double y = chart->mapHorizontal(high)["y"].toDouble() - 5;
+        shown.press("magnetPick");
+        QVERIFY(backend.drawingMagnet());
+        for (const auto modifiers : {Qt::NoModifier, Qt::ControlModifier}) {
+            shown.key(Qt::Key_H, Qt::AltModifier);
+            shown.click(240, y, modifiers);
+            QCOMPARE(backend.currentDrawings().last().toMap()["price1"].toDouble() == high, modifiers == Qt::NoModifier);
+        }
+        QTest::qWait(200);
+        QCOMPARE(chart->paintCount(), painted); // All of that beside the chart.
+
+        shown.press("clearPick");
+        QCOMPARE(count(), 0);
+        shown.key(Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(count(), 8);
+
+        // There but off beside the day's chart, and gone when it isn't wanted.
+        const double left = chart->mapToScene(QPointF(0, 0)).x();
+        shown.key(Qt::Key_1, Qt::AltModifier);
+        QVERIFY(shown.visible("toolRail") && !shown.part("toolRail")->isEnabled());
+        QCOMPARE(chart->mapToScene(QPointF(0, 0)).x(), left);
+        shown.key(Qt::Key_BracketRight);
+        QVERIFY(!shown.visible("toolRail"));
+        QTRY_VERIFY(chart->mapToScene(QPointF(0, 0)).x() < left);
         QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
     }
 
@@ -5565,6 +5760,12 @@ private slots:
         QVERIFY(!backend.showOhlc() && !shown.visible("readout"));
         shown.key(Qt::Key_O, Qt::AltModifier);
 
+        QVERIFY(chosen("lastPriceLineMenuItem"));
+        QVERIFY(pick("lastPriceLineMenuItem"));
+        QVERIFY(!chart->showLastPriceLine() && !chosen("lastPriceLineMenuItem"));
+        QVERIFY(pick("lastPriceLineMenuItem"));
+        QVERIFY(chart->showLastPriceLine());
+
         // Without the crosshair the candle under the pointer is still read, and
         // drawing has it all the same.
         QVERIFY(chosen("crosshairMenuItem") && !chosen("watermarkMenuItem"));
@@ -5603,7 +5804,7 @@ private slots:
         // Of the day's chart only some make sense.
         shown.key(Qt::Key_1, Qt::AltModifier);
         QVERIFY(open());
-        for (const char *name : {"adjustForwardItem", "adjustNoneItem", "logMenuItem", "autoScaleMenuItem", "resetViewMenuItem"})
+        for (const char *name : {"adjustForwardItem", "adjustNoneItem", "logMenuItem", "lastPriceLineMenuItem", "autoScaleMenuItem", "resetViewMenuItem"})
             QVERIFY2(!entry(name)->isEnabled(), name);
         QVERIFY(entry("volumeMenuItem")->isEnabled() && entry("ohlcMenuItem")->isEnabled());
         QVERIFY(entry("crosshairMenuItem")->isEnabled() && entry("watermarkMenuItem")->isEnabled());

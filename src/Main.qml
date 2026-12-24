@@ -48,9 +48,23 @@ ApplicationWindow {
 
     readonly property var periods: [qsTr("Intraday"), "5m", "15m", "60m", qsTr("Day"), qsTr("Week"), qsTr("Month")]
 
-    // Drawing on the candles: "hline", "trend", "rect", or "" for just looking.
+    // Drawing on the candles: one of these tools, or "" for just looking.
+    readonly property var tools: [
+        { tool: "trend", name: qsTr("Trendline"), keys: "Alt+T", icon: "M5.2 12.8L12.8 5.2M2 14A2 2 0 1 0 6 14A2 2 0 1 0 2 14M12 4A2 2 0 1 0 16 4A2 2 0 1 0 12 4" },
+        { tool: "ray", name: qsTr("Ray"), keys: "", icon: "M5.2 12.8L16.5 1.5M2 14A2 2 0 1 0 6 14A2 2 0 1 0 2 14" },
+        { tool: "hline", name: qsTr("Horizontal line"), keys: "Alt+H", icon: "M1 9H7M11 9H17M7 9A2 2 0 1 0 11 9A2 2 0 1 0 7 9" },
+        { tool: "vline", name: qsTr("Vertical line"), keys: "", icon: "M9 1V7M9 11V17M7 9A2 2 0 1 0 11 9A2 2 0 1 0 7 9" },
+        { tool: "channel", name: qsTr("Parallel channel"), keys: "Alt+C", icon: "M2 10L12 2M6 16L16 8", apart: true },
+        { tool: "rect", name: qsTr("Rectangle"), keys: "Alt+B", icon: "M3 4.5H15V13.5H3Z" },
+        { tool: "fib", name: qsTr("Fibonacci retracement"), keys: "Alt+F", icon: "M2 3H16M2 8H16M2 11H16M2 15H16" }
+    ]
     property string drawTool: ""
-    property var drawAnchor: null // The first point of a new trendline or rectangle.
+    property var drawAnchor: null // The first point of what takes more than one,
+    property var drawEnd: null // and the second of a channel.
+    property bool keepTool: false
+    property bool hideDrawings: false
+    // Ctrl is for the opposite of what the magnet is set to.
+    function snaps(modifiers) { return ((modifiers & Qt.ControlModifier) !== 0) !== backend.drawingMagnet }
     property int selectedDrawing: -1 // The index the backend gives it.
     readonly property var picked: backend.currentDrawings.find(d => d.index === selectedDrawing) ?? null
     // The selected drawing as it is being dragged, or the copy a drag makes of
@@ -62,12 +76,14 @@ ApplicationWindow {
         dragged = null // First, or the drag would be saved as it ends.
         drawTool = ""
         drawAnchor = null
+        drawEnd = null
         selectedDrawing = -1
     }
     function pickTool(tool) {
         const next = drawTool === tool ? "" : tool
         cancelDrawing()
         measured = null
+        hideDrawings = false
         drawTool = next
     }
     function deleteDrawing() {
@@ -141,6 +157,7 @@ ApplicationWindow {
     Shortcut { sequence: "Alt+Down"; enabled: !win.busy; onActivated: win.move(1) }
     Shortcut { sequence: "Alt+Backspace"; autoRepeat: false; enabled: !win.busy; onActivated: backend.removeSymbol(backend.selectedSymbol) }
     Shortcut { sequence: "["; enabled: !win.busy; onActivated: win.sidebar = !win.sidebar }
+    Shortcut { sequence: "]"; enabled: !win.busy; onActivated: backend.toggleShowDrawingTools() }
     Shortcut { sequence: "Alt+1"; enabled: !win.busy; onActivated: backend.setChartPeriod(0) }
     Shortcut { sequence: "Alt+2"; enabled: !win.busy; onActivated: backend.setChartPeriod(1) }
     Shortcut { sequence: "Alt+3"; enabled: !win.busy; onActivated: backend.setChartPeriod(2) }
@@ -159,6 +176,8 @@ ApplicationWindow {
     Shortcut { sequence: "Alt+H"; enabled: win.charting; onActivated: win.pickTool("hline") }
     Shortcut { sequence: "Alt+T"; enabled: win.charting; onActivated: win.pickTool("trend") }
     Shortcut { sequence: "Alt+B"; enabled: win.charting; onActivated: win.pickTool("rect") }
+    Shortcut { sequence: "Alt+C"; enabled: win.charting; onActivated: win.pickTool("channel") }
+    Shortcut { sequence: "Alt+F"; enabled: win.charting; onActivated: win.pickTool("fib") }
     Shortcut {
         sequence: "Esc"
         enabled: !win.busy && (win.measured !== null || win.drawTool !== "" || win.selectedDrawing >= 0)
@@ -242,20 +261,70 @@ ApplicationWindow {
         }
     }
 
-    // A drawing, or one in the making: a line, or a rectangle between the corners.
+    // A drawing, or one in the making, at what overlay.place() answers.
     component Shape: Item {
         id: shape
         required property var at
-        property bool rect: false
-        property bool horizontal: false
         property color tone: win.accentInk
+        readonly property string kind: at.valid ? at.kind : ""
         Stroke {
-            at: shape.rect ? { valid: false } : shape.at
+            at: ["hline", "trend", "channel"].includes(shape.kind) ? shape.at : { valid: false }
             color: shape.tone
-            height: shape.horizontal ? 1 / chart.pixelRatio : 1 // qmllint disable unresolved-type
+            height: shape.kind === "hline" ? 1 / chart.pixelRatio : 1 // qmllint disable unresolved-type
         }
         Rectangle {
-            visible: shape.rect && shape.at.valid
+            visible: shape.kind === "vline"
+            x: visible ? Math.floor(shape.at.x1 * chart.pixelRatio) / chart.pixelRatio : 0 // qmllint disable unresolved-type
+            width: 1 / chart.pixelRatio // qmllint disable unresolved-type
+            height: overlay.plot.height
+            color: shape.tone
+        }
+        Loader {
+            active: shape.kind === "channel"
+            sourceComponent: Item {
+                readonly property var at: shape.kind === "channel" ? shape.at : { x1: 0, y1: 0, endX: 0, endY: 0, other: { valid: false, y1: 0, endY: 0 } }
+                Shapes.Shape {
+                    Shapes.ShapePath {
+                        strokeColor: "transparent"
+                        fillColor: Qt.alpha(shape.tone, 0.08)
+                        startX: at.x1
+                        startY: at.y1
+                        PathLine { x: at.endX; y: at.endY }
+                        PathLine { x: at.endX; y: at.other.endY }
+                        PathLine { x: at.x1; y: at.other.y1 }
+                    }
+                }
+                Stroke { at: parent.at.other; color: shape.tone }
+            }
+        }
+        Loader {
+            active: shape.kind === "fib"
+            sourceComponent: Item {
+                Stroke { at: shape.at; color: Qt.alpha(shape.tone, shape.tone.a * 0.4) }
+                Repeater {
+                    model: 7
+                    delegate: Rectangle {
+                        required property int index
+                        readonly property var level: shape.at.levels?.[index] ?? { ratio: 0, price: 0, y: 0, named: false }
+                        x: shape.at.x1 ?? 0
+                        y: Math.floor(level.y * chart.pixelRatio) / chart.pixelRatio // qmllint disable unresolved-type
+                        width: Math.max(0, (shape.at.reach ?? 0) - x)
+                        height: 1 / chart.pixelRatio // qmllint disable unresolved-type
+                        color: shape.tone
+                        Label {
+                            visible: parent.level.named
+                            anchors { right: parent.right; bottom: parent.top; rightMargin: 4 }
+                            text: parent.level.ratio + "  " + win.number(parent.level.price, chart.priceDecimals) // qmllint disable unresolved-type
+                            color: shape.tone
+                            font.pixelSize: theme.textSize - 2
+                            font.features: ({ "tnum": 1 })
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            visible: shape.kind === "rect"
             x: visible ? Math.min(shape.at.x1, shape.at.x2) : 0
             y: visible ? Math.min(shape.at.y1, shape.at.y2) : 0
             width: visible ? Math.abs(shape.at.x2 - shape.at.x1) : 0
@@ -433,6 +502,32 @@ ApplicationWindow {
                 color: win.line
             }
 
+            ToolRail {
+                objectName: "toolRail"
+                visible: backend.showDrawingTools
+                // It stays for the day's chart, or that would jump sideways.
+                enabled: backend.chartPeriod > 0
+                Layout.preferredWidth: implicitWidth
+                Layout.fillHeight: true
+                rightToLeft: win.rightToLeft
+                ink: win.ink
+                faint: win.faint
+                paper: win.paper
+                line: win.line
+                accentInk: win.accentInk
+                tools: win.tools
+                tool: win.drawTool
+                magnet: backend.drawingMagnet
+                staying: win.keepTool
+                hiding: win.hideDrawings
+                clearable: backend.currentDrawings.length > 0
+                onPicked: tool => win.pickTool(tool)
+                onMagnetToggled: backend.toggleDrawingMagnet()
+                onStayingToggled: win.keepTool = !win.keepTool
+                onHidingToggled: { win.cancelDrawing(); win.hideDrawings = !win.hideDrawings }
+                onCleared: { win.cancelDrawing(); backend.clearDrawings() }
+            }
+
             // The selected security.
             ColumnLayout {
                 id: detail
@@ -563,48 +658,21 @@ ApplicationWindow {
                         }
                     }
                     Item { Layout.fillWidth: true }
-                    // What goes on the candles, or what can be done with the
-                    // selected drawing.
+                    // What can be done with the selected drawing, and the indicators.
                     Row {
+                        layoutDirection: Qt.RightToLeft
                         objectName: "tools"
                         visible: backend.chartPeriod > 0
                         spacing: 10
 
                         Pick {
                             objectName: "indicatorsPick"
-                            visible: win.picked === null
                             text: "fx"
                             Accessible.name: qsTr("Indicators")
                             chosen: backend.indicators.anyEnabled || indicatorsPopup.visible
                             onPicked: indicatorsPopup.open()
                             HoverHandler { id: indicatorsHover }
                             Tip { visible: indicatorsHover.hovered; text: qsTr("Indicators") + "  Alt+I" }
-                        }
-                        Repeater {
-                            model: [{ tool: "hline", sign: "─", name: qsTr("Horizontal line"), keys: "Alt+H" },
-                                    { tool: "trend", sign: "╱", name: qsTr("Trendline"), keys: "Alt+T" },
-                                    { tool: "rect", sign: "□", name: qsTr("Rectangle"), keys: "Alt+B" }]
-                            delegate: Pick {
-                                id: toolPick
-                                required property var modelData
-                                objectName: modelData.tool + "Pick"
-                                visible: win.picked === null
-                                text: modelData.sign
-                                Accessible.name: modelData.name
-                                chosen: win.drawTool === modelData.tool
-                                onPicked: win.pickTool(modelData.tool)
-                                HoverHandler { id: toolHover }
-                                Tip { visible: toolHover.hovered; text: toolPick.modelData.name + "  " + toolPick.modelData.keys }
-                            }
-                        }
-                        Pick {
-                            objectName: "rayPick"
-                            visible: win.picked !== null && !win.picked.horizontal && !win.picked.rect
-                            text: qsTr("Ray")
-                            chosen: win.picked?.extendRight ?? false
-                            onPicked: backend.toggleDrawingExtend(win.selectedDrawing)
-                            HoverHandler { id: rayHover }
-                            Tip { visible: rayHover.hovered; text: qsTr("Extend the trendline to the right") }
                         }
                         Pick {
                             objectName: "deletePick"
@@ -615,6 +683,15 @@ ApplicationWindow {
                             onPicked: win.deleteDrawing()
                             HoverHandler { id: deleteHover }
                             Tip { visible: deleteHover.hovered; text: qsTr("Delete selected drawing") + "  Delete" }
+                        }
+                        Pick {
+                            objectName: "extendPick"
+                            visible: ["trend", "channel", "fib"].includes(win.picked?.kind)
+                            text: qsTr("Extend")
+                            chosen: win.picked?.extendRight ?? false
+                            onPicked: backend.toggleDrawingExtend(win.selectedDrawing)
+                            HoverHandler { id: rayHover }
+                            Tip { visible: rayHover.hovered; text: qsTr("Go on to the right edge") }
                         }
                     }
                 }
@@ -720,7 +797,7 @@ ApplicationWindow {
                     // put a point: with Ctrl on the candle's nearest price.
                     readonly property var aim: {
                         void chart.layoutRevision
-                        return over ? chart.pointAt(at.x, at.y, win.drawTool !== "" && (hover.point.modifiers & Qt.ControlModifier) !== 0) : { valid: false }
+                        return over ? chart.pointAt(at.x, at.y, win.drawTool !== "" && win.snaps(hover.point.modifiers)) : { valid: false }
                     }
                     // Of the drags only a pan keeps the crosshair, and drawing always has it.
                     readonly property bool aiming: (still || drag.active) && over && (backend.showCrosshair || win.drawTool !== "") && (aim.inPlot ?? false)
@@ -748,6 +825,7 @@ ApplicationWindow {
                         backend: win.source
                         logScale: win.logScale
                         showVolume: backend.showVolume
+                        showLastPriceLine: backend.showLastPriceLine
                         backgroundColor: win.paper
                         foregroundColor: win.ink
                         mutedColor: win.faint
@@ -866,15 +944,27 @@ ApplicationWindow {
                             return chart.plotGeometry()
                         }
                         readonly property var aim: chartArea.aim
-                        // From the first point to the pointer.
-                        readonly property var stretch: {
+                        // What a click at the pointer would make, or null.
+                        readonly property var sketch: {
+                            const kind = win.drawTool
                             const from = win.drawAnchor
-                            return from && aim.valid ? range({ time1: from.timestamp, price1: from.price, time2: aim.timestamp, price2: aim.price }) : { valid: false }
+                            if (kind === "" || !aim.valid)
+                                return null
+                            if (!from)
+                                return chartArea.aiming && (kind === "hline" || kind === "vline") ? { kind: kind, time1: aim.timestamp, price1: aim.price } : null
+                            const to = win.drawEnd ?? aim
+                            const line = { kind: kind === "ray" || (kind === "channel" && !win.drawEnd) ? "trend" : kind, extendRight: kind === "ray" || kind === "fib",
+                                           time1: from.timestamp, price1: from.price, time2: to.timestamp, price2: to.price, offset: 0 }
+                            if (win.drawEnd)
+                                line.offset = apart(line, aim)
+                            return line
                         }
+                        // From its first point to the second.
+                        readonly property var stretch: win.drawAnchor && sketch ? Object.assign({ kind: "trend" }, range(sketch)) : { valid: false }
                         // What the axes show the reach of.
                         readonly property var marked: {
                             const line = win.measured ?? win.dragged ?? win.picked
-                            return !line ? stretch : line.horizontal ? { valid: false } : range(line)
+                            return !line ? stretch : line.kind === "hline" || line.kind === "vline" ? { valid: false } : range(line)
                         }
                         // Where a dragged end has snapped to, or null.
                         property var snap: null
@@ -889,31 +979,98 @@ ApplicationWindow {
                             void chart.layoutRevision
                             if (!line)
                                 return { valid: false }
-                            if (line.horizontal) {
-                                const at = chart.mapHorizontal(line.price1)
-                                return at.valid ? { valid: true, x1: 0, y1: at.y, endX: plot.width, endY: at.y } : at
+                            const kind = line.kind
+                            if (kind === "hline") {
+                                const y = chart.mapHorizontal(line.price1).y
+                                return y === undefined ? { valid: false } : { valid: true, kind: kind, x1: 0, y1: y, endX: plot.width, endY: y, strokes: [[0, y, plot.width, y]] }
                             }
+                            const at = kind === "vline" ? chart.mapRange(line.time1, line.price1, line.time1, line.price1)
+                                                        : chart.mapTrend(line.time1, line.price1, line.time2, line.price2)
+                            if (!at.valid)
+                                return at
+                            at.kind = kind
+                            if (kind === "vline") {
+                                at.strokes = [[at.x1, 0, at.x1, plot.height]]
+                                return at
+                            }
+                            if (kind === "rect") {
+                                at.strokes = [[at.x1, at.y1, at.x2, at.y1], [at.x1, at.y2, at.x2, at.y2], [at.x1, at.y1, at.x1, at.y2], [at.x2, at.y1, at.x2, at.y2]]
+                                return at
+                            }
+                            const end = to => { if (!line.extendRight || kind === "fib") Object.assign(to, { endX: to.x2, endY: to.y2 }) }
+                            end(at)
+                            at.strokes = [[at.x1, at.y1, at.endX, at.endY]]
+                            if (kind === "channel") {
+                                const other = chart.mapTrend(line.time1, line.price1 + line.offset, line.time2, line.price2 + line.offset)
+                                if (!other.valid)
+                                    return other
+                                end(other)
+                                at.other = other
+                                at.strokes.push([other.x1, other.y1, other.endX, other.endY])
+                            } else if (kind === "fib") {
+                                // Back from the later end, to the earlier one.
+                                const [from, to] = line.time1 < line.time2 ? [line.price1, line.price2] : [line.price2, line.price1]
+                                at.reach = line.extendRight ? Math.max(at.x2, plot.width) : at.x2
+                                let last = -Infinity
+                                at.levels = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1].map(ratio => {
+                                    const price = to + (from - to) * ratio
+                                    const y = chart.mapHorizontal(price).y ?? 0
+                                    const named = Math.abs(y - last) >= theme.textSize + 2 // Room for what it is.
+                                    if (named)
+                                        last = y
+                                    at.strokes.push([at.x1, y, at.reach, y])
+                                    return { ratio: ratio, price: price, y: y, named: named }
+                                })
+                            }
+                            return at
+                        }
+                        // Whether a place is on one of its lines, or nearly.
+                        function near(at, point) {
+                            return at.valid && at.strokes.some(([x1, y1, x2, y2]) => {
+                                const dx = x2 - x1
+                                const dy = y2 - y1
+                                const along = Math.max(0, Math.min(1, ((point.x - x1) * dx + (point.y - y1) * dy) / (dx * dx + dy * dy || 1)))
+                                return Math.hypot(point.x - x1 - along * dx, point.y - y1 - along * dy) <= 6
+                            })
+                        }
+                        // How far above the line between the two ends a point is, in price.
+                        function apart(line, point) {
                             const at = chart.mapTrend(line.time1, line.price1, line.time2, line.price2)
-                            return at.valid && !line.extendRight ? Object.assign(at, { endX: at.x2, endY: at.y2 }) : at
+                            if (!at.valid)
+                                return 0
+                            const under = chart.pointAt(point.snapX, at.y1 + (at.y2 - at.y1) * (point.snapX - at.x1) / (at.x2 - at.x1))
+                            return under.valid ? point.price - under.price : 0
                         }
                         function draw(position, modifiers) {
-                            const at = chart.pointAt(position.x, position.y, (modifiers & Qt.ControlModifier) !== 0)
+                            const at = chart.pointAt(position.x, position.y, win.snaps(modifiers))
                             if (!at.valid || !at.inPlot)
                                 return
                             const from = win.drawAnchor
                             const tool = win.drawTool
-                            if (tool === "hline") {
-                                win.cancelDrawing()
-                                backend.addHorizontalLine(at.price)
+                            const point = { timestamp: at.timestamp, price: at.price }
+                            if (tool === "hline" || tool === "vline") {
+                                finish({ kind: tool, time1: at.timestamp, price1: at.price })
                             } else if (!from) {
-                                win.drawAnchor = { timestamp: at.timestamp, price: at.price }
-                            } else if (at.timestamp !== from.timestamp && (tool !== "rect" || at.price !== from.price)) {
-                                win.cancelDrawing()
-                                if (tool === "rect")
-                                    backend.addRectDrawing(from.timestamp, from.price, at.timestamp, at.price)
+                                win.drawAnchor = point
+                            } else if (win.drawEnd) {
+                                const line = { kind: tool, time1: from.timestamp, price1: from.price, time2: win.drawEnd.timestamp, price2: win.drawEnd.price, extendRight: false }
+                                line.offset = apart(line, at)
+                                if (line.offset !== 0)
+                                    finish(line)
+                            } else if (at.timestamp !== from.timestamp && (!["rect", "fib"].includes(tool) || at.price !== from.price)) {
+                                if (tool === "channel")
+                                    win.drawEnd = point
                                 else
-                                    backend.addTrendLine(from.timestamp, from.price, at.timestamp, at.price)
+                                    finish({ kind: tool === "ray" ? "trend" : tool, time1: from.timestamp, price1: from.price, time2: at.timestamp, price2: at.price,
+                                             offset: 0, extendRight: tool === "ray" || tool === "fib" })
                             }
+                        }
+                        function finish(line) {
+                            const tool = win.drawTool
+                            win.cancelDrawing()
+                            add(line)
+                            if (win.keepTool)
+                                win.drawTool = tool
                         }
                         // The drawing at a place on the chart, or none. One handler for all
                         // of them, as a drawing's own and the chart's would both be told.
@@ -925,11 +1082,13 @@ ApplicationWindow {
                             if (!chart.pointAt(position.x, position.y).inPlot)
                                 return
                             win.selectedDrawing = -1
+                            if (win.hideDrawings)
+                                return
                             // An item of the Repeater is just an Item to qmllint.
                             // qmllint disable missing-property
                             for (let i = lines.count - 1; i >= 0 && win.selectedDrawing < 0; --i) {
                                 const line = lines.itemAt(i)
-                                if (line.at.valid && line.body.contains(line.body.mapFromItem(chart, position)))
+                                if (near(line.at, position))
                                     win.selectedDrawing = line.saved.index
                             }
                             // qmllint enable missing-property
@@ -944,25 +1103,34 @@ ApplicationWindow {
                                 win.measured = { time1: from.timestamp, price1: from.price, time2: to.timestamp, price2: to.price }
                         }
                         // Moves the first or second end of the selected drawing to the
-                        // pointer, or with 0 all of it as far as the pointer went.
+                        // pointer, with 3 a channel's other line, or with 0 all of it as
+                        // far as the pointer went.
                         function drag(line, end, centroid) {
                             if (!win.dragged)
                                 return // Cancelled, with the button still down.
                             const position = chart.mapFromItem(null, centroid.scenePosition)
                             const next = Object.assign({}, win.dragged)
                             snap = null
-                            if (end === 0) {
+                            if (end === 3) {
+                                const to = chart.pointAt(position.x, within(position.y), win.snaps(centroid.modifiers))
+                                if (!to.valid)
+                                    return
+                                next.offset = apart(next, to)
+                            } else if (end === 0) {
+                                const horizontal = line.kind === "hline"
                                 const press = chart.mapFromItem(null, centroid.scenePressPosition)
-                                const start = line.horizontal ? place(line).y1 : press.y
-                                const to = line.horizontal ? within(start + position.y - press.y) : within(position.y)
-                                const moved = chart.translateDrawing(line.horizontal, line.time1, line.price1, line.time2, line.price2,
-                                                                     position.x - press.x, to - start)
+                                const start = horizontal ? place(line).y1 : press.y
+                                const to = horizontal ? within(start + position.y - press.y) : within(position.y)
+                                const moved = chart.translateDrawing(horizontal, line.time1, line.price1, line.time2, line.price2,
+                                                                     position.x - press.x, line.kind === "vline" ? 0 : to - start)
                                 if (!moved.valid)
                                     return
                                 Object.assign(next, moved)
+                                if (win.logScale && line.offset) // Which keeps its place there as a share of the price.
+                                    next.offset = line.offset * moved.price1 / line.price1
                             } else {
-                                const level = !line.rect && (centroid.modifiers & Qt.ShiftModifier) !== 0
-                                const to = chart.pointAt(position.x, within(position.y), !level && (centroid.modifiers & Qt.ControlModifier) !== 0)
+                                const level = (line.kind === "trend" || line.kind === "channel") && (centroid.modifiers & Qt.ShiftModifier) !== 0
+                                const to = chart.pointAt(position.x, within(position.y), !level && win.snaps(centroid.modifiers))
                                 if (!to.valid)
                                     return
                                 next["price" + end] = level ? line["price" + (3 - end)] : to.price
@@ -981,25 +1149,28 @@ ApplicationWindow {
                             if (line.copy)
                                 // Once the drag is over, as one drawing more replaces the item it is on.
                                 Qt.callLater(add, line)
-                            else if (line.horizontal)
+                            else if (line.kind === "hline")
                                 backend.updateHorizontalLine(line.index, line.price1)
-                            else if (line.rect)
-                                backend.updateRectDrawing(line.index, line.time1, line.price1, line.time2, line.price2)
-                            else
+                            else if (line.kind === "trend")
                                 backend.updateTrendLine(line.index, line.time1, line.price1, line.time2, line.price2)
+                            else
+                                backend.updateShape(line.index, line.kind, line.time1, line.price1, line.time2, line.price2, line.offset)
                             win.dragged = null
                         }
                         function add(line) {
-                            if (line.horizontal)
+                            if (line.kind === "hline")
                                 backend.addHorizontalLine(line.price1)
-                            else if (line.rect)
-                                backend.addRectDrawing(line.time1, line.price1, line.time2, line.price2)
-                            else
+                            else if (line.kind === "trend")
                                 backend.addTrendLine(line.time1, line.price1, line.time2, line.price2, line.extendRight)
+                            else if (line.kind === "vline")
+                                backend.addShape(line.kind, line.time1, line.price1, line.time1, line.price1)
+                            else
+                                backend.addShape(line.kind, line.time1, line.price1, line.time2, line.price2, line.offset, line.extendRight)
                         }
 
-                        // What takes a drag of the selected drawing: one of its ends, or
-                        // with 0 its body, which Ctrl makes a copy of.
+                        // What takes a drag of the selected drawing: one of its ends or
+                        // a channel's other line, or with 0 its body, which Ctrl makes a
+                        // copy of.
                         component Handle: DragHandler {
                             id: handle
                             required property var line
@@ -1033,51 +1204,28 @@ ApplicationWindow {
                                 delegate: Item {
                                     id: drawing
                                     objectName: "drawing" + index
+                                    width: overlay.plot.width
+                                    height: overlay.plot.height
+                                    visible: !win.hideDrawings
                                     required property int index
                                     readonly property var saved: backend.currentDrawings[index] ?? null
-                                    readonly property bool horizontal: saved?.horizontal ?? false
-                                    readonly property bool rect: saved?.rect ?? false
+                                    readonly property string kind: saved?.kind ?? ""
                                     readonly property bool selected: saved !== null && saved.index === win.selectedDrawing
                                     readonly property var shown: selected && win.dragged && !win.dragged.copy ? win.dragged : saved
                                     readonly property var at: overlay.place(shown)
                                     readonly property color tone: selected ? win.accentInk : Qt.alpha(win.ink, 0.65)
-                                    readonly property Item body: rect ? frame : strip
 
-                                    Shape {
-                                        at: drawing.at
-                                        rect: drawing.rect
-                                        horizontal: drawing.horizontal
-                                        tone: drawing.tone
-                                    }
-                                    Stroke {
-                                        at: drawing.rect ? { valid: false } : drawing.at
-                                        color: "transparent"
-                                        Item {
-                                            id: strip
-                                            anchors.centerIn: parent
-                                            width: parent.width
-                                            height: 12
-                                            Handle { line: drawing.saved; end: 0; enabled: drawing.selected && !drawing.rect }
-                                        }
-                                    }
-                                    // Only the edges of a rectangle: what is in it is the chart's.
+                                    Shape { at: drawing.at; tone: drawing.tone }
+                                    // Only its lines: what is between them is the chart's.
                                     Item {
-                                        id: frame
-                                        readonly property bool there: drawing.rect && drawing.at.valid
-                                        x: there ? drawing.at.x1 - 5 : 0
-                                        y: there ? Math.min(drawing.at.y1, drawing.at.y2) - 5 : 0
-                                        width: there ? drawing.at.x2 - drawing.at.x1 + 10 : 0
-                                        height: there ? Math.abs(drawing.at.y2 - drawing.at.y1) + 10 : 0
+                                        anchors.fill: parent
                                         containmentMask: QtObject {
-                                            function contains(point: point) : bool {
-                                                const fromEdge = Math.min(point.x, frame.width - point.x, point.y, frame.height - point.y)
-                                                return fromEdge >= 0 && fromEdge <= 10
-                                            }
+                                            function contains(point: point) : bool { return overlay.near(drawing.at, point) }
                                         }
-                                        Handle { line: drawing.saved; end: 0; enabled: drawing.selected && drawing.rect }
+                                        Handle { line: drawing.saved; end: 0; enabled: drawing.selected }
                                     }
                                     Repeater {
-                                        model: 2
+                                        model: 3
                                         delegate: Item {
                                             id: anchor
                                             objectName: "anchor" + (index + 1)
@@ -1085,9 +1233,11 @@ ApplicationWindow {
                                             // The ends change places when one is dragged past the other.
                                             readonly property bool swapped: drawing.shown !== null && drawing.shown.time1 > drawing.shown.time2
                                             readonly property bool first: (index === 0) !== swapped
-                                            visible: drawing.selected && !drawing.horizontal && drawing.at.valid
-                                            x: visible ? (first ? drawing.at.x1 : drawing.at.x2) - 8 : 0
-                                            y: visible ? (first ? drawing.at.y1 : drawing.at.y2) - 8 : 0
+                                            // The third is in the middle of a channel's other line.
+                                            readonly property var other: drawing.at.other ?? null
+                                            visible: drawing.selected && drawing.at.valid && (index === 2 ? other !== null : drawing.kind !== "hline" && drawing.kind !== "vline")
+                                            x: (!visible ? 0 : index === 2 ? (other.x1 + other.x2) / 2 : first ? drawing.at.x1 : drawing.at.x2) - 8
+                                            y: (!visible ? 0 : index === 2 ? (other.y1 + other.y2) / 2 : first ? drawing.at.y1 : drawing.at.y2) - 8
                                             width: 16
                                             height: 16
                                             Dot { anchors.centerIn: parent }
@@ -1102,17 +1252,14 @@ ApplicationWindow {
                                 objectName: "copy"
                                 visible: win.dragged?.copy ?? false
                                 at: visible ? overlay.place(win.dragged) : { valid: false }
-                                rect: win.dragged?.rect ?? false
-                                horizontal: win.dragged?.horizontal ?? false
                                 tone: Qt.alpha(win.accentInk, 0.6)
                             }
-                            // and what a click would. A horizontal line is where the crosshair is.
+                            // and what a click would, or at least how far that is.
                             Shape {
                                 objectName: "preview"
                                 visible: at.valid
-                                at: win.drawTool === "hline" && chartArea.aiming ? overlay.place({ horizontal: true, price1: overlay.aim.price }) : overlay.stretch
-                                rect: win.drawTool === "rect"
-                                horizontal: win.drawTool === "hline"
+                                readonly property var placed: overlay.place(overlay.sketch)
+                                at: placed.valid ? placed : overlay.stretch
                                 tone: Qt.alpha(win.accentInk, 0.6)
                             }
                             Dot {
@@ -1170,20 +1317,34 @@ ApplicationWindow {
                             }
                         }
 
-                        // On the axes: the horizontal lines, then how far what is
+                        // On the axes: the horizontal and vertical lines, then how far what is
                         // being drawn, measured or held reaches, then the pointer.
                         Repeater {
                             model: backend.currentDrawings.length
-                            delegate: PriceTag {
+                            delegate: Item {
+                                id: lineTags
                                 required property int index
                                 // qmllint disable missing-property
                                 readonly property var drawing: lines.count > index ? lines.itemAt(index) : null
-                                objectName: "lineTag" + index
-                                shown: drawing !== null && drawing.horizontal && drawing.at.valid
-                                lineY: shown ? drawing.at.y1 : 0
-                                text: shown ? win.number(drawing.shown.price1, chart.priceDecimals) : ""
-                                tone: drawing?.tone ?? win.ink
-                                filled: drawing?.selected ?? false
+                                readonly property string kind: drawing !== null && drawing.at.valid && !win.hideDrawings ? drawing.kind : ""
+                                readonly property color tone: drawing?.tone ?? win.ink
+                                readonly property bool filled: drawing?.selected ?? false
+                                PriceTag {
+                                    objectName: "lineTag" + lineTags.index
+                                    shown: lineTags.kind === "hline"
+                                    lineY: shown ? lineTags.drawing.at.y1 : 0
+                                    text: shown ? win.number(lineTags.drawing.shown.price1, chart.priceDecimals) : ""
+                                    tone: lineTags.tone
+                                    filled: lineTags.filled
+                                }
+                                TimeTag {
+                                    objectName: "timeTag" + lineTags.index
+                                    shown: lineTags.kind === "vline"
+                                    lineX: shown ? lineTags.drawing.at.x1 : 0
+                                    text: shown ? lineTags.drawing.at.timeText1 : ""
+                                    tone: lineTags.tone
+                                    filled: lineTags.filled
+                                }
                                 // qmllint enable missing-property
                             }
                         }
@@ -1328,9 +1489,9 @@ ApplicationWindow {
                             objectName: "drawPrompt"
                             width: parent.width
                             visible: win.drawTool !== ""
-                            text: [win.drawTool === "hline" ? qsTr("Horizontal line")
-                                   : win.drawTool === "rect" ? (win.drawAnchor ? qsTr("Opposite corner") : qsTr("First corner"))
-                                   : win.drawAnchor ? qsTr("Trendline end") : qsTr("Trendline start"), qsTr("Esc to cancel")].join(" · ")
+                            text: [win.tools.find(each => each.tool === win.drawTool)?.name ?? "",
+                                   ...(win.drawTool === "hline" || win.drawTool === "vline" ? [] : [win.drawEnd ? qsTr("Width") : win.drawAnchor ? qsTr("Second point") : qsTr("First point")]),
+                                   qsTr("Esc to cancel")].join(" · ")
                             color: win.faint
                             elide: Text.ElideRight
                         }
@@ -1605,6 +1766,13 @@ ApplicationWindow {
             onTriggered: backend.toggleShowOhlc()
         }
         Entry {
+            objectName: "lastPriceLineMenuItem"
+            enabled: backend.chartPeriod > 0
+            text: qsTr("Show the last price line")
+            chosen: backend.showLastPriceLine
+            onTriggered: backend.toggleShowLastPriceLine()
+        }
+        Entry {
             objectName: "crosshairMenuItem"
             text: qsTr("Show the crosshair")
             chosen: backend.showCrosshair
@@ -1615,6 +1783,13 @@ ApplicationWindow {
             text: qsTr("Show the watermark")
             chosen: backend.showWatermark
             onTriggered: backend.toggleShowWatermark()
+        }
+        Entry {
+            objectName: "toolsMenuItem"
+            text: qsTr("Show the drawing tools")
+            keys: "]"
+            chosen: backend.showDrawingTools
+            onTriggered: backend.toggleShowDrawingTools()
         }
         Entry {
             objectName: "logMenuItem"
@@ -1729,9 +1904,12 @@ ApplicationWindow {
                         { keys: "Alt+↑  Alt+↓", action: qsTr("Move the symbol up or down") },
                         { keys: "Alt+Backspace", action: qsTr("Remove the symbol from the list") },
                         { keys: "[", action: qsTr("Show or hide the watchlist") },
+                        { keys: "]", action: qsTr("Show or hide the drawing tools") },
                         { keys: "Alt+H", action: qsTr("Draw a horizontal line") },
                         { keys: "Alt+T", action: qsTr("Draw a trendline") },
                         { keys: "Alt+B", action: qsTr("Draw a rectangle") },
+                        { keys: "Alt+C", action: qsTr("Draw a parallel channel") },
+                        { keys: "Alt+F", action: qsTr("Draw a Fibonacci retracement") },
                         { keys: qsTr("Shift+drag"), action: qsTr("Measure; on a trendline's end, keep it level") },
                         { keys: qsTr("Ctrl+drag"), action: qsTr("Copy the selected drawing; on its ends or while drawing, snap to a candle's prices") },
                         { keys: "Delete  Backspace", action: qsTr("Delete selected drawing") },

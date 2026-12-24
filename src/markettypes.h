@@ -105,13 +105,15 @@ struct IntradayPoint {
 
 // A line or a rectangle the user drew on the candles.
 struct ChartDrawing {
-    int period = 0; // 0 for a horizontal line, on every period; else a trendline or rectangle on that ChartPeriod only.
+    enum class Kind { Line, Rect, Vertical, Channel, Fib };
+    int period = 0; // 0 for a horizontal line, on every period; else on that ChartPeriod only.
     double price1 = 0.0;
     std::int64_t time1 = 0; // Unix seconds, the earlier end; a horizontal line has no times.
     double price2 = 0.0;
     std::int64_t time2 = 0;
-    bool rect = false;        // The ends are opposite corners of a rectangle.
-    bool extendRight = false; // A trendline that goes on past its later end.
+    Kind kind = Kind::Line;   // Of a rectangle the ends are opposite corners; a vertical line has one end twice.
+    bool extendRight = false; // Whether a line, channel or retracement goes on past its later end.
+    double offset = 0.0;      // How far above the line between its ends a channel's other line is.
 
     bool isHorizontal() const { return period == 0; }
     bool operator==(const ChartDrawing &) const = default;

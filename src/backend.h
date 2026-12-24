@@ -54,6 +54,10 @@ class Backend : public QObject {
     Q_PROPERTY(bool showOhlc READ showOhlc NOTIFY showOhlcChanged)
     Q_PROPERTY(bool showVolume READ showVolume NOTIFY showVolumeChanged)
     Q_PROPERTY(bool showCrosshair READ showCrosshair NOTIFY showCrosshairChanged)
+    Q_PROPERTY(bool showLastPriceLine READ showLastPriceLine NOTIFY showLastPriceLineChanged)
+    // The tools beside the chart, and whether drawing snaps to the candles' prices.
+    Q_PROPERTY(bool showDrawingTools READ showDrawingTools NOTIFY showDrawingToolsChanged)
+    Q_PROPERTY(bool drawingMagnet READ drawingMagnet NOTIFY drawingMagnetChanged)
     Q_PROPERTY(bool showWatermark READ showWatermark NOTIFY showWatermarkChanged)
     // An omatick::AdjustType, for all candles.
     Q_PROPERTY(int adjustType READ adjustType NOTIFY adjustTypeChanged)
@@ -109,6 +113,9 @@ public:
     bool showVolume() const { return m_showVolume; }
     bool showCrosshair() const { return m_showCrosshair; }
     bool showWatermark() const { return m_showWatermark; }
+    bool showLastPriceLine() const { return m_showLastPriceLine; }
+    bool showDrawingTools() const { return m_showDrawingTools; }
+    bool drawingMagnet() const { return m_drawingMagnet; }
     int adjustType() const { return int(m_adjust); }
     QVariantList currentDrawings() const;
     bool canUndoDrawing() const { return !m_drawingUndo.isEmpty(); }
@@ -144,18 +151,24 @@ public:
     Q_INVOKABLE void toggleShowVolume();
     Q_INVOKABLE void toggleShowCrosshair();
     Q_INVOKABLE void toggleShowWatermark();
+    Q_INVOKABLE void toggleShowLastPriceLine();
+    Q_INVOKABLE void toggleShowDrawingTools();
+    Q_INVOKABLE void toggleDrawingMagnet();
     Q_INVOKABLE void setAdjustType(int adjust);
-    // Drawings go on the selected symbol's candles. The ends of a trendline or
-    // rectangle may come in either order; one that is all in one moment, a
-    // rectangle without height, or a price that isn't a number, is ignored. None turns into another kind.
+    // Drawings go on the selected symbol's candles. Their ends may come in either
+    // order; one that is all in one moment, a rectangle, retracement or channel
+    // without height, or a price that isn't a number, is ignored. None turns into
+    // another kind. A shape is a "rect", "vline", "channel" or "fib"; a vertical
+    // line only has the first end, and only a channel the offset.
     Q_INVOKABLE void addHorizontalLine(double price);
     Q_INVOKABLE void addTrendLine(qint64 time1, double price1, qint64 time2, double price2, bool extendRight = false);
-    Q_INVOKABLE void addRectDrawing(qint64 time1, double price1, qint64 time2, double price2);
+    Q_INVOKABLE void addShape(const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset = 0, bool extendRight = false);
     Q_INVOKABLE void updateHorizontalLine(int index, double price);
     Q_INVOKABLE void updateTrendLine(int index, qint64 time1, double price1, qint64 time2, double price2);
-    Q_INVOKABLE void updateRectDrawing(int index, qint64 time1, double price1, qint64 time2, double price2);
-    Q_INVOKABLE void toggleDrawingExtend(int index); // For trendlines only.
+    Q_INVOKABLE void updateShape(int index, const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset = 0);
+    Q_INVOKABLE void toggleDrawingExtend(int index); // For trendlines, channels and retracements.
     Q_INVOKABLE void removeDrawing(int index);
+    Q_INVOKABLE void clearDrawings(); // All of currentDrawings.
     // Takes back the last change since this symbol and period were picked.
     Q_INVOKABLE void undoDrawing();
     // Finds the input in the catalog by code, name or pinyin initials. Without a
@@ -198,6 +211,9 @@ signals:
     void showVolumeChanged();
     void showCrosshairChanged();
     void showWatermarkChanged();
+    void showLastPriceLineChanged();
+    void showDrawingToolsChanged();
+    void drawingMagnetChanged();
     void adjustTypeChanged();
     void drawingsChanged();
     void errorMessageChanged();
@@ -280,6 +296,9 @@ private:
     bool m_showVolume = true;
     bool m_showCrosshair = true;
     bool m_showWatermark = false;
+    bool m_showLastPriceLine = true;
+    bool m_showDrawingTools = true;
+    bool m_drawingMagnet = false;
     omatick::AdjustType m_adjust = omatick::AdjustType::Forward;
     QString m_drawingsPath; // Empty to keep them in memory only.
     QHash<QString, QVector<omatick::ChartDrawing>> m_drawings; // By symbol, listed or not.

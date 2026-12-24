@@ -1,6 +1,7 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file alias="ToolRail.qml">ToolRail.qml</file>
         <file alias="WatchlistRow.qml">WatchlistRow.qml</file>
         <file alias="SearchPopup.qml">SearchPopup.qml</file>
         <file alias="IndicatorPopup.qml">IndicatorPopup.qml</file>

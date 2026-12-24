@@ -936,7 +936,7 @@ void CandleChartItem::paintCandles(QPainter *painter, const Layout &area) const 
     painter->save();
     painter->setClipRect(area.price); // The user's own price axis may not reach every candle.
     // Opaque, so that it is one color over the volume too.
-    if (const double last = m_bars.last().close; area.hasAxis && (!area.log || last > 0)
+    if (const double last = m_bars.last().close; m_showLastPriceLine && area.hasAxis && (!area.log || last > 0)
         && last >= area.priceAt(area.price.bottom()) && last <= area.priceAt(area.price.top())) {
         const double y = std::floor(area.y(last)) + 0.5;
         QPen dashes(blended(m_mutedColor, 0.5, m_backgroundColor), area.line);

@@ -7,8 +7,10 @@
 #include <QJsonObject>
 #include <QSaveFile>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <tuple>
 
 #include "candleseries.h"
@@ -33,6 +35,22 @@ QJsonObject readPreferences(const QString &path) {
     return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
 }
 
+using Kind = ChartDrawing::Kind;
+constexpr std::array<const char *, 5> kindNames{"trend", "rect", "vline", "channel", "fib"}; // By Kind.
+
+QString kindName(const ChartDrawing &drawing) {
+    return QString::fromLatin1(drawing.isHorizontal() ? "hline" : kindNames[size_t(drawing.kind)]);
+}
+
+std::optional<Kind> kindOf(const QString &name) {
+    const auto found = std::find(kindNames.begin(), kindNames.end(), name);
+    return found == kindNames.end() ? std::nullopt : std::optional(Kind(found - kindNames.begin()));
+}
+
+bool extends(const ChartDrawing &drawing) {
+    return !drawing.isHorizontal() && drawing.kind != Kind::Rect && drawing.kind != Kind::Vertical;
+}
+
 // Whether it can be drawn. Puts the earlier end first, and clears what its kind
 // doesn't have.
 bool settle(ChartDrawing &drawing) {
@@ -42,10 +60,17 @@ bool settle(ChartDrawing &drawing) {
         drawing = {0, drawing.price1};
         return true;
     }
-    if (drawing.rect)
+    if (drawing.kind == Kind::Vertical) {
+        drawing = {drawing.period, drawing.price1, drawing.time1, drawing.price1, drawing.time1, Kind::Vertical};
+        return true;
+    }
+    if (!extends(drawing))
         drawing.extendRight = false;
-    if (!std::isfinite(drawing.price2) || drawing.time1 == drawing.time2
-        || (drawing.rect && drawing.price1 == drawing.price2))
+    if (drawing.kind != Kind::Channel)
+        drawing.offset = 0;
+    if (!std::isfinite(drawing.price2) || !std::isfinite(drawing.offset) || drawing.time1 == drawing.time2
+        || ((drawing.kind == Kind::Rect || drawing.kind == Kind::Fib) && drawing.price1 == drawing.price2)
+        || (drawing.kind == Kind::Channel && drawing.offset == 0))
         return false;
     if (drawing.time1 > drawing.time2) {
         std::swap(drawing.time1, drawing.time2);
@@ -112,6 +137,9 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
         m_showVolume = preferences["showVolume"].toBool(true);
         m_showCrosshair = preferences["showCrosshair"].toBool(true);
         m_showWatermark = preferences["showWatermark"].toBool(false);
+        m_showLastPriceLine = preferences["showLastPriceLine"].toBool(true);
+        m_showDrawingTools = preferences["showDrawingTools"].toBool(true);
+        m_drawingMagnet = preferences["drawingMagnet"].toBool(false);
         m_adjust = preferences["adjustType"] == "none" ? AdjustType::None : AdjustType::Forward;
     }
     loadWatchlist(legacyWatchlist.isEmpty() ? m_dataDirectory + "/watchlist.json" : legacyWatchlist);
@@ -544,6 +572,24 @@ void Backend::toggleShowWatermark() {
     savePreferences();
 }
 
+void Backend::toggleShowLastPriceLine() {
+    m_showLastPriceLine = !m_showLastPriceLine;
+    emit showLastPriceLineChanged();
+    savePreferences();
+}
+
+void Backend::toggleShowDrawingTools() {
+    m_showDrawingTools = !m_showDrawingTools;
+    emit showDrawingToolsChanged();
+    savePreferences();
+}
+
+void Backend::toggleDrawingMagnet() {
+    m_drawingMagnet = !m_drawingMagnet;
+    emit drawingMagnetChanged();
+    savePreferences();
+}
+
 // Keeps any unknown keys in the file.
 void Backend::savePreferences() {
     if (m_preferencesPath.isEmpty())
@@ -554,6 +600,9 @@ void Backend::savePreferences() {
     preferences["showVolume"] = m_showVolume;
     preferences["showCrosshair"] = m_showCrosshair;
     preferences["showWatermark"] = m_showWatermark;
+    preferences["showLastPriceLine"] = m_showLastPriceLine;
+    preferences["showDrawingTools"] = m_showDrawingTools;
+    preferences["drawingMagnet"] = m_drawingMagnet;
     preferences["adjustType"] = m_adjust == AdjustType::None ? "none" : "forward";
     QSaveFile file(m_preferencesPath);
     setStorageError("prefs", saveJson(file, preferences) ? QString() : tr("The settings can't be saved: %1").arg(file.errorString()));
@@ -579,10 +628,13 @@ void Backend::loadDrawings() {
     constexpr double none = std::numeric_limits<double>::quiet_NaN();
     for (auto symbol = symbols.begin(); symbol != symbols.end(); ++symbol)
         for (const QJsonValue &entry : symbol.value().toArray()) {
+            const auto kind = entry["rect"].toBool() ? Kind::Rect : kindOf(entry["kind"].toString("trend"));
+            if (!kind)
+                continue;
             // Trendlines from before there was a choice all went on to the right.
             ChartDrawing drawing{entry["period"].toInt(-1), entry["p1"].toDouble(none), entry["t1"].toInteger(),
                                  entry["p2"].toDouble(none), entry["t2"].toInteger(),
-                                 entry["rect"].toBool(), entry["extendRight"].toBool(true)};
+                                 *kind, entry["extendRight"].toBool(true), entry["offset"].toDouble()};
             if (settle(drawing))
                 m_drawings[symbol.key()] << drawing;
         }
@@ -600,10 +652,15 @@ void Backend::saveDrawings() {
                 entry["t1"] = qint64(drawing.time1);
                 entry["t2"] = qint64(drawing.time2);
                 entry["p2"] = drawing.price2;
-                if (drawing.rect)
+                // Those that there have always been are saved as they always were.
+                if (drawing.kind == Kind::Rect)
                     entry["rect"] = true;
-                else
+                else if (drawing.kind != Kind::Line)
+                    entry["kind"] = kindName(drawing);
+                if (extends(drawing))
                     entry["extendRight"] = drawing.extendRight;
+                if (drawing.kind == Kind::Channel)
+                    entry["offset"] = drawing.offset;
             }
             entries << entry;
         }
@@ -621,10 +678,10 @@ QVariantList Backend::currentDrawings() const {
     const QVector<ChartDrawing> all = m_drawings.value(m_selected);
     for (qsizetype i = 0; i < all.size(); ++i)
         if (const ChartDrawing &drawing = all[i]; drawing.isHorizontal() || drawing.period == int(m_period))
-            shown << QVariantMap{{"index", int(i)}, {"horizontal", drawing.isHorizontal()}, {"period", drawing.period},
+            shown << QVariantMap{{"index", int(i)}, {"kind", kindName(drawing)}, {"period", drawing.period},
                                  {"price1", drawing.price1}, {"time1", qint64(drawing.time1)},
                                  {"price2", drawing.price2}, {"time2", qint64(drawing.time2)},
-                                 {"rect", drawing.rect}, {"extendRight", drawing.extendRight}};
+                                 {"offset", drawing.offset}, {"extendRight", drawing.extendRight}};
     return shown;
 }
 
@@ -655,7 +712,7 @@ void Backend::addDrawing(ChartDrawing drawing) {
 
 void Backend::updateDrawing(int index, ChartDrawing drawing) {
     QVector<ChartDrawing> all = m_drawings.value(m_selected);
-    if (index < 0 || index >= all.size() || all[index].isHorizontal() != drawing.isHorizontal() || all[index].rect != drawing.rect)
+    if (index < 0 || index >= all.size() || all[index].isHorizontal() != drawing.isHorizontal() || all[index].kind != drawing.kind)
         return;
     drawing.period = all[index].period;
     drawing.extendRight = all[index].extendRight;
@@ -670,11 +727,12 @@ void Backend::addHorizontalLine(double price) {
 }
 
 void Backend::addTrendLine(qint64 time1, double price1, qint64 time2, double price2, bool extendRight) {
-    addDrawing({int(m_period), price1, time1, price2, time2, false, extendRight});
+    addDrawing({int(m_period), price1, time1, price2, time2, Kind::Line, extendRight});
 }
 
-void Backend::addRectDrawing(qint64 time1, double price1, qint64 time2, double price2) {
-    addDrawing({int(m_period), price1, time1, price2, time2, true});
+void Backend::addShape(const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset, bool extendRight) {
+    if (const auto known = kindOf(kind))
+        addDrawing({int(m_period), price1, time1, price2, time2, *known, extendRight, offset});
 }
 
 void Backend::updateHorizontalLine(int index, double price) {
@@ -686,13 +744,14 @@ void Backend::updateTrendLine(int index, qint64 time1, double price1, qint64 tim
     updateDrawing(index, {int(ChartPeriod::Day), price1, time1, price2, time2});
 }
 
-void Backend::updateRectDrawing(int index, qint64 time1, double price1, qint64 time2, double price2) {
-    updateDrawing(index, {int(ChartPeriod::Day), price1, time1, price2, time2, true});
+void Backend::updateShape(int index, const QString &kind, qint64 time1, double price1, qint64 time2, double price2, double offset) {
+    if (const auto known = kindOf(kind))
+        updateDrawing(index, {int(ChartPeriod::Day), price1, time1, price2, time2, *known, false, offset});
 }
 
 void Backend::toggleDrawingExtend(int index) {
     QVector<ChartDrawing> all = m_drawings.value(m_selected);
-    if (index < 0 || index >= all.size() || all[index].isHorizontal() || all[index].rect)
+    if (index < 0 || index >= all.size() || !extends(all[index]))
         return;
     all[index].extendRight = !all[index].extendRight;
     changeDrawings(all);
@@ -703,6 +762,14 @@ void Backend::removeDrawing(int index) {
     if (index < 0 || index >= all.size())
         return;
     all.removeAt(index);
+    changeDrawings(all);
+}
+
+void Backend::clearDrawings() {
+    if (!candles())
+        return;
+    QVector<ChartDrawing> all = m_drawings.value(m_selected);
+    all.removeIf([this](const ChartDrawing &drawing) { return drawing.isHorizontal() || drawing.period == int(m_period); });
     changeDrawings(all);
 }
 
