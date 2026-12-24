@@ -53,6 +53,8 @@ class Backend : public QObject {
     // Whether the chart says what the candle under the pointer opened and closed at.
     Q_PROPERTY(bool showOhlc READ showOhlc NOTIFY showOhlcChanged)
     Q_PROPERTY(bool showVolume READ showVolume NOTIFY showVolumeChanged)
+    Q_PROPERTY(bool showCrosshair READ showCrosshair NOTIFY showCrosshairChanged)
+    Q_PROPERTY(bool showWatermark READ showWatermark NOTIFY showWatermarkChanged)
     // An omatick::AdjustType, for all candles.
     Q_PROPERTY(int adjustType READ adjustType NOTIFY adjustTypeChanged)
     Q_PROPERTY(IndicatorEngine *indicators READ indicators CONSTANT)
@@ -105,6 +107,8 @@ public:
     int appearanceMode() const { return m_appearance; }
     bool showOhlc() const { return m_showOhlc; }
     bool showVolume() const { return m_showVolume; }
+    bool showCrosshair() const { return m_showCrosshair; }
+    bool showWatermark() const { return m_showWatermark; }
     int adjustType() const { return int(m_adjust); }
     QVariantList currentDrawings() const;
     bool canUndoDrawing() const { return !m_drawingUndo.isEmpty(); }
@@ -138,6 +142,8 @@ public:
     Q_INVOKABLE void resetAppearanceToAuto() { setAppearance(0); }
     Q_INVOKABLE void toggleShowOhlc();
     Q_INVOKABLE void toggleShowVolume();
+    Q_INVOKABLE void toggleShowCrosshair();
+    Q_INVOKABLE void toggleShowWatermark();
     Q_INVOKABLE void setAdjustType(int adjust);
     // Drawings go on the selected symbol's candles. The ends of a trendline or
     // rectangle may come in either order; one that is all in one moment, a
@@ -190,6 +196,8 @@ signals:
     void appearanceModeChanged();
     void showOhlcChanged();
     void showVolumeChanged();
+    void showCrosshairChanged();
+    void showWatermarkChanged();
     void adjustTypeChanged();
     void drawingsChanged();
     void errorMessageChanged();
@@ -270,6 +278,8 @@ private:
     int m_appearance = 0;
     bool m_showOhlc = true;
     bool m_showVolume = true;
+    bool m_showCrosshair = true;
+    bool m_showWatermark = false;
     omatick::AdjustType m_adjust = omatick::AdjustType::Forward;
     QString m_drawingsPath; // Empty to keep them in memory only.
     QHash<QString, QVector<omatick::ChartDrawing>> m_drawings; // By symbol, listed or not.

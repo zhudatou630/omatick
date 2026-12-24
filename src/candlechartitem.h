@@ -145,9 +145,11 @@ public:
         QString text;
         double left;
         double width;
+        bool major = false; // Bold: of a higher level than the finest there is.
     };
-    // Where years, months, days and round hours begin, as many as fit. Which
-    // ones doesn't depend on the view, so they stick to their candles in a drag.
+    // Where years, months, days and round hours begin, as many as fit, each
+    // saying only what is new: "2026", "Feb", "9" or "10:30". Which ones doesn't
+    // depend on the view, so they stick to their candles in a drag.
     QVector<TimeTick> timeTicks() const;
 
     void paint(QPainter *painter) override;
@@ -290,8 +292,8 @@ private:
     // An entry that begins something, the more important the higher its weight.
     struct Mark {
         qsizetype index;
-        int weight;
-        const char *format;
+        int weight; // 9 for a year, 8 for a month, 7 for a day, and less for a time.
+        int month;
         int every; // Only shown when this many candles leave room for a label, 0 for always.
     };
     Mark markOf(qsizetype index, const QDateTime &time, const QDateTime &before) const;
@@ -343,5 +345,5 @@ private:
     // Finding the marks takes a time zone lookup for every entry, so they are
     // kept until the entries change by more than their prices.
     mutable QVector<Mark> m_marks;
-    mutable std::tuple<int, QString, qsizetype, qint64, qint64> m_marksOf;
+    mutable std::tuple<QString, int, QString, qsizetype, qint64, qint64> m_marksOf;
 };

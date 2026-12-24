@@ -110,6 +110,8 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
         m_appearance = saved == 1 || saved == 2 ? saved : 0;
         m_showOhlc = preferences["showOhlc"].toBool(true);
         m_showVolume = preferences["showVolume"].toBool(true);
+        m_showCrosshair = preferences["showCrosshair"].toBool(true);
+        m_showWatermark = preferences["showWatermark"].toBool(false);
         m_adjust = preferences["adjustType"] == "none" ? AdjustType::None : AdjustType::Forward;
     }
     loadWatchlist(legacyWatchlist.isEmpty() ? m_dataDirectory + "/watchlist.json" : legacyWatchlist);
@@ -530,6 +532,18 @@ void Backend::toggleShowVolume() {
     savePreferences();
 }
 
+void Backend::toggleShowCrosshair() {
+    m_showCrosshair = !m_showCrosshair;
+    emit showCrosshairChanged();
+    savePreferences();
+}
+
+void Backend::toggleShowWatermark() {
+    m_showWatermark = !m_showWatermark;
+    emit showWatermarkChanged();
+    savePreferences();
+}
+
 // Keeps any unknown keys in the file.
 void Backend::savePreferences() {
     if (m_preferencesPath.isEmpty())
@@ -538,6 +552,8 @@ void Backend::savePreferences() {
     preferences["appearanceMode"] = m_appearance;
     preferences["showOhlc"] = m_showOhlc;
     preferences["showVolume"] = m_showVolume;
+    preferences["showCrosshair"] = m_showCrosshair;
+    preferences["showWatermark"] = m_showWatermark;
     preferences["adjustType"] = m_adjust == AdjustType::None ? "none" : "forward";
     QSaveFile file(m_preferencesPath);
     setStorageError("prefs", saveJson(file, preferences) ? QString() : tr("The settings can't be saved: %1").arg(file.errorString()));

@@ -563,51 +563,37 @@ CandleChartItem::Mark CandleChartItem::markOf(qsizetype index, const QDateTime &
     const int minute = time.time().minute();
     const bool newYear = day.year() != last.year();
     const bool newMonth = newYear || day.month() != last.month();
-    const bool newWeek = day.addDays(-day.dayOfWeek()) != last.addDays(-last.dayOfWeek());
-    const bool newQuarter = newMonth && day.month() % 3 == 1;
-    constexpr Mark none{0, 0, nullptr, 0};
+    const auto mark = [&](int weight, int every = 0) { return Mark{index, weight, day.month(), every}; };
 
     switch (m_period) {
     case ChartPeriod::Intraday:
-        if (index == 0 || minute == 0)
-            return {index, 3, "HH:mm", 0};
-        return minute == 30 ? Mark{index, 2, "HH:mm", 0} : minute % 15 == 0 ? Mark{index, 1, "HH:mm", 0} : none;
+        return mark(index == 0 || minute == 0 ? 3 : minute == 30 ? 2 : minute % 15 == 0 ? 1 : 0);
     case ChartPeriod::Min5:
     case ChartPeriod::Min15:
     case ChartPeriod::Min60: {
-        if (newYear)
-            return {index, 9, "yyyy-MM-dd", 0};
         if (day != last)
-            return {index, newMonth ? 8 : newWeek ? 7 : 6, "MM-dd", 0};
+            return mark(newYear ? 9 : newMonth ? 8 : 7);
         if (minute == 0)
-            return {index, time.time().hour() == 13 ? 5 : 4, "HH:mm", 0};
+            return mark(time.time().hour() == 13 ? 5 : 4);
         // Halves and quarters come in all together or not at all.
         const int length = m_period == ChartPeriod::Min5 ? 5 : 15;
         if (minute == 30)
-            return {index, 3, "HH:mm", m_period == ChartPeriod::Min60 ? 0 : 30 / length};
-        return minute % 15 == 0 ? Mark{index, 2, "HH:mm", 15 / length} : none;
+            return mark(3, m_period == ChartPeriod::Min60 ? 0 : 30 / length);
+        return mark(minute % 15 == 0 ? 2 : 0, 15 / length);
     }
     case ChartPeriod::Day:
-        if (newYear)
-            return {index, 9, "yyyy", 0};
-        if (newMonth)
-            return newQuarter ? Mark{index, 8, "yyyy-MM", 0} : Mark{index, 7, "yyyy-MM", 20};
-        return newWeek ? Mark{index, 6, "MM-dd", 5} : none;
+        // So do the days.
+        return newMonth ? mark(newYear ? 9 : 8) : mark(day != last ? 7 : 0, 8);
     case ChartPeriod::Week:
-        if (newYear)
-            return {index, 9, "yyyy", 0};
-        return newQuarter ? Mark{index, 8, "yyyy-MM", 0} : newMonth ? Mark{index, 7, "yyyy-MM", 4} : none;
     case ChartPeriod::Month:
-        if (newYear)
-            return {index, 9, "yyyy", 0};
-        return newMonth && day.month() == 7 ? Mark{index, 8, "yyyy-MM", 0} : newQuarter ? Mark{index, 7, "yyyy-MM", 3} : none;
+        return mark(newYear ? 9 : newMonth ? 8 : 0);
     }
-    return none;
+    return mark(0);
 }
 
 const QVector<CandleChartItem::Mark> &CandleChartItem::marks() const {
     const auto mark = [this](const auto &entries) {
-        const std::tuple of(int(m_period), m_timeZoneId, entries.size(), qint64(entries.isEmpty() ? 0 : entries.first().timestamp),
+        const std::tuple of(m_shown, int(m_period), m_timeZoneId, entries.size(), qint64(entries.isEmpty() ? 0 : entries.first().timestamp),
                             qint64(entries.isEmpty() ? 0 : entries.last().timestamp));
         if (of == m_marksOf)
             return;
@@ -623,11 +609,19 @@ const QVector<CandleChartItem::Mark> &CandleChartItem::marks() const {
         if (m_period != ChartPeriod::Min5 && m_period != ChartPeriod::Min15 && m_period != ChartPeriod::Min60)
             return;
         // Times wait until a day is wide enough for its date and one of them, or
-        // they would turn up here and there in the gaps between dates.
-        const qsizetype days = 1 + std::count_if(m_marks.cbegin(), m_marks.cend(), [](const Mark &m) { return m.weight >= 6; });
-        const int half = int((entries.size() + 2 * days - 1) / (2 * days));
+        // they would turn up here and there in the gaps between dates. The longest
+        // day counts, as one that has just begun would shorten an average.
+        qsizetype longest = 0;
+        qsizetype began = 0;
+        for (const Mark &m : m_marks)
+            if (m.weight >= 7) {
+                longest = std::max(longest, m.index - began);
+                began = m.index;
+            }
+        longest = std::max(longest, entries.size() - began);
+        const int half = std::max(1, int(longest / 2)); // Of an odd day the smaller, as both sides need it.
         for (Mark &m : m_marks)
-            if (m.weight < 6)
+            if (m.weight < 7)
                 m.every = m.every > 0 ? std::min(m.every, half) : half; // Fewer candles are the stricter demand.
     };
     if (candles())
@@ -641,55 +635,69 @@ QVector<CandleChartItem::TimeTick> CandleChartItem::timeTicks() const {
     const Layout area = layout();
     if (area.count == 0)
         return {};
+    QFont bold = labelFont();
+    bold.setBold(true);
     const QFontMetricsF metrics(labelFont());
+    const QFontMetricsF boldMetrics(bold);
     const double plotRight = area.price.right() / m_pixelRatio;
-    const double step = area.step / m_pixelRatio;
-    const double gap = candles() ? 28 : 32;
     const auto timestamp = [&](qsizetype index) { return candles() ? m_bars[index].timestamp : m_points[index].timestamp; };
-    const auto left = [&](qsizetype index, double width) { return center(area, index) / m_pixelRatio - width / 2; };
+    const auto left = [&](double center, double width) { return center / m_pixelRatio - width / 2; };
 
-    // All of the widest digit, so that a label's room doesn't depend on its date.
-    QHash<QLatin1StringView, double> widths;
-    const auto widthOf = [&](const char *format) {
-        double &width = widths[QLatin1StringView(format)];
-        if (width == 0) {
-            QString sample = QLatin1StringView(format);
-            for (QChar &c : sample)
-                if (c.isLetter())
-                    c = '8';
-            width = std::ceil(metrics.horizontalAdvance(sample));
-        }
-        return width;
-    };
-
-    // The heavier first, and from the newest back, so that neither moving the
-    // view nor loading older candles changes which of the equals are taken.
-    std::map<double, std::pair<double, const Mark *>> taken; // Right edges by left ones.
-    const QVector<Mark> &all = marks();
-    for (int weight = 9; weight > 0; --weight) {
-        for (auto mark = all.crbegin(); mark != all.crend(); ++mark) {
-            if (mark->weight != weight)
-                continue;
-            const double width = widthOf(mark->format);
-            if (width > plotRight || (mark->every > 0 && mark->every * step < width + gap))
-                continue;
-            double from = left(mark->index, width);
-            if (!candles()) // Which doesn't move, so its ends can be nudged into view.
-                from = std::clamp(from, 0.0, plotRight - width);
-            const auto next = taken.lower_bound(from);
-            if ((next != taken.end() && next->first < from + width + gap)
-                || (next != taken.begin() && std::prev(next)->second.first + gap > from))
-                continue;
-            taken.emplace(from, std::pair(from + width, &*mark));
+    // From the middle of one label to the next, whatever they say. In device
+    // pixels like the candles, so that no rounding depends on the view.
+    const double pitch = (m_labelPixelSize + 4) * 5 * m_pixelRatio;
+    // Every so many months get a label, by the fewest candles that takes. A month
+    // of 14 trading days, with a long holiday, still has room for its own.
+    int months = 1;
+    if (m_period == ChartPeriod::Day || m_period == ChartPeriod::Week || m_period == ChartPeriod::Month) {
+        const int bars = m_period == ChartPeriod::Day ? 16 : m_period == ChartPeriod::Week ? 4 : 1;
+        const int fewer = m_period == ChartPeriod::Day ? 2 : m_period == ChartPeriod::Week ? 1 : 0;
+        for (int each : {1, 2, 3, 6, 12}) { // The last leaves only the years.
+            months = each;
+            if ((bars * each - fewer) * area.step >= pitch)
+                break;
         }
     }
 
+    // The heavier first, and of the equals the older, but of the years the newer.
+    // So moving the view changes nothing, nor does loading older candles after
+    // the first heavier label.
+    std::map<double, const Mark *> taken; // By their middles.
+    const QVector<Mark> &all = marks();
+    const double inset = candles() ? 0 : std::ceil(metrics.horizontalAdvance("88:88")) / 2 * m_pixelRatio;
+    for (int weight = 9; weight > 0; --weight) {
+        for (qsizetype i = 0; i < all.size(); ++i) {
+            const Mark &mark = weight == 9 ? all[all.size() - 1 - i] : all[i];
+            if (mark.weight != weight || (weight == 8 && (mark.month - 1) % months != 0) || (mark.every > 0 && mark.every * area.step < pitch))
+                continue;
+            double at = center(area, mark.index);
+            if (!candles()) // Which doesn't move, so its ends can be nudged into view.
+                at = std::clamp(at, inset, std::max(inset, area.price.right() - inset));
+            const auto next = taken.lower_bound(at);
+            if ((next != taken.end() && next->first - at < pitch) || (next != taken.begin() && at - std::prev(next)->first < pitch))
+                continue;
+            taken.emplace(at, &mark);
+        }
+    }
+
+    const auto level = [](const Mark *mark) { return std::max(mark->weight, 6); }; // All times are one.
+    int finest = 9;
+    for (const auto &[at, mark] : taken)
+        finest = std::min(finest, level(mark));
+
     QVector<TimeTick> ticks;
-    for (const auto &[from, rest] : taken)
-        if (from >= 0 && rest.first <= plotRight)
-            ticks << TimeTick{rest.second->index,
-                              QDateTime::fromSecsSinceEpoch(timestamp(rest.second->index), m_timeZone).toString(QLatin1StringView(rest.second->format)),
-                              from, rest.first - from};
+    for (const auto &[at, mark] : taken) {
+        if (at < 0 || at > area.price.right())
+            continue;
+        const QDateTime time = QDateTime::fromSecsSinceEpoch(timestamp(mark->index), m_timeZone);
+        const QString text = mark->weight == 8 ? QLocale().standaloneMonthName(mark->month, QLocale::ShortFormat)
+                                               : time.toString(mark->weight == 9 ? "yyyy" : mark->weight == 7 ? "d" : "HH:mm");
+        const bool major = level(mark) > finest;
+        const double width = std::ceil((major ? boldMetrics : metrics).horizontalAdvance(text));
+        const double from = left(at, width);
+        if (from >= 0 && from + width <= plotRight)
+            ticks << TimeTick{mark->index, text, from, width, major};
+    }
     if (!ticks.isEmpty())
         return ticks;
 
@@ -697,8 +705,8 @@ QVector<CandleChartItem::TimeTick> CandleChartItem::timeTicks() const {
     for (qsizetype index : {area.first, area.first + area.count - 1}) {
         const QString text = timeText(timestamp(index));
         const double width = std::ceil(metrics.horizontalAdvance(text));
-        const double from = std::clamp(left(index, width), 0.0, std::max(0.0, plotRight - width));
-        if (width <= plotRight && (ticks.isEmpty() || from >= ticks.last().left + ticks.last().width + gap))
+        const double from = std::clamp(left(center(area, index), width), 0.0, std::max(0.0, plotRight - width));
+        if (width <= plotRight && (ticks.isEmpty() || from - ticks.last().left >= std::max(pitch / m_pixelRatio, width + 8)))
             ticks << TimeTick{index, text, from, width};
     }
     return ticks;
@@ -1147,8 +1155,13 @@ void CandleChartItem::paintLabels(QPainter *painter, const Layout &area) const {
     }
 
     const double volumeBottom = area.volume.bottom() / m_pixelRatio;
-    for (const TimeTick &tick : timeTicks())
+    QFont bold = font;
+    bold.setBold(true);
+    for (const TimeTick &tick : timeTicks()) {
+        painter->setFont(tick.major ? bold : font);
         painter->drawText(QRectF(tick.left, volumeBottom, tick.width + 1, height() - volumeBottom), Qt::AlignCenter, tick.text);
+    }
+    painter->setFont(font);
 
     painter->setRenderHint(QPainter::Antialiasing, true);
     painter->setPen(Qt::NoPen);

@@ -155,10 +155,10 @@
 ### 6.1 价格轴与时间轴鼠标缩放手感打磨
 - **价格轴（右轴）防抢拖 + 滚轮/触控板纵轴缩放**：
   - 移除右轴 `DragHandler` 的 `xAxis.enabled: false`（仍只消费 `activeTranslation.y`），防止人手轻微斜向拖拽时被底层画布 `drag` 抢走手势；
-  - 右轴增加极淡悬停底色（`Qt.alpha(win.ink, 0.04)`）与 `Qt.SizeVerCursor`，明确可交互反馈；
+  - 右轴增加 `Qt.SizeVerCursor`，明确可交互反馈（不加悬停底色）；
   - 右轴增加 `WheelHandler { acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad }`：指针悬停在价格轴上滚动直接调用 `scalePriceAxis(-angleDelta.y / 120 * 28)`（每格约 15%），不再穿透到底层变成横向时间缩放。
 - **时间轴（底轴）拖拽缩放 + 双击复位**：
-  - 在 `overlay` 之后补齐底轴交互区（`Qt.SizeHorCursor` + 极淡悬停底色）：左右拖拽以右边缘为锚点调用 `zoomAt(plot.right, -dx / 28)`（向左拖拉宽 K 线、向右拖压缩 K 线，与画面跟随手势同向）；双击（`ReleaseWithinBounds`）调用 `resetTimeAxis()` 仅恢复默认步长与默认右侧留白（保留手动纵轴）；
+  - 在 `overlay` 之后补齐底轴交互区（`Qt.SizeHorCursor`，不加悬停底色）：左右拖拽以右边缘为锚点调用 `zoomAt(plot.right, -dx / 28)`（向左拖拉宽 K 线、向右拖压缩 K 线，与画面跟随手势同向）；双击（`ReleaseWithinBounds`）调用 `resetTimeAxis()` 仅恢复默认步长与默认右侧留白（保留手动纵轴）；
   - `chartArea.still` 同步排除底轴拖拽态。
 
 ### 6.2 成交量显隐开关（`showVolume`）
@@ -184,5 +184,16 @@
 - **图表右键菜单**：非绘图态右键点击图表弹出贴合主题的极简 `Menu`（绘图态右键仍保持取消绘图，`chartMenu.visible` 并入 `win.busy`）：
   - 全部菜单项自定义 `win.paper` / `win.ink` / `win.line` 外观与自绘 `✓`（不用 `checkable` 避开二次点击取消勾选），不适用项用 `enabled: false`（不用 `visible: false` 避开 48px 空白），快捷键仅作右侧淡色文案展示（不绑 `Action.shortcut` 防冲突）：
   - 复权方式：前复权 / 不复权（K 线模式可用）
-  - 视图开关：显示成交量（`Alt+V`）、显示 OHLC 读数（`Alt+O`）、对数坐标（`Alt+L`，K 线模式可用）
+  - 视图开关：显示成交量（`Alt+V`）、显示 OHLC 读数（`Alt+O`）、对数坐标（`Alt+L`，K 线模式可用）、显示十字线、显示水印（后两项无快捷键）
   - 视图操作：恢复自动纵轴（手动纵轴时可用）、重置视图（`Alt+R`，K 线模式可用）
+
+### 6.5 十字线与水印
+- 十字线为 4:4 物理像素虚线，平移图表时保留并跟随指针；测距、拖画线、拖坐标轴时仍隐藏；
+- `Backend` 新增持久化属性 `showCrosshair`（默认 `true`）：关闭后十字线与光标胶囊隐藏，OHLC 读数仍跟随指针，画图态照常显示；
+- `Backend` 新增持久化属性 `showWatermark`（默认 `false`）：绘图区居中显示「标的名称, 周期」，为独立 QML Label，不重绘图表、不拦截输入。
+
+### 6.6 横轴时间标签（TradingView 式）
+- 标签只写变化的那一级：新年 `2026`、新月按界面语言（`2月` / `Feb`）、新日 `9`、时刻 `10:30`；十字线胶囊仍写完整时间；
+- 相邻标签中心距统一 ≥ `(labelPixelSize + 4) × 5`；年 > 月 > 日 > 时刻依次选取，同级从旧到新（年从新到旧），放不下的直接丢弃；
+- 月份按 1 / 2 / 3 / 6 的步长整体稀疏，都放不下时只剩年；日线的“日”与分钟线的时刻都是放得下才整体出现；
+- 比全部已选标签中最细一级更高的加粗；整点与半点同级，分时图不加粗。

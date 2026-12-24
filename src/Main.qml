@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
+import QtQuick.Shapes as Shapes
 import Omatick // qmllint disable import
 
 ApplicationWindow {
@@ -220,6 +221,27 @@ ApplicationWindow {
         antialiasing: rotation !== 0
     }
 
+    // One of the crosshair's two, along its longer side and as thick as the other.
+    // It only ever moves, so its path stays as it is.
+    component DashedLine: Shapes.Shape {
+        id: dashed
+        readonly property bool flat: width > height
+        Shapes.ShapePath {
+            strokeColor: Qt.alpha(win.ink, 0.45)
+            strokeWidth: Math.min(dashed.width, dashed.height)
+            strokeStyle: Shapes.ShapePath.DashLine
+            dashPattern: [4, 4]
+            capStyle: Shapes.ShapePath.FlatCap
+            fillColor: "transparent"
+            startX: dashed.flat ? 0 : dashed.width / 2
+            startY: dashed.flat ? dashed.height / 2 : 0
+            PathLine {
+                x: dashed.flat ? dashed.width : dashed.width / 2
+                y: dashed.flat ? dashed.height / 2 : dashed.height
+            }
+        }
+    }
+
     // A drawing, or one in the making: a line, or a rectangle between the corners.
     component Shape: Item {
         id: shape
@@ -430,6 +452,7 @@ ApplicationWindow {
                     spacing: 10
 
                     Label {
+                        id: selectedName
                         objectName: "selectedName"
                         // Takes what it needs and gives way first; the extended
                         // hours' quote takes the rest.
@@ -678,22 +701,29 @@ ApplicationWindow {
                                 return false
                         return true
                     }
+                    // The pointer. The hover handler loses sight of it during a pan and for
+                    // a moment after, so it is where the last of the two saw it move, which
+                    // may be outside the chart.
+                    readonly property bool over: drag.active || hover.hovered && chart.contains(at)
+                    property point at
+                    onOverChanged: inspect()
+                    onAtChanged: inspect()
                     function inspect() {
-                        const found = hover.hovered && !drag.active ? chart.inspectAt(hover.point.position.x) : { valid: false }
+                        const found = over ? chart.inspectAt(at.x) : { valid: false }
                         // Most moves stay on the same candle, and rebuild nothing.
                         if (!sameCursor(found, cursor))
                             cursor = found
                     }
-                    // Not while something is being dragged, which the crosshair would only blur.
+                    // Not while something is being dragged.
                     readonly property bool still: !drag.active && !measure.active && !axisDrag.active && !timeAxisDrag.active && win.dragged === null
                     // The very place of the pointer, or while drawing where a click would
                     // put a point: with Ctrl on the candle's nearest price.
                     readonly property var aim: {
                         void chart.layoutRevision
-                        return hover.hovered ? chart.pointAt(hover.point.position.x, hover.point.position.y,
-                                                             win.drawTool !== "" && (hover.point.modifiers & Qt.ControlModifier) !== 0) : { valid: false }
+                        return over ? chart.pointAt(at.x, at.y, win.drawTool !== "" && (hover.point.modifiers & Qt.ControlModifier) !== 0) : { valid: false }
                     }
-                    readonly property bool aiming: still && (aim.inPlot ?? false)
+                    // Of the drags only a pan keeps the crosshair, and drawing always has it.
+                    readonly property bool aiming: (still || drag.active) && over && (backend.showCrosshair || win.drawTool !== "") && (aim.inPlot ?? false)
                     // Under the pointer, or else of the last visible candle.
                     readonly property var read: {
                         void chart.layoutRevision
@@ -734,8 +764,7 @@ ApplicationWindow {
 
                         HoverHandler {
                             id: hover
-                            onPointChanged: chartArea.inspect()
-                            onHoveredChanged: chartArea.inspect()
+                            onPointChanged: if (!drag.active) chartArea.at = point.position
                         }
                         WheelHandler {
                             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
@@ -749,7 +778,12 @@ ApplicationWindow {
                             acceptedModifiers: active ? Qt.KeyboardModifierMask : Qt.NoModifier
                             yAxis.enabled: !chart.autoScale
                             property point moved
-                            onActiveChanged: { moved = Qt.point(0, 0); chartArea.inspect() }
+                            onActiveChanged: {
+                                moved = Qt.point(0, 0)
+                                if (active)
+                                    chartArea.at = centroid.position
+                            }
+                            onCentroidChanged: if (active) chartArea.at = centroid.position
                             onActiveTranslationChanged: {
                                 chart.pan(activeTranslation.x - moved.x, activeTranslation.y - moved.y)
                                 moved = Qt.point(activeTranslation.x, activeTranslation.y)
@@ -781,24 +815,39 @@ ApplicationWindow {
                         function onChanged() { chart.update() }
                     }
 
+                    Label {
+                        objectName: "watermark"
+                        visible: backend.showWatermark && !chart.empty
+                        x: chart.x + 16
+                        y: chart.y
+                        width: overlay.plot.width - 32
+                        height: overlay.plot.height
+                        text: selectedName.text + ", " + win.periods[backend.chartPeriod]
+                        textFormat: Text.PlainText
+                        color: Qt.alpha(win.ink, 0.06)
+                        font.pixelSize: 72
+                        fontSizeMode: Text.HorizontalFit
+                        elide: Text.ElideRight
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+
                     // The crosshair is its own items, so it never repaints the chart.
-                    Rectangle {
+                    DashedLine {
                         objectName: "crosshair"
                         visible: chartArea.cursor.valid && chartArea.aiming
                         x: visible ? chart.x + Math.floor(chartArea.cursor.snapX * chart.pixelRatio) / chart.pixelRatio : 0
                         y: chart.y
                         width: 1 / chart.pixelRatio
                         height: overlay.plot.height
-                        color: Qt.alpha(win.ink, 0.45)
                     }
-                    Rectangle {
+                    DashedLine {
                         objectName: "cursorLine"
                         visible: chartArea.aiming
                         x: chart.x
                         y: visible ? chart.y + Math.floor(chartArea.aim.y * chart.pixelRatio) / chart.pixelRatio : 0
                         width: overlay.plot.width
                         height: 1 / chart.pixelRatio
-                        color: Qt.alpha(win.ink, 0.45)
                     }
 
                     // So are the drawings. Nothing here takes a press but the
@@ -1215,8 +1264,7 @@ ApplicationWindow {
                         y: chart.y
                         width: chart.width - overlay.plot.right
                         height: overlay.plot.height
-                        Rectangle { anchors.fill: parent; color: Qt.alpha(win.ink, axisHover.hovered ? 0.04 : 0) }
-                        HoverHandler { id: axisHover; enabled: backend.chartPeriod > 0; cursorShape: Qt.SizeVerCursor }
+                        HoverHandler { enabled: backend.chartPeriod > 0; cursorShape: Qt.SizeVerCursor }
                         WheelHandler {
                             enabled: backend.chartPeriod > 0
                             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
@@ -1249,8 +1297,7 @@ ApplicationWindow {
                         y: chart.y + overlay.plot.bottom
                         width: overlay.plot.width
                         height: chart.height - overlay.plot.bottom
-                        Rectangle { anchors.fill: parent; color: Qt.alpha(win.ink, timeAxisHover.hovered ? 0.04 : 0) }
-                        HoverHandler { id: timeAxisHover; enabled: backend.chartPeriod > 0; cursorShape: Qt.SizeHorCursor }
+                        HoverHandler { enabled: backend.chartPeriod > 0; cursorShape: Qt.SizeHorCursor }
                         DragHandler {
                             id: timeAxisDrag
                             enabled: backend.chartPeriod > 0
@@ -1556,6 +1603,18 @@ ApplicationWindow {
             keys: "Alt+O"
             chosen: backend.showOhlc
             onTriggered: backend.toggleShowOhlc()
+        }
+        Entry {
+            objectName: "crosshairMenuItem"
+            text: qsTr("Show the crosshair")
+            chosen: backend.showCrosshair
+            onTriggered: backend.toggleShowCrosshair()
+        }
+        Entry {
+            objectName: "watermarkMenuItem"
+            text: qsTr("Show the watermark")
+            chosen: backend.showWatermark
+            onTriggered: backend.toggleShowWatermark()
         }
         Entry {
             objectName: "logMenuItem"
