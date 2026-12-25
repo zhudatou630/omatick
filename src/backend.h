@@ -67,6 +67,13 @@ class Backend : public QObject {
     Q_PROPERTY(bool drawingMagnet READ drawingMagnet NOTIFY drawingMagnetChanged)
     // Whether a tool stays in hand after it has drawn.
     Q_PROPERTY(bool keepDrawingTool READ keepDrawingTool NOTIFY keepDrawingToolChanged)
+    // The user's own colors as "#RRGGBB", to pick from. What has one keeps its code,
+    // so it stays as it is when the color is removed here.
+    Q_PROPERTY(QStringList ownColors READ ownColors NOTIFY ownColorsChanged)
+    Q_PROPERTY(int maximumOwnColors READ maximumOwnColors CONSTANT)
+    // In percent, as omatick::DefaultRightMargin.
+    Q_PROPERTY(int rightMargin READ rightMargin WRITE setRightMargin NOTIFY rightMarginChanged)
+    Q_PROPERTY(int verticalMargin READ verticalMargin WRITE setVerticalMargin NOTIFY verticalMarginChanged)
     Q_PROPERTY(bool showWatermark READ showWatermark NOTIFY showWatermarkChanged)
     // An omatick::AdjustType.
     Q_PROPERTY(int adjustType READ adjustType NOTIFY adjustTypeChanged)
@@ -132,6 +139,11 @@ public:
     bool logScale() const { return m_logScale; }
     void setLogScale(bool log);
     bool showCrosshair() const { return m_showCrosshair; }
+    static constexpr int MaximumOwnColors = 8;
+    int maximumOwnColors() const { return MaximumOwnColors; }
+    QStringList ownColors() const { return m_ownColors; }
+    int rightMargin() const { return m_rightMargin; }
+    int verticalMargin() const { return m_verticalMargin; }
     bool showWatermark() const { return m_showWatermark; }
     bool showLastPriceLine() const { return m_showLastPriceLine; }
     bool showDrawingTools() const { return m_showDrawingTools; }
@@ -171,6 +183,10 @@ public:
     Q_INVOKABLE void toggleShowVolume();
     Q_INVOKABLE void toggleShowCrosshair();
     Q_INVOKABLE void toggleShowWatermark();
+    Q_INVOKABLE void addOwnColor(const QString &code);
+    Q_INVOKABLE void removeOwnColor(int index);
+    void setRightMargin(int percent);
+    void setVerticalMargin(int percent);
     Q_INVOKABLE void toggleShowLastPriceLine();
     Q_INVOKABLE void toggleShowDrawingTools();
     Q_INVOKABLE void toggleDrawingMagnet();
@@ -238,6 +254,9 @@ signals:
     void logScaleChanged();
     void showCrosshairChanged();
     void showWatermarkChanged();
+    void ownColorsChanged();
+    void rightMarginChanged();
+    void verticalMarginChanged();
     void showLastPriceLineChanged();
     void showDrawingToolsChanged();
     void drawingMagnetChanged();
@@ -337,6 +356,10 @@ private:
     bool m_logScale = true;
     bool m_showCrosshair = true;
     bool m_showWatermark = false;
+    bool keepOwnColor(const QString &code);
+    QStringList m_ownColors;
+    int m_rightMargin = omatick::DefaultRightMargin;
+    int m_verticalMargin = omatick::DefaultVerticalMargin;
     bool m_showLastPriceLine = true;
     bool m_showDrawingTools = true;
     bool m_drawingMagnet = false;
@@ -412,5 +435,5 @@ private:
     QVector<ChartController *> m_charts;
     // Last, as they use all of the above from their first moment to their last.
     SymbolGroup m_defaultGroup{this};
-    ChartController m_primaryChart{this, &m_defaultGroup};
+    ChartController m_primaryChart{this, &m_defaultGroup, omatick::ChartPeriod::Day};
 };

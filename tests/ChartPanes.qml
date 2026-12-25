@@ -18,6 +18,7 @@ ApplicationWindow {
         isLight: win.light; rightToLeft: false; chartPalette: ["#E2B76A", "#7AB8D9", "#C48EC4", "#8E97A4", "#7BBF9A", "#D98A6C"]
         connected: true; connectionState: 2
         showOhlc: !win.bare; showVolume: true; showCrosshair: true; showWatermark: !win.bare; showLastPriceLine: true
+        rightMargin: 7; verticalMargin: 8
         drawingMagnet: false; hideDrawings: false; keepTool: false; drawTool: win.drawTool
         periods: ["Intraday", "5m", "15m", "60m", "Day", "Week", "Month"]; tools: [{ tool: "trend", name: "Trendline" }]
         active: win.current === this

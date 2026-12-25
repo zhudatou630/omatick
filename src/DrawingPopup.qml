@@ -88,42 +88,30 @@ Popup {
         Item { id: inside; anchors.fill: parent }
         TapHandler { margin: 2; onTapped: choice.picked() }
     }
-    // The palette's colors, and before them the kind's own where that is none of them.
-    component Colors: RowLayout {
-        id: colors
+    component Colors: ColumnLayout {
+        id: tones
         required property string name
         required property string text
-        required property int value
+        required property var value
         property int own: -1
-        signal picked(int value)
+        signal picked(var value)
         Layout.fillWidth: true
-        spacing: 8
-        Heading { text: colors.text }
-        Repeater {
-            model: popup.colors.length + 1
-            delegate: Rectangle {
-                id: swatch
-                required property int index
-                readonly property int value: index - 1
-                readonly property bool chosen: (colors.value < 0 ? colors.own : colors.value) === value
-                objectName: colors.name + index
-                visible: value >= 0 || colors.own < 0
-                implicitWidth: 18
-                implicitHeight: 18
-                radius: Math.min(5, theme.radius)
-                color: "transparent"
-                border.color: chosen ? popup.ink : "transparent"
-                Accessible.role: Accessible.RadioButton
-                Accessible.name: colors.text + " " + (index + 1)
-                Accessible.checked: chosen
-                Accessible.onPressAction: colors.picked(value)
-                Rectangle {
-                    anchors { fill: parent; margins: 3 }
-                    radius: Math.min(3, theme.radius)
-                    color: swatch.value < 0 ? popup.ink : popup.colors[swatch.value]
-                }
-                TapHandler { margin: 3; onTapped: colors.picked(swatch.value) }
-            }
+        spacing: 6
+        Heading { text: tones.text }
+        ColorPick {
+            Layout.fillWidth: true
+            name: tones.name
+            text: tones.text
+            colors: popup.colors
+            value: tones.value
+            own: tones.own
+            paper: popup.paper
+            faint: popup.faint
+            ink: popup.ink
+            line: popup.highlight
+            accentInk: popup.accentInk
+            home: content
+            onPicked: value => tones.picked(value)
         }
     }
     // A line as it would be drawn.
@@ -187,6 +175,9 @@ Popup {
         ScrollIndicator.vertical: ScrollIndicator {}
         LayoutMirroring.enabled: popup.rightToLeft
         LayoutMirroring.childrenInherit: true
+
+        // A press beside a field is done with it, which takes what was typed.
+        PointHandler { onActiveChanged: if (active) popup.contentItem.forceActiveFocus() }
 
         ColumnLayout {
             id: column

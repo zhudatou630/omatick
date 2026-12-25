@@ -6,7 +6,7 @@ defineIndicator({
         { key: "method", label: "Method", type: "enum", options: ["SMA", "EMA"], default: "SMA" },
         { key: "periods", label: "Periods", type: "string", default: "5,10,20,60" },
         { key: "width", label: "Width", type: "number", min: 1, max: 3, step: 0.5, default: 1 },
-        { key: "colors", label: "Colors", type: "colors", default: [0, 1, 2, 3] }
+        { key: "colors", label: "Colors", type: "colors", of: "periods", default: [0, 1, 2, 3, 4, 5] }
     ],
     compute(bars, p, ta) {
         const periods = p.periods.split(/[\s,，]+/).filter(text => text !== "").map(text => {

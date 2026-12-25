@@ -15,7 +15,9 @@
 #include "chartcontroller.h"
 #include "markettypes.h"
 
-// The intraday line or the candles of one security, with volume below. It
+// The intraday line or the candles of one security, with volume below. The
+// intraday chart is about the change since the previous close: that has the left
+// axis, and the prices of the same places are on the right. It
 // draws no crosshair: QML asks inspectAt() what is under the pointer and draws
 // the lines and the readout itself, so moving the pointer never repaints the
 // chart.
@@ -47,6 +49,11 @@ class CandleChartItem : public QQuickPaintedItem {
     Q_PROPERTY(QColor downColor READ downColor WRITE setDownColor NOTIFY downColorChanged)
     // Without the volume the prices take its room.
     Q_PROPERTY(bool showVolume READ showVolume WRITE setShowVolume NOTIFY showVolumeChanged)
+    // The room beside the newest candle, in percent of the width at any zoom, and
+    // that above and below the prices, each in percent of the height. The volume
+    // has some more below.
+    Q_PROPERTY(int rightMargin READ rightMargin WRITE setRightMargin NOTIFY rightMarginChanged)
+    Q_PROPERTY(int verticalMargin READ verticalMargin WRITE setVerticalMargin NOTIFY verticalMarginChanged)
     // Only the line across the candles; its price stays on the axis.
     Q_PROPERTY(bool showLastPriceLine READ showLastPriceLine WRITE setShowLastPriceLine NOTIFY showLastPriceLineChanged)
     // Outlines a rising candle instead of filling it.
@@ -76,9 +83,6 @@ class CandleChartItem : public QQuickPaintedItem {
     Q_PROPERTY(int paintCount READ paintCount NOTIFY paintCountChanged)
 
 public:
-    // How many candles would fit between the newest one and the right edge.
-    static constexpr int DefaultRightMargin = 8;
-
     explicit CandleChartItem(QQuickItem *parent = nullptr);
 
     // Both take oldest first, and drop entries whose prices aren't usable.
@@ -135,11 +139,11 @@ public:
     Q_INVOKABLE void resetTimeAxis();
     // The automatic price axis as well.
     Q_INVOKABLE void resetView();
-    bool awayFromLatest() const { return candles() && (rightOffset() > 0 || rightOffset() < -(DefaultRightMargin + 2)); }
+    bool awayFromLatest() const { return candles() && (rightOffset() > 0 || rightOffset() < -(usualRoom() + 2)); }
     bool autoScale() const { return !m_manualScale; }
     // How many candles are off the right edge; below zero, how many more would
     // fit beside the newest one.
-    int rightOffset() const { return int(std::lround(m_rightOffset)); }
+    int rightOffset() const { return m_resting ? -usualRoom() : int(std::lround(m_rightOffset)); }
     double barStep() const { return m_barStep; }
 
     // A label under the chart, in QML's pixels.
@@ -154,6 +158,15 @@ public:
     // saying only what is new: "2026", "Feb", "9" or "10:30". Which ones doesn't
     // depend on the view, so they stick to their candles in a drag.
     QVector<TimeTick> timeTicks() const;
+
+    // A round change since the previous close, beside the intraday chart, and the
+    // price it is, at y in QML's pixels.
+    struct ChangeTick {
+        double percent;
+        double price;
+        double y;
+    };
+    QVector<ChangeTick> changeTicks() const;
 
     void paint(QPainter *painter) override;
 
@@ -173,6 +186,8 @@ public:
     QColor upColor() const { return m_upColor; }
     QColor downColor() const { return m_downColor; }
     bool showVolume() const { return m_showVolume; }
+    int rightMargin() const { return m_rightMargin; }
+    int verticalMargin() const { return m_verticalMargin; }
     bool showLastPriceLine() const { return m_showLastPriceLine; }
     bool hollowRises() const { return m_hollowRises; }
     QColor accentColor() const { return m_accentColor; }
@@ -200,6 +215,8 @@ public:
     void setUpColor(const QColor &color) { assign(m_upColor, color, &CandleChartItem::upColorChanged); }
     void setDownColor(const QColor &color) { assign(m_downColor, color, &CandleChartItem::downColorChanged); }
     void setShowVolume(bool show);
+    void setRightMargin(int percent);
+    void setVerticalMargin(int percent);
     void setShowLastPriceLine(bool show) { assign(m_showLastPriceLine, show, &CandleChartItem::showLastPriceLineChanged); }
     void setHollowRises(bool hollow) { assign(m_hollowRises, hollow, &CandleChartItem::hollowRisesChanged); }
     void setAccentColor(const QColor &color) { assign(m_accentColor, color, &CandleChartItem::accentColorChanged); }
@@ -226,6 +243,8 @@ signals:
     void upColorChanged();
     void downColorChanged();
     void showVolumeChanged();
+    void rightMarginChanged();
+    void verticalMarginChanged();
     void showLastPriceLineChanged();
     void hollowRisesChanged();
     void accentColorChanged();
@@ -289,7 +308,16 @@ private:
     // for dividends gives very old bars. Those keep their slot, empty.
     static bool drawable(const omatick::CandleBar &bar, bool log) { return !log || std::min({bar.open, bar.high, bar.low, bar.close}) > 0; }
     void viewChanged();
+    double roomAbove() const { return m_verticalMargin / 100.0; }
     double roomBelow() const;
+    double textScale() const; // Of the margins for the labels, in device pixels.
+    double plotLeft() const;
+    double plotWidth() const;
+    int candleStep() const { return std::max(2, qRound(m_barStep * m_pixelRatio)); }
+    int usualRoom() const; // The right margin in candles, as wide as they are now.
+    // Where a move of the view begins, with the part of a candle that isn't seen yet.
+    double movingOffset() const { return std::lround(m_rightOffset) == rightOffset() ? m_rightOffset : rightOffset(); }
+    bool hasPercentAxis() const { return !candles() && m_prevClose > 0; }
     double center(const Layout &layout, qsizetype index) const;
     // The visible candle or point nearest to x, in device pixels.
     qsizetype nearest(const Layout &layout, double x) const;
@@ -316,6 +344,7 @@ private:
     void paintIndicators(QPainter *painter, const Layout &layout) const;
     void paintIntraday(QPainter *painter, const Layout &layout) const;
     void paintLabels(QPainter *painter, const Layout &layout) const;
+    void paintPercentLabels(QPainter *painter, double lastY, double labelHeight) const;
 
     QPointer<ChartController> m_controller;
     QMetaObject::Connection m_indicatorsChanged; // To the engine, which outlives a controller.
@@ -331,7 +360,8 @@ private:
     qreal m_pixelRatio = 1;
     // Neither is rounded until it is drawn, so rounding never adds up.
     double m_barStep = 8; // In QML's pixels.
-    double m_rightOffset = -DefaultRightMargin;
+    double m_rightOffset = 0; // While resting, only where it was when that began.
+    bool m_resting = true; // At the newest candle with the usual room beside it, however much that is.
     // The last candle in view when the adjustment changed, until the view is back
     // there; 0 when there is nothing to go back to.
     qint64 m_keptTime = 0;
@@ -349,6 +379,8 @@ private:
     QColor m_upColor{"#B5B5B5"};
     QColor m_downColor{"#28579C"};
     bool m_showVolume = true;
+    int m_rightMargin = omatick::DefaultRightMargin;
+    int m_verticalMargin = omatick::DefaultVerticalMargin;
     bool m_showLastPriceLine = true;
     bool m_hollowRises = false;
     QColor m_accentColor{"#FFD60A"};

@@ -307,10 +307,9 @@ Item {
     }
 
     // The color a drawing has been given, or else the one it would have.
-    function toneOf(line, usual) {
-        const color = line?.style?.color ?? -1
-        return color < 0 ? usual : host.drawingPalette[color]
-    }
+    function toneOf(line, usual) { return shade(line?.style?.color ?? -1, usual) }
+    // Of a number in the palette, or a color's own code.
+    function shade(color, usual) { return typeof color === "string" ? color : color < 0 ? usual : host.drawingPalette[color] }
     // In whole pixels of the screen, and the thinnest is just one of them.
     function hairline(width) { return (width > 1 ? Math.round(width * view.pixelRatio) : 1) / view.pixelRatio }
     // How far before a line it begins to be in its middle, in those as well.
@@ -420,8 +419,8 @@ Item {
         required property var look
         readonly property var nothing: ({ x1: 0, x2: 0, y1: 0, y2: 0, other: { y1: 0 }, reward: 0, gain: 0, loss: 0, strokes: [] })
         // Whichever of the two is the target.
-        readonly property color above: overlay.host.drawingPalette[look.color < 0 ? 4 : look.color]
-        readonly property color below: overlay.host.drawingPalette[look.color2 < 0 ? 6 : look.color2]
+        readonly property color above: overlay.shade(look.color, overlay.host.drawingPalette[4])
+        readonly property color below: overlay.shade(look.color2, overlay.host.drawingPalette[6])
         readonly property bool long: at.y2 > at.y1
         readonly property color targetTone: long ? above : below
         readonly property color stopTone: long ? below : above
@@ -656,6 +655,7 @@ Item {
     DashedLine {
         objectName: "cursorLine"
         visible: overlay.aiming
+        x: overlay.plot.left
         y: visible ? Math.floor(overlay.aim.y * overlay.view.pixelRatio) / overlay.view.pixelRatio : 0
         width: overlay.plot.width
         height: 1 / overlay.view.pixelRatio
@@ -886,6 +886,17 @@ Item {
         shown: overlay.aiming
         lineY: overlay.aim.y ?? 0
         text: shown ? overlay.host.number(overlay.aim.price, overlay.view.priceDecimals) : ""
+        filled: !cursorPercentTag.shown
+    }
+    // On the intraday chart's left axis, where the price is second to it.
+    PriceTag {
+        id: cursorPercentTag
+        objectName: "cursorPercentTag"
+        shown: overlay.aiming && overlay.plot.left > 0
+        lineY: overlay.aim.y ?? 0
+        x: 2
+        width: overlay.plot.left - 6
+        text: shown ? overlay.host.percent((overlay.aim.price / overlay.view.prevClose - 1) * 100) : ""
     }
     TimeTag {
         objectName: "cursorTimeTag"

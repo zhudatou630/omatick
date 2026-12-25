@@ -52,18 +52,13 @@ QJsonArray builtinParams(const QString &id) {
         { "key": "method", "label": "Method", "type": "enum", "options": ["SMA", "EMA"], "default": "SMA" },
         { "key": "periods", "label": "Periods", "type": "string", "default": "5,10,20,60" },
         { "key": "width", "label": "Width", "type": "number", "min": 1, "max": 3, "step": 0.5, "default": 1 },
-        { "key": "colors", "label": "Colors", "type": "colors", "default": [0, 1, 2, 3] }
+        { "key": "colors", "label": "Colors", "type": "colors", "of": "periods", "default": [0, 1, 2, 3, 4, 5] }
     ])" : R"([
         { "key": "period", "label": "Period", "type": "number", "min": 2, "max": 200, "step": 1, "default": 20 },
         { "key": "multiplier", "label": "Multiplier", "type": "number", "min": 0.5, "max": 5, "step": 0.5, "default": 2 },
         { "key": "width", "label": "Width", "type": "number", "min": 1, "max": 3, "step": 0.5, "default": 1 },
         { "key": "color", "label": "Color", "type": "color", "default": 1 }
     ])").array();
-}
-
-QColor hexColor(const QString &text) {
-    static const QRegularExpression hex("^#[0-9a-fA-F]{6}$");
-    return hex.match(text).hasMatch() ? QColor(text) : QColor();
 }
 
 bool isColor(const QJsonValue &value) {

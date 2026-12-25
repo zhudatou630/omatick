@@ -104,6 +104,10 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
         m_logScale = preferences["logScale"].toBool(true);
         m_showCrosshair = preferences["showCrosshair"].toBool(true);
         m_showWatermark = preferences["showWatermark"].toBool(false);
+        for (const QJsonValue &code : preferences["ownColors"].toArray())
+            keepOwnColor(code.toString());
+        m_rightMargin = std::clamp(preferences["rightMargin"].toInt(m_rightMargin), 0, omatick::MaximumRightMargin);
+        m_verticalMargin = std::clamp(preferences["verticalMargin"].toInt(m_verticalMargin), 0, omatick::MaximumVerticalMargin);
         m_showLastPriceLine = preferences["showLastPriceLine"].toBool(true);
         m_showDrawingTools = preferences["showDrawingTools"].toBool(true);
         m_drawingMagnet = preferences["drawingMagnet"].toBool(false);
@@ -554,6 +558,49 @@ void Backend::toggleShowCrosshair() {
     savePreferences();
 }
 
+// Whether it is a color, a new one, and there is room for it.
+bool Backend::keepOwnColor(const QString &code) {
+    const QColor color = omatick::hexColor(code);
+    const QString name = color.name().toUpper();
+    if (!color.isValid() || m_ownColors.size() >= MaximumOwnColors || m_ownColors.contains(name))
+        return false;
+    m_ownColors << name;
+    return true;
+}
+
+void Backend::addOwnColor(const QString &code) {
+    if (!keepOwnColor(code))
+        return;
+    emit ownColorsChanged();
+    savePreferences();
+}
+
+void Backend::removeOwnColor(int index) {
+    if (index < 0 || index >= m_ownColors.size())
+        return;
+    m_ownColors.removeAt(index);
+    emit ownColorsChanged();
+    savePreferences();
+}
+
+void Backend::setRightMargin(int percent) {
+    percent = std::clamp(percent, 0, omatick::MaximumRightMargin);
+    if (percent == m_rightMargin)
+        return;
+    m_rightMargin = percent;
+    emit rightMarginChanged();
+    savePreferences();
+}
+
+void Backend::setVerticalMargin(int percent) {
+    percent = std::clamp(percent, 0, omatick::MaximumVerticalMargin);
+    if (percent == m_verticalMargin)
+        return;
+    m_verticalMargin = percent;
+    emit verticalMarginChanged();
+    savePreferences();
+}
+
 void Backend::toggleShowWatermark() {
     m_showWatermark = !m_showWatermark;
     emit showWatermarkChanged();
@@ -628,6 +675,9 @@ void Backend::savePreferences() {
     preferences["logScale"] = m_logScale;
     preferences["showCrosshair"] = m_showCrosshair;
     preferences["showWatermark"] = m_showWatermark;
+    preferences["ownColors"] = QJsonArray::fromStringList(m_ownColors);
+    preferences["rightMargin"] = m_rightMargin;
+    preferences["verticalMargin"] = m_verticalMargin;
     preferences["showLastPriceLine"] = m_showLastPriceLine;
     preferences["showDrawingTools"] = m_showDrawingTools;
     preferences["drawingMagnet"] = m_drawingMagnet;

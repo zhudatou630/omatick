@@ -32,6 +32,12 @@ enum class ConnectionState {
     AuthError,
 };
 
+// The room a chart leaves free, in percent of its width and height.
+inline constexpr int DefaultRightMargin = 7;
+inline constexpr int MaximumRightMargin = 50;
+inline constexpr int DefaultVerticalMargin = 8;
+inline constexpr int MaximumVerticalMargin = 30;
+
 // Everything after Intraday is drawn as candles.
 enum class ChartPeriod {
     Intraday = 0,
@@ -103,6 +109,11 @@ struct IntradayPoint {
     double turnover = 0.0;
 };
 
+// Of "#RRGGBB" and nothing else.
+inline QColor hexColor(const QString &text) {
+    return text.size() == 7 && text.startsWith('#') ? QColor::fromString(text) : QColor();
+}
+
 // One of a retracement's lines.
 struct FibLevel {
     double ratio = 0.0;
@@ -112,7 +123,10 @@ struct FibLevel {
 
 // How a drawing looks. A kind that hasn't one of these has its default.
 struct DrawingStyle {
-    int color = -1;  // Into the palette for drawings, below zero for the kind's own.
+    // Into the palette for drawings, below zero for the kind's own, or from
+    // CustomColor on that and a color's RGB.
+    static constexpr int CustomColor = 0x1000000;
+    int color = -1;
     int color2 = -1; // Of a ratio's part under the entry, the other being for that above it.
     int width = 1;   // 1 to 3.
     bool dashed = false;

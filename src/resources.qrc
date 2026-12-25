@@ -15,6 +15,8 @@
         <file alias="IndicatorPopup.qml">IndicatorPopup.qml</file>
         <file alias="SettingsPopup.qml">SettingsPopup.qml</file>
         <file alias="Check.qml">Check.qml</file>
+        <file alias="Swatch.qml">Swatch.qml</file>
+        <file alias="ColorPick.qml">ColorPick.qml</file>
         <file alias="indicators/ma.js">indicators/ma.js</file>
         <file alias="indicators/boll.js">indicators/boll.js</file>
         <file alias="omatick.svg">../share/omatick.svg</file>

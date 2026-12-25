@@ -19,9 +19,22 @@ constexpr std::array<const char *, 6> kindNames{"trend", "rect", "vline", "chann
 
 const QVector<FibLevel> usualLevels{{0}, {0.236}, {0.382}, {0.5}, {0.618}, {0.786}, {1}, {1.272, false}, {1.618, false}, {2.618, false}};
 
+// As QML and the files have it: a number, or a color's code.
+QVariant colorOut(int color) {
+    return color < DrawingStyle::CustomColor ? QVariant(color) : QVariant(QColor(QRgb(color)).name());
+}
+
+int colorIn(const QVariant &value) {
+    if (const QColor custom = omatick::hexColor(value.toString()); custom.isValid())
+        return DrawingStyle::CustomColor + int(custom.rgb() & 0xffffff);
+    bool number = false;
+    const int index = value.toInt(&number);
+    return number ? index : -1;
+}
+
 void fit(DrawingStyle &style, const QString &kind) {
     const bool area = kind == "rect" || kind == "channel";
-    const auto color = [](int index) { return index >= 0 && index < 7 ? index : -1; };
+    const auto color = [](int index) { return (index >= 0 && index < 7) || (index >= DrawingStyle::CustomColor && index < 2 * DrawingStyle::CustomColor) ? index : -1; };
     style.color = color(style.color);
     style.color2 = kind == "ratio" ? color(style.color2) : -1;
     style.width = std::clamp(style.width, 1, 3);
@@ -106,14 +119,14 @@ QVariantMap toMap(const DrawingStyle &style) {
     QVariantList levels;
     for (const FibLevel &level : style.levels)
         levels << QVariantMap{{"ratio", level.ratio}, {"shown", level.shown}};
-    return {{"color", style.color}, {"color2", style.color2}, {"width", style.width}, {"dashed", style.dashed},
+    return {{"color", colorOut(style.color)}, {"color2", colorOut(style.color2)}, {"width", style.width}, {"dashed", style.dashed},
             {"border", style.border}, {"fill", style.fill}, {"ratios", style.ratios},
             {"percents", style.percents}, {"prices", style.prices}, {"joined", style.joined}, {"levels", levels}};
 }
 
 void change(DrawingStyle &style, const QVariantMap &changes, const QString &kind) {
-    style.color = changes.value("color", style.color).toInt();
-    style.color2 = changes.value("color2", style.color2).toInt();
+    style.color = colorIn(changes.value("color", style.color));
+    style.color2 = colorIn(changes.value("color2", style.color2));
     style.width = changes.value("width", style.width).toInt();
     style.dashed = changes.value("dashed", style.dashed).toBool();
     style.border = changes.value("border", style.border).toBool();

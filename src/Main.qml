@@ -447,6 +447,8 @@ ApplicationWindow {
                     showVolume: backend.showVolume
                     showCrosshair: backend.showCrosshair
                     showWatermark: backend.showWatermark
+                    rightMargin: backend.rightMargin
+                    verticalMargin: backend.verticalMargin
                     showLastPriceLine: backend.showLastPriceLine
                     drawingMagnet: backend.drawingMagnet
                     hideDrawings: win.hideDrawings

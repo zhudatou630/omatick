@@ -87,23 +87,6 @@ Popup {
         home: popup.contentItem
     }
 
-    // A color of the palette, or a script's own; a click takes the palette's next.
-    component Swatch: Rectangle {
-        id: swatch
-        property var value: 0
-        property string label
-        signal picked(int next)
-        function step() { picked(typeof value === "number" ? (value + 1) % popup.chartPalette.length : 0) }
-        width: 16
-        height: 16
-        radius: Math.min(4, theme.radius)
-        color: typeof value === "number" ? popup.chartPalette[value] : value
-        Accessible.role: Accessible.Button
-        Accessible.name: label
-        Accessible.onPressAction: step()
-        TapHandler { margin: 3; onTapped: swatch.step() }
-    }
-
     contentItem: Flickable {
         implicitHeight: column.implicitHeight
         contentWidth: width
@@ -113,6 +96,9 @@ Popup {
         ScrollIndicator.vertical: ScrollIndicator {}
         LayoutMirroring.enabled: popup.rightToLeft
         LayoutMirroring.childrenInherit: true
+
+        // A press beside a field is done with it, which takes what was typed.
+        PointHandler { onActiveChanged: if (active) popup.contentItem.forceActiveFocus() }
 
         // The window's own doesn't reach it past a modal popup.
         Shortcut { sequence: "Alt+I"; enabled: popup.opened; onActivated: popup.close() }
@@ -224,11 +210,28 @@ Popup {
 
                         Repeater {
                             model: entry.open ? entry.item.params.length : 0
-                            delegate: RowLayout {
+                            delegate: ColumnLayout {
                                 id: row
                                 required property int index
                                 readonly property var param: entry.item.params[index] ?? ({ key: "", type: "", value: 0 })
                                 readonly property string label: popup.labels[param.label] ?? param.label ?? param.key
+                                // Its colors, and which of them is being picked, if any.
+                                readonly property var colors: param.type === "color" ? [param.value] : param.type === "colors" ? each(param.value) : []
+                                property int picking: -1
+                                // As many as the entries of the parameter they are of, starting over where there are fewer.
+                                function each(list) {
+                                    const of = entry.item.params.find(other => other.key === param.of && other.type === "string")
+                                    if (!of)
+                                        return list
+                                    const count = Math.max(1, of.value.split(/[\s,，]+/).filter(text => text !== "").length)
+                                    return Array.from({ length: count }, (_, i) => list[i % list.length])
+                                }
+                                function setColor(value) {
+                                    // Those out of sight are kept for when there are as many again.
+                                    const all = colors.concat(param.type === "colors" ? param.value.slice(colors.length) : [])
+                                    all[picking] = value
+                                    set(param.type === "color" ? value : all)
+                                }
                                 function set(value) { backend.indicators.setParam(entry.item.id, param.key, value) }
                                 // Kept within its limits, and free of what adding 0.1 leaves behind.
                                 function setNumber(value) {
@@ -237,68 +240,98 @@ Popup {
                                 }
                                 objectName: "param-" + param.key
                                 Layout.fillWidth: true
-                                spacing: 10
+                                spacing: 6
 
-                                Label {
-                                    Layout.fillWidth: row.param.type !== "string"
-                                    text: row.label
-                                    textFormat: Text.PlainText
-                                    color: popup.faint
-                                    elide: Text.ElideRight
-                                    horizontalAlignment: Text.AlignLeft
-                                }
-                                Repeater {
-                                    model: row.param.type === "enum" ? row.param.options.length : 0
-                                    delegate: Press {
-                                        required property int index
-                                        readonly property string option: row.param.options?.[index] ?? ""
-                                        objectName: "option" + index
-                                        text: option
-                                        textFormat: Text.PlainText
-                                        chosen: row.param.value === option
-                                        onPicked: row.set(option)
-                                    }
-                                }
-                                Field {
-                                    objectName: "text"
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    visible: row.param.type === "string"
-                                    shown: visible ? row.param.value : ""
-                                    Accessible.name: row.label
-                                    onEntered: value => row.set(value)
-                                }
-                                Press {
-                                    objectName: "less"
-                                    visible: number.visible
-                                    text: "−"
-                                    onPicked: row.setNumber(Number(number.text) - (row.param.step ?? 1))
-                                }
-                                Field {
-                                    id: number
-                                    objectName: "number"
-                                    Layout.preferredWidth: theme.textSize * 3.5
-                                    visible: row.param.type === "number"
-                                    shown: visible ? String(row.param.value) : ""
-                                    horizontalAlignment: TextInput.AlignHCenter
-                                    Accessible.name: row.label
-                                    onEntered: value => { if (value.trim() !== "") row.setNumber(Number(value)) }
-                                }
-                                Press {
-                                    objectName: "more"
-                                    visible: number.visible
-                                    text: "+"
-                                    onPicked: row.setNumber(Number(number.text) + (row.param.step ?? 1))
-                                }
-                                Repeater {
-                                    model: row.param.type === "color" ? 1 : row.param.type === "colors" ? row.param.value.length : 0
-                                    delegate: Swatch {
-                                        required property int index
-                                        readonly property bool single: row.param.type === "color"
-                                        objectName: "color" + index
-                                        value: (single ? row.param.value : row.param.value?.[index]) ?? 0
-                                        label: single ? row.label : row.label + " " + (index + 1)
-                                        onPicked: next => row.set(single ? next : row.param.value.map((v, i) => i === index ? next : v))
+                                    spacing: 10
+
+                                    Label {
+                                        Layout.fillWidth: row.param.type !== "string"
+                                        text: row.label
+                                        textFormat: Text.PlainText
+                                        color: popup.faint
+                                        elide: Text.ElideRight
+                                        horizontalAlignment: Text.AlignLeft
                                     }
+                                    Repeater {
+                                        model: row.param.type === "enum" ? row.param.options.length : 0
+                                        delegate: Press {
+                                            required property int index
+                                            readonly property string option: row.param.options?.[index] ?? ""
+                                            objectName: "option" + index
+                                            text: option
+                                            textFormat: Text.PlainText
+                                            chosen: row.param.value === option
+                                            onPicked: row.set(option)
+                                        }
+                                    }
+                                    Field {
+                                        objectName: "text"
+                                        Layout.fillWidth: true
+                                        visible: row.param.type === "string"
+                                        shown: visible ? row.param.value : ""
+                                        Accessible.name: row.label
+                                        onEntered: value => row.set(value)
+                                    }
+                                    Press {
+                                        objectName: "less"
+                                        visible: number.visible
+                                        text: "−"
+                                        onPicked: row.setNumber(Number(number.text) - (row.param.step ?? 1))
+                                    }
+                                    Field {
+                                        id: number
+                                        objectName: "number"
+                                        Layout.preferredWidth: theme.textSize * 3.5
+                                        visible: row.param.type === "number"
+                                        shown: visible ? String(row.param.value) : ""
+                                        horizontalAlignment: TextInput.AlignHCenter
+                                        Accessible.name: row.label
+                                        onEntered: value => { if (value.trim() !== "") row.setNumber(Number(value)) }
+                                    }
+                                    Press {
+                                        objectName: "more"
+                                        visible: number.visible
+                                        text: "+"
+                                        onPicked: row.setNumber(Number(number.text) + (row.param.step ?? 1))
+                                    }
+                                    GridLayout {
+                                        visible: row.colors.length > 0
+                                        columns: 8
+                                        columnSpacing: 6
+                                        rowSpacing: 4
+                                        Repeater {
+                                            model: row.colors.length
+                                            delegate: Swatch {
+                                                required property int index
+                                                readonly property var value: row.colors[index] ?? 0
+                                                objectName: "color" + index
+                                                tone: typeof value === "number" ? popup.chartPalette[value] : value
+                                                ink: popup.ink
+                                                chosen: row.picking === index
+                                                Accessible.role: Accessible.Button
+                                                Accessible.name: row.colors.length === 1 ? row.label : row.label + " " + (index + 1)
+                                                onPicked: row.picking = chosen ? -1 : index
+                                            }
+                                        }
+                                    }
+                                }
+                                ColorPick {
+                                    Layout.fillWidth: true
+                                    visible: row.picking >= 0 && row.picking < row.colors.length
+                                    name: "pick"
+                                    text: row.label
+                                    colors: popup.chartPalette
+                                    value: row.colors[row.picking] ?? 0
+                                    own: 0 // There is always one of its own.
+                                    paper: popup.paper
+                                    faint: popup.faint
+                                    ink: popup.ink
+                                    line: popup.highlight
+                                    accentInk: popup.accentInk
+                                    home: popup.contentItem
+                                    onPicked: value => row.setColor(value)
                                 }
                             }
                         }

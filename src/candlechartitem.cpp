@@ -28,8 +28,7 @@ constexpr double DefaultStep = 8;
 // Volume stands behind the prices, at the foot of the same pane. The room the
 // prices leave there keeps all but the tallest of its bars clear of them.
 constexpr double VolumeShare = 0.21;
-constexpr double RoomAbove = 0.08;
-constexpr double RoomBelow = 0.17;
+constexpr double RoomForVolume = 0.09;
 constexpr double MinimumPane = 8;
 constexpr double MagnetReach = 16; // In QML's pixels.
 // Older candles are asked for while this many are still to the left, enough for
@@ -45,6 +44,11 @@ QColor faded(QColor color, double alpha) {
 QColor blended(const QColor &color, double alpha, const QColor &paper) {
     const auto mix = [&](int a, int b) { return qRound(a * alpha + b * (1.0 - alpha)); };
     return QColor(mix(color.red(), paper.red()), mix(color.green(), paper.green()), mix(color.blue(), paper.blue()));
+}
+
+// As Format.percent() writes it in QML.
+QString percentText(double percent) {
+    return QString(QChar(0x200e)) + (percent > 0 ? "+" : "") + QLocale().toString(percent, 'f', 2) + "%";
 }
 
 double finiteOrZero(double value) {
@@ -179,6 +183,7 @@ CandleChartItem::CandleChartItem(QQuickItem *parent) : QQuickPaintedItem(parent)
     connect(this, &CandleChartItem::dataChanged, this, moved);
     connect(this, &CandleChartItem::pixelRatioChanged, this, moved);
     connect(this, &CandleChartItem::labelPixelSizeChanged, this, moved);
+    connect(this, &CandleChartItem::prevCloseChanged, this, moved);
 }
 
 void CandleChartItem::setController(ChartController *controller) {
@@ -224,7 +229,7 @@ void CandleChartItem::readData() {
     if (shown != m_shown) {
         m_shown = shown;
         m_bars.clear();
-        m_rightOffset = -DefaultRightMargin;
+        m_resting = true;
         m_keptTime = 0;
         m_manualScale = false;
     }
@@ -248,6 +253,7 @@ void CandleChartItem::readData() {
                                         [](qint64 time, const CandleBar &bar) { return time < bar.timestamp; });
     const double offset = double(m_bars.cend() - after);
     m_rightOffset = offset;
+    m_resting = false;
     viewChanged();
     // Not yet at the very end: a newer candle would then move the view along.
     if (offset > 0 && m_rightOffset == offset)
@@ -317,12 +323,21 @@ void CandleChartItem::zoomAt(qreal x, qreal steps) {
     const double fromRight = area.price.right() - std::clamp(x * m_pixelRatio, 0.0, area.price.right());
     // Candles are never drawn narrower than 2 device pixels; going below would only make zooming back in lag.
     const double minStep = std::max(MinimumStep, 2.0 / m_pixelRatio);
+    const double shown = movingOffset();
+    // From beside the newest candle there is nothing under x to keep in place.
+    const bool beside = m_resting && fromRight <= -rightOffset() * area.step;
     m_barStep = std::clamp(m_barStep * std::pow(1.15, steps), minStep, MaximumStep);
+    if (beside) {
+        viewChanged();
+        return;
+    }
     // The rounded steps are what is on screen, so the anchor goes by them.
-    m_rightOffset = std::clamp(m_rightOffset, -std::floor(std::floor(area.price.width() / area.step) / 2), double(m_bars.size()));
+    m_rightOffset = std::clamp(shown, -std::floor(std::floor(area.price.width() / area.step) / 2), double(m_bars.size()));
     const double before = m_rightOffset;
     m_rightOffset += fromRight / area.step - fromRight / layout().step;
-    m_rightOffset = std::max(m_rightOffset, std::min(before, -double(DefaultRightMargin)));
+    const double room = usualRoom();
+    m_rightOffset = std::max(m_rightOffset, m_resting ? -room : std::min(before, -room));
+    m_resting = false;
     viewChanged();
 }
 
@@ -331,7 +346,8 @@ void CandleChartItem::pan(qreal dx, qreal dy) {
     if (!candles() || area.count == 0 || !std::isfinite(dx) || !std::isfinite(dy))
         return;
     m_keptTime = 0;
-    m_rightOffset += dx * m_pixelRatio / area.step;
+    m_rightOffset = movingOffset() + dx * m_pixelRatio / area.step;
+    m_resting = m_resting && dx == 0;
     if (m_manualScale) {
         const double rise = area.span(dy * m_pixelRatio);
         m_manualLow += rise;
@@ -363,7 +379,7 @@ void CandleChartItem::resetAutoScale() {
 
 void CandleChartItem::jumpToLatest() {
     m_keptTime = 0;
-    m_rightOffset = -DefaultRightMargin;
+    m_resting = true;
     viewChanged();
 }
 
@@ -383,6 +399,7 @@ void CandleChartItem::viewChanged() {
     if (candles() && area.count > 0) {
         const auto fit = qsizetype(area.price.width() / area.step);
         m_rightOffset = std::clamp(m_rightOffset, -double(fit / 2), double(std::max<qsizetype>(0, m_bars.size() - fit)));
+        m_resting = m_resting || rightOffset() == -usualRoom(); // Back where it rests.
         if (m_controller && area.first < OlderMargin)
             m_controller->loadOlderCandles();
     }
@@ -507,8 +524,42 @@ void CandleChartItem::setShowVolume(bool show) {
     emit dataChanged();
 }
 
+void CandleChartItem::setRightMargin(int percent) {
+    percent = std::clamp(percent, 0, omatick::MaximumRightMargin);
+    if (percent == m_rightMargin)
+        return;
+    assign(m_rightMargin, percent, &CandleChartItem::rightMarginChanged);
+    viewChanged();
+}
+
+void CandleChartItem::setVerticalMargin(int percent) {
+    percent = std::clamp(percent, 0, omatick::MaximumVerticalMargin);
+    if (percent == m_verticalMargin)
+        return;
+    assign(m_verticalMargin, percent, &CandleChartItem::verticalMarginChanged);
+    emit dataChanged();
+}
+
 double CandleChartItem::roomBelow() const {
-    return m_showVolume ? RoomBelow : RoomAbove;
+    return roomAbove() + (m_showVolume ? RoomForVolume : 0);
+}
+
+// The margins fit the default 11 px labels and grow with larger ones.
+double CandleChartItem::textScale() const {
+    return std::max(1.0, m_labelPixelSize / 11.0) * m_pixelRatio;
+}
+
+double CandleChartItem::plotLeft() const {
+    return hasPercentAxis() ? std::round(62 * textScale()) : 0;
+}
+
+double CandleChartItem::plotWidth() const {
+    return std::floor(width() * m_pixelRatio + 0.001) - std::round(68 * textScale()) - plotLeft();
+}
+
+int CandleChartItem::usualRoom() const {
+    const double candles = std::max(0.0, plotWidth()) / candleStep();
+    return std::min(qRound(candles * m_rightMargin / 100), int(candles) / 2);
 }
 
 void CandleChartItem::setTimeZoneId(const QString &id) {
@@ -529,15 +580,14 @@ bool CandleChartItem::hasAverage(const IntradayPoint &point) const {
 
 CandleChartItem::Layout CandleChartItem::layout() const {
     Layout result;
-    // The margins fit the default 11 px labels and grow with larger ones.
-    const double textScale = std::max(1.0, m_labelPixelSize / 11.0) * m_pixelRatio;
-    const double plotWidth = std::floor(width() * m_pixelRatio + 0.001) - std::round(68 * textScale);
-    const double plotHeight = std::floor(height() * m_pixelRatio + 0.001) - std::round(20 * textScale);
+    const double plotLeft = this->plotLeft();
+    const double plotWidth = this->plotWidth();
+    const double plotHeight = std::floor(height() * m_pixelRatio + 0.001) - std::round(20 * textScale());
     const double volumeHeight = std::round(plotHeight * VolumeShare);
     if (!(plotWidth >= MinimumPane) || !(volumeHeight >= 1))
         return result;
-    result.price = QRectF(0, 0, plotWidth, plotHeight);
-    result.volume = QRectF(0, plotHeight - volumeHeight, plotWidth, volumeHeight);
+    result.price = QRectF(plotLeft, 0, plotWidth, plotHeight);
+    result.volume = QRectF(plotLeft, plotHeight - volumeHeight, plotWidth, volumeHeight);
     result.line = candles() ? 1 : std::max(1, qRound(m_pixelRatio));
 
     double low = std::numeric_limits<double>::max();
@@ -548,7 +598,7 @@ CandleChartItem::Layout CandleChartItem::layout() const {
     };
 
     if (candles()) {
-        const int step = std::max(2, qRound(m_barStep * m_pixelRatio));
+        const int step = candleStep();
         // Hairline 1 px wicks and outlines let bodies stay odd, centered, and
         // airy when zoomed out to several years on high-DPI displays.
         int body = 1;
@@ -585,6 +635,7 @@ CandleChartItem::Layout CandleChartItem::layout() const {
                     include(result.log ? std::log(value) : value);
     } else {
         result.count = m_points.size();
+        result.firstX = plotLeft;
         result.step = plotWidth / double(std::max(m_day.size(), qsizetype(1)));
         for (const IntradayPoint &point : m_points) {
             include(point.price);
@@ -606,9 +657,9 @@ CandleChartItem::Layout CandleChartItem::layout() const {
         low -= some;
         high += some;
     }
-    const double range = (high - low) / (1 - RoomAbove - roomBelow());
+    const double range = (high - low) / (1 - roomAbove() - roomBelow());
     result.low = low - range * roomBelow();
-    result.high = high + range * RoomAbove;
+    result.high = high + range * roomAbove();
     result.hasAxis = true;
     return result;
 }
@@ -774,7 +825,7 @@ QVector<CandleChartItem::TimeTick> CandleChartItem::timeTicks() const {
                 continue;
             double at = middle(mark.index);
             if (!candles()) // Which doesn't move, so its ends can be nudged into view.
-                at = std::clamp(at, inset, std::max(inset, area.price.right() - inset));
+                at = std::clamp(at, area.price.left() + inset, std::max(area.price.left() + inset, area.price.right() - inset));
             const auto next = taken.lower_bound(at);
             if ((next != taken.end() && next->first - at < pitch) || (next != taken.begin() && at - std::prev(next)->first < pitch))
                 continue;
@@ -1074,7 +1125,9 @@ void CandleChartItem::paintCandles(QPainter *painter, const Layout &area) const 
 
         const QColor color = up ? upColor : m_downColor;
         const double wick = left + (area.body - area.line) / 2;
-        const double top = std::round(area.y(std::max(bar.open, bar.close)));
+        double top = std::round(area.y(std::max(bar.open, bar.close)));
+        if (top == area.price.bottom()) // A flat one with no room below would be cut off.
+            top -= area.line;
         const double bottom = std::max(top + area.line, std::round(area.y(std::min(bar.open, bar.close))));
         const double high = std::min(top, std::round(area.y(bar.high)));
         const double low = std::max(bottom, std::round(area.y(bar.low)));
@@ -1248,30 +1301,35 @@ void CandleChartItem::paintLabels(QPainter *painter, const Layout &area) const {
     const double atLast = area.log && last <= 0 ? plotBottom : area.y(last) / m_pixelRatio;
     const double lastY = std::clamp(atLast, labelHeight / 2, std::max(labelHeight / 2, plotBottom - labelHeight / 2));
 
-    // Five prices down the whole pane. Those
-    // crowding the last price, or that round to the one before, are left out.
-    const double clearance = std::max(16.0, labelHeight + 4);
-    // The room below a cheap share's prices may reach under zero, which has none.
-    const auto shown = std::span(m_bars).subspan(size_t(candles() ? area.first : 0), size_t(candles() ? area.count : 0));
-    const bool positive = candles() ? std::all_of(shown.begin(), shown.end(), [](const CandleBar &bar) { return bar.low > 0; })
-                                    : area.low + roomBelow() * (area.high - area.low) > 0;
-    painter->setPen(m_mutedColor);
-    QString previous;
-    double previousY = -labelHeight;
-    for (double at : {0.1, 0.3, 0.5, 0.7, 0.9}) {
-        const double y = at * plotBottom;
-        const double price = area.priceAt(at * area.price.bottom());
-        const QString text = QLocale().toString(price, 'f', m_priceDecimals);
-        if (!area.hasAxis || (positive && !area.log && price <= 0) || text == previous || std::abs(y - lastY) < clearance || y - previousY < labelHeight)
-            continue;
-        painter->drawText(QRectF(left, y - labelHeight / 2, labelWidth, labelHeight), Qt::AlignCenter, text);
-        previous = text;
-        previousY = y;
+    if (hasPercentAxis()) {
+        paintPercentLabels(painter, lastY, labelHeight);
+    } else {
+        // Five prices down the whole pane. Those
+        // crowding the last price, or that round to the one before, are left out.
+        const double clearance = std::max(16.0, labelHeight + 4);
+        // The room below a cheap share's prices may reach under zero, which has none.
+        const auto shown = std::span(m_bars).subspan(size_t(candles() ? area.first : 0), size_t(candles() ? area.count : 0));
+        const bool positive = candles() ? std::all_of(shown.begin(), shown.end(), [](const CandleBar &bar) { return bar.low > 0; })
+                                        : area.low + roomBelow() * (area.high - area.low) > 0;
+        painter->setPen(m_mutedColor);
+        QString previous;
+        double previousY = -labelHeight;
+        for (double at : {0.1, 0.3, 0.5, 0.7, 0.9}) {
+            const double y = at * plotBottom;
+            const double price = area.priceAt(at * area.price.bottom());
+            const QString text = QLocale().toString(price, 'f', m_priceDecimals);
+            if (!area.hasAxis || (positive && !area.log && price <= 0) || text == previous || std::abs(y - lastY) < clearance || y - previousY < labelHeight)
+                continue;
+            painter->drawText(QRectF(left, y - labelHeight / 2, labelWidth, labelHeight), Qt::AlignCenter, text);
+            previous = text;
+            previousY = y;
+        }
     }
 
     const double volumeBottom = area.volume.bottom() / m_pixelRatio;
     QFont bold = font;
     bold.setBold(true);
+    painter->setPen(m_mutedColor);
     for (const TimeTick &tick : timeTicks()) {
         painter->setFont(tick.major ? bold : font);
         painter->drawText(QRectF(tick.left, volumeBottom, tick.width + 1, height() - volumeBottom), Qt::AlignCenter, tick.text);
@@ -1281,8 +1339,69 @@ void CandleChartItem::paintLabels(QPainter *painter, const Layout &area) const {
     painter->setRenderHint(QPainter::Antialiasing, true);
     painter->setPen(Qt::NoPen);
     painter->setBrush(m_accentColor);
-    const QRectF capsule(left, std::round(lastY - labelHeight / 2), labelWidth, labelHeight);
+    QRectF capsule(left, std::round(lastY - labelHeight / 2), labelWidth, labelHeight);
+    const QString price = QLocale().toString(last, 'f', m_priceDecimals);
+    if (hasPercentAxis()) { // The change is what stands out, and the price only has an outline.
+        const QRectF change(2, capsule.top(), area.price.left() / m_pixelRatio - 6, labelHeight);
+        painter->drawRoundedRect(change, m_cornerRadius, m_cornerRadius);
+        painter->setPen(m_accentForegroundColor);
+        painter->drawText(change, Qt::AlignCenter, percentText((last / m_prevClose - 1) * 100));
+        painter->setPen(m_mutedColor);
+        painter->setBrush(m_backgroundColor);
+        painter->drawRoundedRect(capsule.adjusted(0.5, 0.5, -0.5, -0.5), m_cornerRadius, m_cornerRadius);
+        painter->setPen(m_foregroundColor);
+        painter->drawText(capsule, Qt::AlignCenter, price);
+        return;
+    }
     painter->drawRoundedRect(capsule, m_cornerRadius, m_cornerRadius);
     painter->setPen(m_accentForegroundColor);
-    painter->drawText(capsule, Qt::AlignCenter, QLocale().toString(last, 'f', m_priceDecimals));
+    painter->drawText(capsule, Qt::AlignCenter, price);
+}
+
+QVector<CandleChartItem::ChangeTick> CandleChartItem::changeTicks() const {
+    const Layout area = layout();
+    if (!hasPercentAxis() || !area.hasAxis)
+        return {};
+    const double labelHeight = std::ceil(QFontMetricsF(labelFont()).height()) + 4;
+    const double bottom = area.price.bottom() / m_pixelRatio;
+    const double percentHigh = (area.high / m_prevClose - 1) * 100;
+    const double percentLow = (area.low / m_prevClose - 1) * 100;
+    // The smallest of 1, 2 and 5 times a power of ten that leaves room between them.
+    const double least = std::max((percentHigh - percentLow) / bottom * std::max(44.0, labelHeight * 2), 0.01);
+    const double power = std::pow(10, std::floor(std::log10(least) + 1e-9));
+    double step = 10 * power;
+    for (double each : {5.0, 2.0, 1.0})
+        if (each * power >= least * (1 - 1e-9))
+            step = each * power;
+
+    QVector<ChangeTick> ticks;
+    for (double i = std::ceil(percentLow / step); i * step <= percentHigh; ++i) {
+        const double percent = i == 0 ? 0 : i * step; // Not a negative zero.
+        const double price = m_prevClose * (1 + percent / 100);
+        const double y = area.y(price) / m_pixelRatio;
+        if (price > 0 && y >= labelHeight / 2 && y <= bottom - labelHeight / 2)
+            ticks << ChangeTick{percent, price, y};
+    }
+    return ticks;
+}
+
+// The changes on the left, and what they are in price on the right.
+void CandleChartItem::paintPercentLabels(QPainter *painter, double lastY, double labelHeight) const {
+    const QVariantMap plot = plotGeometry();
+    const double changeWidth = plot["left"].toDouble() - 6;
+    const double priceLeft = plot["right"].toDouble() + 4;
+    QString previous;
+    for (const ChangeTick &tick : changeTicks()) {
+        if (std::abs(tick.y - lastY) < labelHeight)
+            continue;
+        const double top = tick.y - labelHeight / 2;
+        painter->setPen(tick.percent == 0 ? m_foregroundColor : m_mutedColor);
+        painter->drawText(QRectF(2, top, changeWidth, labelHeight), Qt::AlignCenter, percentText(tick.percent));
+        const QString text = QLocale().toString(tick.price, 'f', m_priceDecimals);
+        if (text == previous) // Of a cheap share several may round to the same.
+            continue;
+        painter->setPen(m_mutedColor);
+        painter->drawText(QRectF(priceLeft, top, width() - priceLeft - 2, labelHeight), Qt::AlignCenter, text);
+        previous = text;
+    }
 }

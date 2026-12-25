@@ -46,7 +46,7 @@ Written in **C++20 + Qt 6 / Qt Quick** with a custom pixel-aligned chart engine 
 | `Alt+H` / `Alt+T` / `Alt+B` | Draw a horizontal line / trendline / rectangle (click to place; click one to select it, then drag it or its ends) |
 | `Alt+C` / `Alt+F` | Draw a parallel channel / Fibonacci retracement |
 | `Alt+P` | Weigh risk and reward: click the entry, the stop, then the target; the stop's side makes it long or short |
-| Double-click a drawing | Its style: color, line, border, fill, extension, and a retracement's levels and labels; the next one of its kind starts the same, except that a trendline never starts extended (that is the ray) |
+| Double-click a drawing | Its style: color (of the palette, or any `#RRGGBB`), line, border, fill, extension, and a retracement's levels and labels; the next one of its kind starts the same, except that a trendline never starts extended (that is the ray) |
 | `Ctrl` while drawing or dragging an end | Snap to the candle's open, high, low or close |
 | `Shift` while dragging a trendline's end | Keep it level |
 | `Ctrl`+drag the selected drawing | Copy it |
@@ -77,7 +77,7 @@ defineIndicator({
 
 - `bars` has `open`, `high`, `low`, `close`, `volume` and `time` (Unix seconds), oldest first; `ta` has `sma`, `ema` and `stdev` (population), each taking `(values, period)`.
 - A plot is `{ type: "line", label, values, color, width }` or `{ type: "band", values, values2, color }`, with exactly one value per bar and `NaN` where there is none. A `color` is `0`–`5` of the light or dark palette, or `"#RRGGBB"`.
-- Parameter types are `number`, `string`, `enum` (with `options`), `color` and `colors`.
+- Parameter types are `number`, `string`, `enum` (with `options`), `color` and `colors`. With `of: "periods"`, `colors` offers one for each entry of that `string` parameter; a list that is shorter starts over, so read it as `p.colors[i % p.colors.length]`.
 - Scripts run on the app's main thread without a time limit, so an endless loop freezes the window.
 
 ---

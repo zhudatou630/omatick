@@ -38,7 +38,7 @@
 ### 模块 A：视口控制、坐标轴与十字光标/读数
 
 1. **右侧呼吸留白（拆开留白与历史偏移，杜绝越界）**
-   - 常量 `DefaultRightMargin = 8`（最新 K 线右侧默认留白 8 根 K 线宽）；`m_rightOffset` 允许负值表示右侧留白，默认初始化和复位均为 `-DefaultRightMargin`。
+   - 最新 K 线右侧默认留白为图宽的百分比（`rightMargin`，见 6.5），由 `usualRoom()` 折算成根数；初始化和复位进入 `m_resting` 状态，留白随缩放与窗口宽度重新折算；`m_rightOffset` 允许负值表示右侧留白。
    - `CandleChartItem::layout()` 明确拆算留白与隐藏数，确保小样本（如仅 10 根 K 线）永不越界：
      ```text
      maxBlank = fit / 2
@@ -49,8 +49,8 @@
      firstX   = plotWidth - (blank + count) * step
      ```
    - `viewChanged()` 将 `m_rightOffset` 限制在 `[-double(fit / 2), double(max(0, size - fit))]`；`setCandles()` 维持 `rightOffset() > 0` 才递增，确保默认留白态下来新 K 线自然跟随。
-   - **防止缩小撑大留白**：`zoomAt()` 完成后执行 `m_rightOffset = std::max(m_rightOffset, std::min(beforeOffset, -double(DefaultRightMargin)))`，只有拖拽可增加留白，缩放不会。
-   - 暴露 `Q_PROPERTY(bool awayFromLatest ...)`：当 `rightOffset() > 0 || rightOffset() < -(DefaultRightMargin + 2)` 时为 `true`；暴露 `Q_INVOKABLE void jumpToLatest()`，仅将 `m_rightOffset = -DefaultRightMargin`（**保留当前 `m_barStep` 缩放级别与手动纵轴状态**）。
+   - **防止缩小撑大留白**：`zoomAt()` 完成后执行 `m_rightOffset = std::max(m_rightOffset, std::min(beforeOffset, -double(usualRoom())))`，只有拖拽可增加留白，缩放不会。
+   - 暴露 `Q_PROPERTY(bool awayFromLatest ...)`：当 `rightOffset() > 0 || rightOffset() < -(usualRoom() + 2)` 时为 `true`；暴露 `Q_INVOKABLE void jumpToLatest()`，仅回到 `m_resting`（**保留当前 `m_barStep` 缩放级别与手动纵轴状态**）。
 2. **手动纵轴（价格轴缩放 + 自由平移 + 严格裁剪）**
    - `CandleChartItem` 内部仅存轴坐标空间的 `m_manualScale`、`m_manualLow`、`m_manualHigh`（对数模式下即对数值），线性与对数共用一套线性缩放/平移公式，设最小跨度防止除零。
    - 暴露 `Q_PROPERTY(bool autoScale READ autoScale ...)` 与方法：
@@ -164,7 +164,7 @@
 
 ### 6.2 成交量显隐开关（`showVolume`）
 - `Backend` 新增持久化属性 `showVolume`（默认 `true`，写入 `prefs.json`）与 `toggleShowVolume()`；
-- `CandleChartItem` 新增 `showVolume` 属性（变更时必发 `dataChanged()` 以刷新 `layoutRevision`）：关闭时跳过绘制分时与 K 线的成交量柱，且 Auto 模式下 `RoomBelow` 从 `0.17` 收缩为 `0.08`（与 `RoomAbove` 对称，`paintLabels()` 复用同一 `roomBelow()`）；
+- `CandleChartItem` 新增 `showVolume` 属性（变更时必发 `dataChanged()` 以刷新 `layoutRevision`）：关闭时跳过绘制分时与 K 线的成交量柱，且 Auto 模式下 下方不再另加成交量的 9%（与上方对称，`paintLabels()` 复用同一 `roomBelow()`）；
 - 入口：设置面板“成交量”与快捷键 `Alt+V`。
 
 ### 6.3 富途式图例单项点击显隐（单根均线/子序列快速开关）
@@ -189,8 +189,10 @@
   - `Pick` 在弹窗内须用 `TapHandler.DragThreshold`：弹窗会夺走独占的按下，点击会被取消。
 
 ### 6.5 十字线与水印
+- 启动默认日线；分时图以涨跌幅为主：左轴为相对昨收的整齐涨跌幅刻度（最新值与光标用实底胶囊），右轴在同一位置给出价格（描边胶囊），读数也先写涨跌幅；没有昨收时只剩右侧价格轴；
 - 十字线为 4:4 物理像素虚线，平移图表时保留并跟随指针；测距、拖画线、拖坐标轴时仍隐藏；
 - `Backend` 新增持久化属性 `showCrosshair`（默认 `true`）：关闭后十字线与光标胶囊隐藏，OHLC 读数仍跟随指针，画图态照常显示；
+- 设置面板有两个留白百分比，均持久化：`rightMargin`（默认 7，0–50）为最新 K 线右侧占图宽的比例，缩放和改变窗口大小时都保持，分时图不适用；`verticalMargin`（默认 8，0–30）为价格上、下各占图高的比例，显示成交量时下方另加 9%；手动拖过纵轴后以手动为准；
 - `Backend` 新增持久化属性 `showWatermark`（默认 `false`）：绘图区居中显示「标的名称, 周期」，为独立 QML Label，不重绘图表、不拦截输入。
 
 ### 6.6 横轴时间标签（TradingView 式）
@@ -212,9 +214,9 @@
 
 ### 6.8 画线样式、盈亏比与右侧空白作图
 - **样式面板**（`src/DrawingPopup.qml`）：选中画线后点工具栏的样式图标或双击画线打开，固定在工具栏旁；即时生效、可 `Ctrl+Z`。标题行右侧的 ↺ 图标恢复默认；选中项一律用细框表示，不用下划线（会与线条样例混淆）。
-  - 通用：颜色（默认色 + 指标同款 6 色 + 红）、粗细 3 档、虚线；矩形与通道另有边框、填充，至少保留一个；趋势线、通道、斐波那契可延伸。
+  - 通用：颜色（默认色 + 指标同款 6 色 + 红，或直接输入 6 位颜色代码；与指标共用 `src/ColorPick.qml`，固定色随深浅主题切换，代码色不变；其下一排为“我的颜色”，最多 8 个，`+` 存入当前代码、右键删除，存于 `prefs.json` 的 `ownColors`，已用的画线与指标存的是代码，不随之改变；均线每条各有一个颜色位，随周期数量增减，每行 8 个）、粗细 3 档、虚线；矩形与通道另有边框、填充，至少保留一个；趋势线、通道、斐波那契可延伸。
   - 斐波那契 10 档，数字可改、可勾选，“档位”旁单独重置；标签的比例、百分比、价格各自可关，两点连线可关（档位全关时保留连线）。
 - **记忆**：每种画线各记上次的样式（`prefs.json` 的 `drawingDefaults`），通道与斐波那契连同延伸；趋势线不记延伸（延伸的即射线）。已画好的不受影响，`Ctrl` 拖出的副本与原线一致。
 - **盈亏比**（`Alt+P`）：依次点入场、止损、目标，止损在入场下方为做多、上方为做空；盈亏比直接显示数值（目标距离 ÷ 止损距离，如 `2.40`），另有两侧涨跌幅，不算仓位。**涨绿跌红**：入场上方为绿、下方为红，所以做多的目标区是绿、做空的是红；以后凡加涨跌颜色都照此。三个价格各有端点可拖，都不能越过入场。
 - **右侧空白作图**：端点按时间锚定，最新 K 线之后按交易时段与工作日推算时间，新 K 线到来时落在对应位置；不识别节假日，跨假期的端点届时会左移相应根数。
-- **存储**：`drawings.json` 仅在样式非默认时写 `style`；盈亏比为 `kind: "ratio"`，`p1` 入场、`p2` 止损、`offset` 为目标减入场。
+- **存储**：`drawings.json` 仅在样式非默认时写 `style`，其中颜色为色板编号或 `"#rrggbb"`；盈亏比为 `kind: "ratio"`，`p1` 入场、`p2` 止损、`offset` 为目标减入场。

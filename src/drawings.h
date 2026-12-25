@@ -35,7 +35,8 @@ Defaults defaultsOf(const QString &kind);
 bool remembersExtending(const QString &kind);
 
 // For QML and the files: {color, color2, width, dashed, border, fill, ratios,
-// percents, prices, joined, levels: [{ratio, shown}]}. Only what is in the map is changed, and then made to fit
+// percents, prices, joined, levels: [{ratio, shown}]}, the colors by number or
+// as "#rrggbb". Only what is in the map is changed, and then made to fit
 // the kind.
 QVariantMap toMap(const omatick::DrawingStyle &style);
 void change(omatick::DrawingStyle &style, const QVariantMap &changes, const QString &kind);

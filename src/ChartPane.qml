@@ -30,6 +30,8 @@ Item {
     required property bool showVolume
     required property bool showCrosshair
     required property bool showWatermark
+    required property int rightMargin // In percent, as the next.
+    required property int verticalMargin
     required property bool showLastPriceLine
     required property bool drawingMagnet
     required property bool hideDrawings
@@ -272,6 +274,8 @@ Item {
                 controller: pane.controller
                 logScale: pane.logScale
                 showVolume: pane.showVolume
+                rightMargin: pane.rightMargin
+                verticalMargin: pane.verticalMargin
                 showLastPriceLine: pane.showLastPriceLine
                 backgroundColor: pane.paper
                 foregroundColor: pane.ink
@@ -285,7 +289,7 @@ Item {
                 fontFamily: watermark.font.family
                 labelPixelSize: theme.textSize - 1
                 palette: pane.chartPalette
-                onDataChanged: chartArea.inspect()
+                onLayoutChanged: chartArea.inspect() // With any new data as well.
 
                 HoverHandler {
                     id: hover
@@ -346,7 +350,7 @@ Item {
                 }
                 TapHandler {
                     // While drawing or measuring it gives that up instead.
-                    enabled: !pane.drawing
+                    enabled: !pane.drawing && !pane.covered
                     acceptedButtons: Qt.RightButton
                     onTapped: eventPoint => {
                         if (pane.measuring)
@@ -365,7 +369,7 @@ Item {
                 id: watermark
                 objectName: "watermark"
                 visible: pane.showWatermark && !chart.empty
-                x: chart.x + 16
+                x: chart.x + overlay.plot.left + 16
                 y: chart.y
                 width: overlay.plot.width - 32
                 height: overlay.plot.height
@@ -455,7 +459,7 @@ Item {
 
             // Over the candles, in the room the chart leaves above them.
             Column {
-                x: chart.x + 6
+                x: chart.x + overlay.plot.left + 6
                 y: chart.y + 4
                 width: overlay.plot.width - 12
                 spacing: 2
@@ -486,7 +490,7 @@ Item {
                             if (chart.period > 0)
                                 return [qsTr("O") + " " + price(at.open), qsTr("H") + " " + price(at.high), qsTr("L") + " " + price(at.low),
                                         qsTr("C") + " " + price(at.close), ...change, volume].join("  ")
-                            return [price(at.price), ...change, ...(at.avgPrice > 0 ? [qsTr("Avg") + " " + price(at.avgPrice)] : []), volume].join("  ")
+                            return [...change, price(at.price), ...(at.avgPrice > 0 ? [qsTr("Avg") + " " + price(at.avgPrice)] : []), volume].join("  ")
                         }
                         Layout.fillWidth: true
                         Layout.maximumWidth: Math.ceil(implicitWidth)

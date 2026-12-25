@@ -44,6 +44,9 @@ Popup {
         LayoutMirroring.enabled: popup.rightToLeft
         LayoutMirroring.childrenInherit: true
 
+        // A press beside a field is done with it, which takes what was typed.
+        PointHandler { onActiveChanged: if (active) popup.contentItem.forceActiveFocus() }
+
         // The window's own doesn't reach it past a modal popup.
         Shortcut { sequence: "Ctrl+,"; enabled: popup.opened; onActivated: popup.close() }
 
@@ -114,6 +117,42 @@ Popup {
             Switch { objectName: "crosshairSwitch"; text: qsTr("Crosshair"); on: backend.showCrosshair; onToggled: backend.toggleShowCrosshair() }
             Switch { objectName: "watermarkSwitch"; text: qsTr("Watermark"); on: backend.showWatermark; onToggled: backend.toggleShowWatermark() }
             Switch { objectName: "toolsSwitch"; text: qsTr("Drawing tools"); keys: "]"; on: backend.showDrawingTools; onToggled: backend.toggleShowDrawingTools() }
+
+            component Percent: RowLayout {
+                id: percent
+                required property string text
+                required property int value
+                property alias field: entry.objectName
+                signal entered(int value)
+                Layout.fillWidth: true
+                spacing: 4
+                Label {
+                    Layout.fillWidth: true
+                    text: percent.text
+                    color: popup.ink
+                    elide: Text.ElideRight
+                    horizontalAlignment: Text.AlignLeft
+                }
+                TextEntry {
+                    id: entry
+                    Layout.preferredWidth: 36
+                    ink: popup.ink
+                    line: popup.highlight
+                    accentInk: popup.accentInk
+                    home: popup.contentItem
+                    shown: String(percent.value)
+                    horizontalAlignment: Text.AlignRight
+                    Accessible.name: percent.text
+                    onEntered: value => {
+                        const number = parseFloat(value)
+                        if (isFinite(number))
+                            percent.entered(Math.round(Math.max(0, Math.min(100, number))))
+                    }
+                }
+                Label { text: "%"; color: popup.faint; bottomPadding: 2 }
+            }
+            Percent { field: "rightMargin"; text: qsTr("Room on the right"); value: backend.rightMargin; onEntered: value => backend.rightMargin = value }
+            Percent { field: "verticalMargin"; text: qsTr("Room above and below"); value: backend.verticalMargin; onEntered: value => backend.verticalMargin = value }
         }
     }
 }
