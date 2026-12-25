@@ -23,13 +23,9 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - name: Install the package's dependencies
-        # The package lives in omarchy-pkgs, so its PKGBUILD is the one list of what the app needs and CI reads it rather than keeping a copy.
-        run: |
-          curl -fsSL "https://raw.githubusercontent.com/omacom/omarchy-pkgs/master/pkgbuilds/${{ github.event.repository.name }}/PKGBUILD" -o "$RUNNER_TEMP/PKGBUILD"
-          source "$RUNNER_TEMP/PKGBUILD"
-          deps=("${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}")
-          pacman -S --noconfirm --needed base-devel cmake dbus "${deps[@]%%[<>=]*}"
+      - name: Install the dependencies
+        # Those in README.md, until omarchy-pkgs has a PKGBUILD for this to read. The container has no font at all, and the window's tests press where the text puts things.
+        run: pacman -S --noconfirm --needed base-devel cmake dbus noto-fonts qt6-base qt6-declarative qt6-svg qt6-wayland
 
       - name: Set up a user and a locale like a desktop's
         # Root can read any file, so tests about unreadable ones need an ordinary user, with a second group for tests that change a file's group; and the container generates no locale.
@@ -41,8 +37,16 @@ jobs:
           sed -i 's/^#en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
           locale-gen
 
+      - name: Keep the Longbridge SDK, a download of 600 MB
+        uses: actions/cache@v4
+        with:
+          path: /home/tester/.cache/omatick
+          key: longbridge-sdk-${{ hashFiles('cmake/LongbridgeSDK.cmake') }}
+
       - name: Build
-        run: su tester -c bin/build
+        run: |
+          chown -R tester /home/tester
+          su tester -c bin/build
 
       - name: Test
         run: su tester -c 'LANG=en_US.UTF-8 dbus-run-session -- bin/test'
