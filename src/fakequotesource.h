@@ -40,6 +40,7 @@ public:
     // Offline, requests go unanswered, as when the network drops.
     void setOffline(bool offline) { m_offline = offline; }
     void setFailNextFetch(bool fail) { m_failNextFetch = fail; }
+    void setFailNextUnsubscribe(bool fail) { m_failNextUnsubscribe = fail; }
     void setFailCatalog(bool fail) { m_failCatalog = fail; }
     void emitPush(const omatick::QuoteSnapshot &quote) { emit quotePushed(quote); }
     // Every bar there is of a symbol, unadjusted ones from before a made-up split
@@ -73,6 +74,7 @@ private:
     bool m_offline = false;
     qsizetype m_pageSize = 120;
     bool m_failNextFetch = false;
+    bool m_failNextUnsubscribe = false;
     bool m_holdStaticInfo = false;
     bool m_failCatalog = false;
     QList<std::function<void()>> m_held;

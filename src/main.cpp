@@ -59,6 +59,7 @@ int main(int argc, char *argv[]) {
 
     QQuickStyle::setStyle("Material");
     qmlRegisterType<CandleChartItem>("Omatick", 1, 0, "CandleChartItem");
+    qmlRegisterUncreatableType<WatchlistStore>("Omatick", 1, 0, "WatchlistStore", "The backend makes these");
     qmlRegisterUncreatableType<SymbolGroup>("Omatick", 1, 0, "SymbolGroup", "The backend makes these");
     qmlRegisterUncreatableType<ChartController>("Omatick", 1, 0, "ChartController", "The backend makes these");
 

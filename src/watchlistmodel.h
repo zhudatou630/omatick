@@ -2,13 +2,14 @@
 
 #include <QAbstractListModel>
 #include <QHash>
+#include <QStringList>
 
 #include "markettypes.h"
+#include "quotestore.h"
+#include "watchliststore.h"
 
-// Longbridge pushes quotes for at most this many symbols at once.
-constexpr int kMaxWatchlistSize = 500;
-
-// The watchlist's rows, each the latest quote known for one symbol.
+// A list-model projection of one WatchlistStore group (or its active group)
+// backed by QuoteStore for row data.
 class WatchlistModel : public QAbstractListModel {
     Q_OBJECT
 
@@ -34,47 +35,40 @@ public:
     };
     Q_ENUM(Role)
 
-    using QAbstractListModel::QAbstractListModel;
+    explicit WatchlistModel(WatchlistStore *store, QuoteStore *quotes, QObject *parent = nullptr);
+
+    // Empty follows store->activeGroupId(); non-empty pins the model to that group.
+    QString groupId() const { return m_groupId; }
+    void setGroupId(const QString &groupId);
 
     int rowCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role) const override;
     QHash<int, QByteArray> roleNames() const override;
 
-    QStringList symbols() const;
+    QStringList symbols() const { return m_symbols; }
     Q_INVOKABLE int indexOf(const QString &symbol) const;
-    // The row's quote, or an empty one for a symbol that isn't listed.
+    // The symbol's latest quote from QuoteStore, or an empty one if unknown.
     omatick::QuoteSnapshot quote(const QString &symbol) const;
-    QVariant value(const QString &symbol, Role role) const;
-
-    // False when it is listed already or the list is full.
-    bool append(const QString &symbol);
-    bool remove(const QString &symbol);
-    // Moves a row up (-1) or down (1). False at the end of the list.
-    bool move(const QString &symbol, int offset);
-    void applyInfo(const omatick::StaticSecurityInfo &info);
-    void applySnapshot(const omatick::QuoteSnapshot &snapshot);
-    void applyPush(const omatick::QuoteSnapshot &push);
-    void setSubscribed(const QStringList &symbols, bool subscribed);
-    // The session labels, again after a language switch.
-    void retranslate();
-    // Paused, while nobody sees the rows, they keep changing but dataChanged
-    // waits; resuming emits it once for each row that has changed since.
-    void setNotificationsPaused(bool paused);
+    QVariant value(const QString &symbol, int role) const;
 
 private:
-    struct Row {
-        omatick::QuoteSnapshot quote;
-        bool isIndex = false;
-        bool subscribed = false;
-        bool operator==(const Row &) const = default;
-    };
-    static QVariant roleData(const Row &row, int role);
-    void update(int row, const Row &next);
-    // Brings the index up to date for the rows from first to last.
+    QString effectiveGroupId() const;
+    QStringList currentStoreSymbols() const;
+    void resetSymbols(const QStringList &symbols);
+    void rebuildIndex();
     void reindex(int first, int last);
 
-    QVector<Row> m_rows;
-    QVector<quint32> m_dirtyRoles; // For each row, what changed while paused, a bit per role.
+    void onActiveGroupChanged();
+    void onGroupsChanged();
+    void onGroupSymbolsInserted(const QString &groupId, int first, const QStringList &symbols);
+    void onGroupSymbolsRemoved(const QString &groupId, int first, int count);
+    void onGroupSymbolMoved(const QString &groupId, int from, int to);
+    void onGroupSymbolsReset(const QString &groupId, const QStringList &symbols);
+    void onSymbolChanged(const QString &symbol, const QList<int> &roles);
+
+    WatchlistStore *m_store = nullptr;
+    QuoteStore *m_quotes = nullptr;
+    QString m_groupId;
+    QStringList m_symbols;
     QHash<QString, int> m_rowBySymbol;
-    bool m_notificationsPaused = false;
 };

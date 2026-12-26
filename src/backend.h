@@ -18,8 +18,11 @@
 #include "indicatorengine.h"
 #include "markettypes.h"
 #include "quotesource.h"
+#include "quotestore.h"
 #include "securitycatalog.h"
+#include "symbolresolver.h"
 #include "watchlistmodel.h"
+#include "watchliststore.h"
 
 // The app's state: the watchlist, the charts and the groups they show the symbols
 // of, and the connection to the quote source. What has to do with the selected
@@ -27,8 +30,18 @@
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(WatchlistModel *watchlist READ watchlist CONSTANT)
+    Q_PROPERTY(WatchlistStore *watchlists READ watchlists CONSTANT)
 
     Q_PROPERTY(QString selectedSymbol READ selectedSymbol NOTIFY selectedSymbolChanged)
+    Q_PROPERTY(bool selectedInActiveGroup READ selectedInActiveGroup NOTIFY selectedMembershipChanged)
+    Q_PROPERTY(bool selectedInWatchlist READ selectedInWatchlist NOTIFY selectedMembershipChanged)
+    Q_PROPERTY(QStringList selectedGroups READ selectedGroups NOTIFY selectedMembershipChanged)
+    // Whether the last change to several symbols at once can be taken back, and is the active group's.
+    Q_PROPERTY(bool canUndoGroupEdit READ canUndoGroupEdit NOTIFY groupUndoChanged)
+    Q_PROPERTY(bool importLoading READ importLoading NOTIFY importStateChanged)
+    Q_PROPERTY(QVariantList importPreview READ importPreview NOTIFY importStateChanged)
+    Q_PROPERTY(int importReadyCount READ importReadyCount NOTIFY importStateChanged)
+    Q_PROPERTY(QString importSummary READ importSummary NOTIFY importStateChanged)
     Q_PROPERTY(QString selectedName READ selectedName NOTIFY selectedQuoteChanged)
     Q_PROPERTY(double selectedPrice READ selectedPrice NOTIFY selectedQuoteChanged)
     Q_PROPERTY(double selectedPrevClose READ selectedPrevClose NOTIFY selectedQuoteChanged)
@@ -99,9 +112,19 @@ public:
                      const QString &legacyWatchlist = {}, const QString &indicatorsDirectory = {}, QObject *parent = nullptr);
 
     WatchlistModel *watchlist() { return &m_watchlist; }
+    WatchlistStore *watchlists() { return &m_watchlistStore; }
+    QuoteStore *quotes() { return &m_quotes; }
     IndicatorEngine *indicators() { return &m_indicators; }
 
     QString selectedSymbol() const { return m_defaultGroup.symbol(); }
+    bool selectedInActiveGroup() const { return !selectedSymbol().isEmpty() && m_watchlistStore.containsInGroup(selectedSymbol()); }
+    bool selectedInWatchlist() const { return !selectedSymbol().isEmpty() && m_watchlistStore.contains(selectedSymbol()); }
+    QStringList selectedGroups() const { return selectedSymbol().isEmpty() ? QStringList() : m_watchlistStore.groupsForSymbol(selectedSymbol()); }
+    bool canUndoGroupEdit() const { return m_groupUndo.contains(m_watchlistStore.activeGroupId()); }
+    bool importLoading() const { return m_importLoading; }
+    QVariantList importPreview() const { return m_importPreview; }
+    int importReadyCount() const { return m_importReadyCount; }
+    QString importSummary() const { return m_importSummary; }
     QString selectedName() const { return selected(WatchlistModel::NameRole).toString(); }
     double selectedPrice() const { return selected(WatchlistModel::LastPriceRole).toDouble(); }
     double selectedPrevClose() const { return selected(WatchlistModel::PrevCloseRole).toDouble(); }
@@ -125,8 +148,9 @@ public:
     std::unique_ptr<ChartController> createChart(SymbolGroup *group = nullptr, omatick::ChartPeriod period = omatick::ChartPeriod::Intraday) {
         return std::make_unique<ChartController>(this, group ? group : &m_defaultGroup, period);
     }
-    // What the watchlist has about a symbol.
-    QVariant security(const QString &symbol, WatchlistModel::Role role) const { return m_watchlist.value(symbol, role); }
+    // What the quote store has about a tracked symbol.
+    QVariant security(const QString &symbol, WatchlistModel::Role role) const { return m_quotes.value(symbol, role); }
+    bool isTracked(const QString &symbol) const { return m_quotes.contains(symbol); }
 
     int chartPeriod() const { return m_primaryChart.period(); }
     QVector<omatick::CandleBar> currentCandles() const { return m_primaryChart.candles(); }
@@ -162,10 +186,10 @@ public:
     QString searchHint() const { return m_hint; }
 
     Q_INVOKABLE void start();
-    Q_INVOKABLE void selectSymbol(const QString &symbol) { m_defaultGroup.select(symbol); }
+    Q_INVOKABLE void selectSymbol(const QString &symbol);
     Q_INVOKABLE void selectNext() { selectOffset(1); }
     Q_INVOKABLE void selectPrevious() { selectOffset(-1); }
-    // Moves the selected symbol up (-1) or down (1) in the watchlist.
+    // Moves the selected symbol up (-1) or down (1) in the active group.
     Q_INVOKABLE void moveSelected(int offset);
     Q_INVOKABLE void setChartPeriod(int period) { m_primaryChart.setPeriod(period); }
     Q_INVOKABLE void toggleIntraday() { m_primaryChart.toggleIntraday(); }
@@ -215,10 +239,30 @@ public:
     // looked up as a symbol. Looked-up candidates come first; searchHint is empty once the
     // candidates are the answer.
     Q_INVOKABLE void querySymbolInput(const QString &input);
+    // Opens a symbol to view without adding it to any watchlist group.
+    Q_INVOKABLE void openSymbolInput(const QString &input);
     // Adds a symbol once the source confirms it exists, and selects it. Input
     // that fits two symbols is looked up instead, for the user to choose.
     Q_INVOKABLE void addAndSelectSymbol(const QString &input);
-    Q_INVOKABLE void removeSymbol(const QString &symbol);
+    Q_INVOKABLE void toggleSymbolInActiveGroup(const QString &symbol, const QString &name = {}, const QString &board = {}, bool isIndex = false);
+    Q_INVOKABLE void toggleSelectedInActiveGroup();
+    Q_INVOKABLE void toggleSymbolInGroup(const QString &symbol, const QString &groupId);
+    Q_INVOKABLE void removeSymbol(const QString &symbol, const QString &groupId = {});
+    Q_INVOKABLE void removeSelectedFromActiveGroup();
+    Q_INVOKABLE void sortActiveGroup(const QString &criterion, bool ascending);
+    // These take symbols of the active group, whose order they keep, skip any
+    // others, and answer how many they did it to. The chart stays where it is.
+    Q_INVOKABLE int removeFromActiveGroup(const QStringList &symbols);
+    Q_INVOKABLE int moveToTop(const QStringList &symbols);
+    Q_INVOKABLE int moveToGroup(const QStringList &symbols, const QString &groupId);
+    // Counts only those that weren't there yet.
+    Q_INVOKABLE int copyToGroup(const QStringList &symbols, const QString &groupId);
+    // One step, until the groups' symbols change in any other way.
+    Q_INVOKABLE void undoGroupEdit();
+    Q_INVOKABLE void previewImportText(const QString &text, const QString &targetGroupId = {}, bool newGroup = false);
+    Q_INVOKABLE void chooseImportAlternative(int rowIndex, const QString &symbol);
+    Q_INVOKABLE int commitImport(const QString &targetGroupId = {}, const QString &newGroupName = {});
+    Q_INVOKABLE void clearImportPreview();
     Q_INVOKABLE void retryConnection();
     Q_INVOKABLE void setWindowState(bool visible, bool active);
     // Keeps the window state current. QML can't do this itself: on a hidden
@@ -267,6 +311,10 @@ signals:
     void quotePackagesChanged();
     void searchChanged();
     void symbolAdded(const QString &symbol);
+    void symbolOpened(const QString &symbol);
+    void selectedMembershipChanged();
+    void groupUndoChanged();
+    void importStateChanged();
 
 private:
     friend class SymbolGroup;
@@ -286,8 +334,6 @@ private:
     void showSearch(const QVariantList &found, const QString &hint);
     void setSearch(const QVariantList &candidates, const QString &hint);
 
-    void loadWatchlist(const QString &legacyPath);
-    void saveWatchlist();
     QJsonObject readPreferences();
     void savePreferences();
     void loadDrawings();
@@ -298,10 +344,21 @@ private:
     drawings::Defaults drawingDefaults(const QString &kind) const { return m_drawingDefaults.value(kind, drawings::defaultsOf(kind)); }
     void rememberDrawingDefaults(const QString &kind, drawings::Defaults defaults);
     void selectOffset(int offset);
+    void openSymbol(const omatick::SymbolCandidate &found);
     void addSymbol(const omatick::SymbolCandidate &found);
+    void refreshSearchMembership();
     void lookUp();
     void refreshCatalog();
     void onCatalogReady(bool ok);
+
+    QStringList trackedSymbols() const;
+    QStringList wantedSubscriptions() const;
+    void reconcileTrackedSymbols();
+    void reconcileSubscriptions();
+    void onGroupSymbolChanged(SymbolGroup *group, const QString &previous, const QString &current);
+
+    void handleImportStaticInfo(const QVector<omatick::StaticSecurityInfo> &infos);
+    void rebuildImportPreview();
 
     void onSourceState(omatick::ConnectionState state, const QString &message);
     void onQuotes(const QVector<omatick::QuoteSnapshot> &quotes);
@@ -317,6 +374,7 @@ private:
     void subscribe(const QStringList &symbols);
     void subscribeMissing();
     void settleSubscriptions();
+    void unsubscribeLingering();
     void onSubscribed(const QStringList &symbols);
     void refreshStaleCloses();
     void countQuote(const omatick::QuoteSnapshot &before);
@@ -369,7 +427,9 @@ private:
     QHash<QString, QVector<omatick::ChartDrawing>> m_drawings; // By symbol, listed or not, and in order of their ids.
     QHash<QString, quint64> m_nextDrawingId;
     IndicatorEngine m_indicators;
-    WatchlistModel m_watchlist;
+    QuoteStore m_quotes;
+    WatchlistStore m_watchlistStore;
+    WatchlistModel m_watchlist{&m_watchlistStore, &m_quotes};
     omatick::ConnectionState m_state = omatick::ConnectionState::Disconnected;
     QString m_error;
     QString m_errorContext;
@@ -382,6 +442,10 @@ private:
     QSet<QString> m_subscribing; // Asked for and not answered yet.
     QTimer m_resubscribe;
     int m_subscribeTries = 0;
+    // Still pushed because unsubscribing failed, which takes up the quota.
+    QSet<QString> m_lingering;
+    QTimer m_unsubscribeAgain;
+    int m_unsubscribeTries = 0;
     // Traded on a new day, and their previous close isn't known yet.
     QSet<QString> m_staleClose;
     QTimer m_refreshCloses;
@@ -427,9 +491,35 @@ private:
     QString m_lastSearchQuery;
     QVariantList m_matches; // Known without asking the source.
     QStringList m_lookingUp;
-    QString m_adding; // The symbol to add once a lookup confirms it.
+    QString m_adding;  // The symbol to add once a lookup confirms it.
+    QString m_opening; // The symbol to open once a lookup confirms it.
     QTimer m_lookUp;
-    quint64 m_query = 0; // Tells the current lookup's reply from an older one's.
+    quint64 m_nextRequest = 0;
+    quint64 m_searchRequest = 0;
+    quint64 m_importRequest = 0;
+
+    QHash<QString, QStringList> m_groupUndo; // What was in the groups that the last edit changed, by their ids.
+    bool m_editingGroups = false;
+    bool editGroups(const QHash<QString, QStringList> &next);
+    // The active group's symbols, those that are among these and the rest.
+    std::pair<QStringList, QStringList> splitActiveGroup(const QStringList &symbols) const;
+    void forgetGroupUndo();
+
+    struct ImportRow {
+        QString raw;
+        bool unsupported = false;
+        bool ambiguous = false;
+        QVector<omatick::StaticSecurityInfo> alternatives;
+        int selectedIndex = -1;
+    };
+    SymbolResolver::ImportParseResult m_importParsed;
+    QVector<ImportRow> m_importRows;
+    QString m_importTargetGroupId;
+    bool m_importNewGroup = false;
+    bool m_importLoading = false;
+    QVariantList m_importPreview;
+    int m_importReadyCount = 0;
+    QString m_importSummary;
 
     QVector<SymbolGroup *> m_groups;
     QVector<ChartController *> m_charts;

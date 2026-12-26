@@ -34,6 +34,8 @@ struct LongbridgeQuoteSource::CatalogFetch {
 
 namespace {
 
+constexpr qsizetype kMaxBatchSize = 500;
+
 QString text(const std::string &s) { return QString::fromStdString(s); }
 
 std::vector<std::string> list(const QStringList &symbols) {
@@ -338,27 +340,89 @@ void LongbridgeQuoteSource::subscribeQuotes(const QStringList &symbols) {
 }
 
 void LongbridgeQuoteSource::unsubscribeQuotes(const QStringList &symbols) {
-    // A failure only leaves pushes nobody listens to.
-    if (m_context)
-        m_context->unsubscribe(list(symbols), lq::SubFlags::QUOTE(), [](lb::AsyncResult<lq::QuoteContext, void>) {});
+    if (!m_context || symbols.isEmpty())
+        return;
+    m_context->unsubscribe(list(symbols), lq::SubFlags::QUOTE(),
+                           [this, guard = m_guard, symbols, context = "unsubscribe:" + symbols.join(',')](
+                               lb::AsyncResult<lq::QuoteContext, void> result) {
+                               if (result.is_ok())
+                                   post(guard, [this, symbols] { emit quotesUnsubscribed(symbols); });
+                               else
+                                   post(guard, [this, context, message = QString::fromUtf8(result.status().message().value_or(""))] {
+                                       fail(context, message);
+                                   });
+                           });
 }
 
 void LongbridgeQuoteSource::fetchQuotes(const QStringList &symbols) {
-    if (!m_context)
+    if (!m_context || symbols.isEmpty())
         return;
     using Quotes = std::vector<lq::SecurityQuote>;
-    m_context->quote(list(symbols), reply<Quotes>("quotes", [this](const Quotes &quotes) {
-        return [this, all = convert<QuoteSnapshot>(quotes, snapshot)] { emit quotesReceived(all); };
-    }));
+    for (qsizetype offset = 0; offset < symbols.size(); offset += kMaxBatchSize) {
+        const QStringList chunk = symbols.mid(offset, kMaxBatchSize);
+        m_context->quote(list(chunk), reply<Quotes>("quotes", [this](const Quotes &quotes) {
+            return [this, all = convert<QuoteSnapshot>(quotes, snapshot)] { emit quotesReceived(all); };
+        }));
+    }
 }
 
 void LongbridgeQuoteSource::fetchStaticInfo(const QStringList &symbols, quint64 request) {
-    if (!m_context)
+    if (!m_context || symbols.isEmpty())
         return;
     using Infos = std::vector<lq::SecurityStaticInfo>;
-    m_context->static_info(list(symbols), reply<Infos>("staticInfo:" + QString::number(request), [this, request](const Infos &infos) {
-        return [this, request, all = convert<StaticSecurityInfo>(infos, info)] { emit staticInfoReceived(all, request); };
-    }));
+    const QString context = "staticInfo:" + QString::number(request);
+    if (symbols.size() <= kMaxBatchSize) {
+        m_context->static_info(list(symbols), reply<Infos>(context, [this, request](const Infos &infos) {
+            return [this, request, all = convert<StaticSecurityInfo>(infos, info)] { emit staticInfoReceived(all, request); };
+        }));
+        return;
+    }
+
+    struct StaticInfoBatch {
+        qsizetype remaining = 0;
+        QVector<StaticSecurityInfo> infos;
+        QString firstError;
+        bool anyFailed = false;
+    };
+    const auto batch = std::make_shared<StaticInfoBatch>();
+    batch->remaining = (symbols.size() + kMaxBatchSize - 1) / kMaxBatchSize;
+    batch->infos.reserve(symbols.size());
+
+    const auto finish = [this, batch, request, context] {
+        if (--batch->remaining > 0)
+            return;
+        if (request != 0) {
+            if (batch->anyFailed)
+                fail(context, batch->firstError);
+            else
+                emit staticInfoReceived(batch->infos, request);
+            return;
+        }
+        if (!batch->infos.isEmpty() || !batch->anyFailed)
+            emit staticInfoReceived(batch->infos, request);
+        if (batch->anyFailed)
+            fail(context, batch->firstError);
+    };
+
+    for (qsizetype offset = 0; offset < symbols.size(); offset += kMaxBatchSize) {
+        const QStringList chunk = symbols.mid(offset, kMaxBatchSize);
+        m_context->static_info(list(chunk), [guard = m_guard, batch, finish](lb::AsyncResult<lq::QuoteContext, Infos> result) {
+            if (result.is_ok()) {
+                post(guard, [batch, finish, items = convert<StaticSecurityInfo>(*result, info)] {
+                    batch->infos += items;
+                    finish();
+                });
+            } else {
+                const QString message = QString::fromUtf8(result.status().message().value_or(""));
+                post(guard, [batch, finish, message] {
+                    batch->anyFailed = true;
+                    if (batch->firstError.isEmpty())
+                        batch->firstError = message.isEmpty() ? QStringLiteral("Request failed") : message;
+                    finish();
+                });
+            }
+        });
+    }
 }
 
 void LongbridgeQuoteSource::fetchCandles(const QString &symbol, ChartPeriod period, int count, AdjustType adjust) {

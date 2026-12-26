@@ -16,5 +16,5 @@ ToolTip {
         border.color: tip.line
         radius: Math.min(4, theme.radius)
     }
-    contentItem: Label { text: tip.text; color: tip.ink }
+    contentItem: Label { text: tip.text; textFormat: Text.PlainText; color: tip.ink }
 }

@@ -145,7 +145,17 @@ void FakeQuoteSource::subscribeQuotes(const QStringList &symbols) {
 }
 
 void FakeQuoteSource::unsubscribeQuotes(const QStringList &symbols) {
+    if (m_failNextUnsubscribe) {
+        m_failNextUnsubscribe = false;
+        const QString context = "unsubscribe:" + symbols.join(',');
+        answer(context, [this, context] {
+            emit requestFailed(context, "Simulated unsubscribe failure");
+        });
+        return;
+    }
     subscribed.removeIf([&](const QString &symbol) { return symbols.contains(symbol); });
+    if (!m_offline)
+        QMetaObject::invokeMethod(this, [this, symbols] { emit quotesUnsubscribed(symbols); }, Qt::QueuedConnection);
 }
 
 void FakeQuoteSource::answer(const QString &context, const std::function<void()> &reply) {

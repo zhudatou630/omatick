@@ -371,16 +371,20 @@ QVector<omatick::IntradayPoint> intradayPoints(int count, double price, double a
 // the averages on and all the candles it wants loaded.
 struct Shown {
     QTemporaryDir dir;
+    QTemporaryDir dataDir;
     Translator translator{dir.path() + "/language"};
     Theme theme{dir.path()};
     FakeQuoteSource source;
-    Backend backend{&source};
+    Backend backend;
     QStringList warnings;
     QQmlApplicationEngine engine; // Goes first, as its bindings use the others.
     QQuickWindow *window = nullptr;
     QQuickItem *root = nullptr;
     CandleChartItem *chart = nullptr;
     bool log = false; // Places are easier to tell without.
+
+    explicit Shown(bool persist = false)
+        : backend(&source, persist ? dataDir.path() : QString()) {}
 
     bool show() {
         backend.setLogScale(log);
@@ -598,7 +602,11 @@ private slots:
             backend.removeSymbol("300750.SZ");
         }
         QCOMPARE(read(dir.filePath("watchlist.json")), legacy);
-        QCOMPARE(QJsonDocument::fromJson(read(dir.filePath("symbols.json"))).array(), QJsonArray{"600519.SH"});
+        const QJsonObject saved = QJsonDocument::fromJson(read(dir.filePath("symbols.json"))).object();
+        QCOMPARE(saved["version"].toInt(), 2);
+        QCOMPARE(saved["activeGroupId"].toString(), QString("default"));
+        QCOMPARE(saved["groups"].toArray().size(), 1);
+        QCOMPARE(saved["groups"].toArray()[0].toObject()["symbols"].toArray(), QJsonArray{"600519.SH"});
         // Once there is a list of its own, the old one isn't imported again.
         Backend again(nullptr, dir.path());
         QCOMPARE(again.watchlist()->symbols(), QStringList{"600519.SH"});
@@ -2058,7 +2066,7 @@ private slots:
             backend.setWindowState(true, true);
         }));
         QVERIFY(goesOn(&ChartController::chartDataChanged, [&] { day.loadOlderCandles(); }));
-        QVERIFY(goesOn(&ChartController::symbolChanged, [&] { backend.removeSymbol("700.HK"); }));
+        QVERIFY(goesOn(&ChartController::symbolChanged, [&] { backend.removeSelectedFromActiveGroup(); }));
         QCOMPARE(day.symbol(), QString("AAPL.US"));
     }
 
@@ -2069,17 +2077,37 @@ private slots:
         backend.selectSymbol("AAPL.US");
         same->select("AAPL.US");
         different->select("700.HK");
+
+        // Removing from the watchlist leaves every chart on the symbol it shows.
         backend.removeSymbol("AAPL.US");
-        QCOMPARE(backend.selectedSymbol(), QString("600519.SH"));
-        QCOMPARE(chart->symbol(), QString("600519.SH"));
+        QCOMPARE(backend.selectedSymbol(), QString("AAPL.US"));
+        QVERIFY(!backend.selectedInActiveGroup());
+        QVERIFY(!backend.selectedInWatchlist());
+        QVERIFY(backend.isTracked("AAPL.US"));
+        QCOMPARE(chart->symbol(), QString("AAPL.US"));
         QCOMPARE(different->symbol(), QString("700.HK"));
-        backend.removeSymbol("600519.SH");
+
+        // Alt+Backspace moves only the default group to the next symbol in place.
+        backend.selectSymbol("700.HK");
+        same->select("700.HK");
+        different->select("600519.SH");
+        backend.removeSelectedFromActiveGroup();
+        QCOMPARE(backend.selectedSymbol(), QString("600519.SH"));
+        QVERIFY(backend.selectedInActiveGroup());
         QCOMPARE(chart->symbol(), QString("700.HK"));
-        backend.removeSymbol("700.HK");
-        for (const SymbolGroup *group : {backend.defaultGroup(), same.get(), different.get()})
-            QVERIFY(group->symbol().isEmpty());
+        QCOMPARE(different->symbol(), QString("600519.SH"));
+
+        // Emptying the active group leaves the default group on that symbol (unlisted).
+        backend.removeSelectedFromActiveGroup();
+        QCOMPARE(backend.watchlist()->rowCount(), 0);
+        QCOMPARE(backend.selectedSymbol(), QString("600519.SH"));
+        QVERIFY(!backend.selectedInActiveGroup());
+        QVERIFY(!backend.selectedInWatchlist());
+        QVERIFY(backend.isTracked("600519.SH"));
+        QCOMPARE(chart->symbol(), QString("700.HK"));
+        QCOMPARE(different->symbol(), QString("600519.SH"));
         chart->addHorizontalLine(1);
-        QVERIFY(chart->drawings().isEmpty());
+        QCOMPARE(chart->drawings().size(), 1);
     }
 
     void chartsComeAndGo() {
@@ -3301,18 +3329,22 @@ private slots:
         QCOMPARE(backend.selectedPrice(), push.lastPrice);
         QCOMPARE(backend.watchlist()->quote("700.HK").volume, push.volume);
         backend.retranslate();
-        QVERIFY(backend.watchlist()->move("700.HK", 1)); // What waits moves along.
+        QVERIFY(backend.watchlists()->moveSymbol("700.HK", 1)); // What waits moves along.
         QCOMPARE(changes.size(), 0);
         QCOMPARE(selected.size(), 0);
 
         backend.setWindowState(true, true);
         QCOMPARE(changes.size(), 3); // The labels of all three rows.
         QCOMPARE(selected.size(), 1);
-        QCOMPARE(changes[0][2].value<QList<int>>(), QList<int>{WatchlistModel::SessionLabelRole});
-        QCOMPARE(changes[1][0].toModelIndex().row(), 1);
-        QCOMPARE(changes[1][2].value<QList<int>>(),
+        QMap<int, QList<int>> byRow;
+        for (const QList<QVariant> &args : std::as_const(changes))
+            byRow[args[0].toModelIndex().row()] = args[2].value<QList<int>>();
+        QCOMPARE(byRow.size(), 3);
+        QCOMPARE(byRow[0], QList<int>{WatchlistModel::SessionLabelRole});
+        QCOMPARE(byRow[1],
                  (QList<int>{WatchlistModel::LastPriceRole, WatchlistModel::ChangeRole, WatchlistModel::ChangePercentRole,
                              WatchlistModel::SessionLabelRole}));
+        QCOMPARE(byRow[2], QList<int>{WatchlistModel::SessionLabelRole});
         backend.setWindowState(true, false);
         QCOMPARE(changes.size(), 3);
     }
@@ -3320,32 +3352,40 @@ private slots:
     void slotsMayChangeTheRowsWhileResuming() {
         const QStringList symbols{"A.US", "B.US", "C.US"};
         for (const bool pauseAgain : {false, true}) {
-            WatchlistModel model;
-            for (const QString &symbol : symbols)
-                QVERIFY(model.append(symbol));
-            model.setNotificationsPaused(true);
-            model.setSubscribed(symbols, true);
+            WatchlistStore store;
+            QuoteStore quotes;
+            WatchlistModel model(&store, &quotes);
+            for (const QString &symbol : symbols) {
+                QVERIFY(store.addSymbol(symbol));
+                QVERIFY(quotes.ensure(symbol));
+            }
+            quotes.setNotificationsPaused(true);
+            quotes.setSubscribed(symbols, true);
             QStringList announced;
             connect(&model, &QAbstractItemModel::dataChanged, this, [&](const QModelIndex &at) {
-                announced << at.data(WatchlistModel::SymbolRole).toString();
+                const QString sym = at.data(WatchlistModel::SymbolRole).toString();
+                announced << sym;
                 if (announced.size() > 1)
                     return;
                 if (pauseAgain)
-                    model.setNotificationsPaused(true);
+                    quotes.setNotificationsPaused(true);
                 else
-                    model.remove("A.US");
+                    store.removeSymbol(sym);
             });
-            model.setNotificationsPaused(false);
+            quotes.setNotificationsPaused(false);
             if (pauseAgain) {
-                QCOMPARE(announced, QStringList{"A.US"});
-                model.setNotificationsPaused(false);
+                QCOMPARE(announced.size(), 1);
+                quotes.setNotificationsPaused(false);
             }
-            QCOMPARE(announced, symbols);
+            QCOMPARE(announced.size(), symbols.size());
+            QCOMPARE(QSet<QString>(announced.cbegin(), announced.cend()), QSet<QString>(symbols.cbegin(), symbols.cend()));
         }
     }
 
     void rowsAreFoundAfterTheyMove() {
-        WatchlistModel model;
+        WatchlistStore store;
+        QuoteStore quotes;
+        WatchlistModel model(&store, &quotes);
         const auto matches = [&] {
             const QStringList symbols = model.symbols();
             for (int i = 0; i < symbols.size(); ++i)
@@ -3353,21 +3393,23 @@ private slots:
                     return false;
             return symbols.size() == model.rowCount();
         };
-        for (const char *symbol : {"A.US", "B.US", "C.US", "D.US", "E.US"})
-            QVERIFY(model.append(symbol));
-        QVERIFY(!model.append("C.US"));
+        for (const char *symbol : {"A.US", "B.US", "C.US", "D.US", "E.US"}) {
+            QVERIFY(store.addSymbol(symbol));
+            QVERIFY(quotes.ensure(symbol));
+        }
+        QVERIFY(!store.addSymbol("C.US"));
         QVERIFY(matches());
-        QVERIFY(model.move("B.US", 1));
+        QVERIFY(store.moveSymbol("B.US", 2));
         QVERIFY(matches());
-        QVERIFY(model.move("E.US", -1));
+        QVERIFY(store.moveSymbol("E.US", 3));
         QVERIFY(matches());
-        QVERIFY(model.move("A.US", 3));
+        QVERIFY(store.moveSymbol("A.US", 3));
         QVERIFY(matches());
         QCOMPARE(model.symbols(), (QStringList{"C.US", "B.US", "E.US", "A.US", "D.US"}));
-        QVERIFY(model.remove("B.US"));
+        QVERIFY(store.removeSymbol("B.US"));
         QVERIFY(matches());
         QCOMPARE(model.indexOf("B.US"), -1);
-        QVERIFY(model.append("B.US"));
+        QVERIFY(store.addSymbol("B.US"));
         QCOMPARE(model.indexOf("B.US"), 4);
         QVERIFY(matches());
     }
@@ -3418,6 +3460,10 @@ private slots:
         QTRY_COMPARE(source.subscribed.size(), 29);
         QVERIFY(backend.errorMessage().contains("9999.HK"));
         backend.removeSymbol("9999.HK");
+        // Still tracked while the chart stays on it; leaving it settles subscriptions.
+        QCOMPARE(backend.selectedSymbol(), QString("9999.HK"));
+        QVERIFY(backend.errorMessage().contains("9999.HK"));
+        backend.selectSymbol("600000.SH");
         QVERIFY(backend.errorMessage().isEmpty());
     }
 
@@ -5905,7 +5951,7 @@ private slots:
             }
         };
         check(content);
-        QCOMPARE(rows, 33);
+        QCOMPARE(rows, 36);
         QTest::keyClick(window, '?');
         QTRY_VERIFY(!help->property("visible").toBool());
 
@@ -6025,6 +6071,7 @@ private slots:
         // A press on a color shows the others, and any can be entered by its code.
         auto *colors = part("ma", "param-colors");
         QVERIFY(!item(colors, "pickCode")->isVisible());
+        QTRY_VERIFY(item(colors, "color1")->x() > item(colors, "color0")->x());
         press(item(colors, "color1"));
         QVERIFY(item(colors, "pickCode")->isVisible() && !item(colors, "pick0")->isVisible());
         QTest::qWait(50);
@@ -6218,10 +6265,10 @@ private slots:
         // Connected, and yet this symbol isn't live or its change isn't known.
         QTRY_VERIFY(backend.selectedSubscribed());
         QVERIFY(!item(root, "status")->isVisible());
-        backend.watchlist()->setSubscribed({"700.HK"}, false);
+        backend.quotes()->setSubscribed({"700.HK"}, false);
         QVERIFY(item(root, "status")->isVisible());
         QCOMPARE(item(root, "status")->property("text").toString(), QString("Not live"));
-        backend.watchlist()->setSubscribed({"700.HK"}, true);
+        backend.quotes()->setSubscribed({"700.HK"}, true);
         QVERIFY(item(root, "selectedChange")->property("text").toString().contains("%"));
 
         // Selecting, by key and by click.
@@ -6386,22 +6433,39 @@ private slots:
         QCOMPARE(backend.appearanceMode(), 0);
         field->setProperty("text", "920047");
         QVERIFY(backend.searchHint().contains("Beijing"));
-        // The second of the two 000001s.
+        // The second of the two 000001s: plain Enter views without adding to the watchlist.
+        const QStringList beforeSearch = backend.watchlist()->symbols();
         field->setProperty("text", "000001");
         QTRY_COMPARE(backend.searchCandidates().size(), 2);
         QTest::keyClick(window, Qt::Key_Down);
         QTest::keyClick(window, Qt::Key_Return);
         QCOMPARE(backend.selectedSymbol(), QString("000001.SZ"));
+        QCOMPARE(backend.watchlist()->symbols(), beforeSearch);
+        QVERIFY(!backend.watchlists()->contains("000001.SZ"));
+        QVERIFY(!backend.selectedInActiveGroup());
         QTRY_VERIFY(!search->property("visible").toBool());
-        // Enter before the lookup has answered still adds what was typed.
+        // Enter before the lookup has answered opens what was typed without adding it.
         QTest::keyClick(window, Qt::Key_Slash);
         QTRY_VERIFY(search->property("opened").toBool());
         type("300750");
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_COMPARE(backend.selectedSymbol(), QString("300750.SZ"));
+        QCOMPARE(backend.watchlist()->symbols(), beforeSearch);
+        QVERIFY(!backend.watchlists()->contains("300750.SZ"));
+        QVERIFY(!backend.selectedInActiveGroup());
+        QTRY_VERIFY(!search->property("visible").toBool());
+        // Ctrl+Enter adds to the active group and opens it; Alt+Backspace removes it.
+        QTest::keyClick(window, Qt::Key_Slash);
+        QTRY_VERIFY(search->property("opened").toBool());
+        type("300750");
+        QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
+        QTRY_VERIFY(backend.selectedInActiveGroup());
+        QCOMPARE(backend.selectedSymbol(), QString("300750.SZ"));
+        QCOMPARE(backend.watchlist()->indexOf("300750.SZ"), 3);
         QTRY_VERIFY(!search->property("visible").toBool());
         QTest::keyClick(window, Qt::Key_Backspace, Qt::AltModifier);
         QCOMPARE(backend.watchlist()->indexOf("300750.SZ"), -1);
+        QVERIFY(!backend.watchlists()->contains("300750.SZ"));
         QTest::keyClick(window, Qt::Key_Slash);
         QTRY_VERIFY(search->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
@@ -8066,6 +8130,1602 @@ private slots:
         backend.querySymbolInput("odd");
         backend.addAndSelectSymbol("A B-W.US");
         QCOMPARE(backend.selectedSymbol(), QString("A B-W.US"));
+    }
+
+    void quoteStoreLifecycleAndNotifications() {
+        QuoteStore store;
+        QVERIFY(!store.ensure({}));
+        QVERIFY(store.ensure("700.HK"));
+        QVERIFY(!store.ensure("700.HK"));
+        QVERIFY(store.ensure("AAPL.US"));
+        QVERIFY(store.ensure("600519.SH"));
+        QVERIFY(store.contains("700.HK"));
+        QCOMPARE(store.symbols().size(), 3);
+
+        // applyInfo updates name and isIndex; unknown symbols are ignored.
+        QSignalSpy changed(&store, &QuoteStore::symbolChanged);
+        store.applyInfo({"UNKNOWN.US", "Ghost", "NASD", "USD", "USMain", false});
+        QCOMPARE(changed.size(), 0);
+        store.applyInfo({"700.HK", "腾讯控股", "SEHK", "HKD", "HKEquity", false});
+        QCOMPARE(store.value("700.HK", QuoteStore::NameRole).toString(), QString("腾讯控股"));
+        QCOMPARE(store.value("700.HK", QuoteStore::IsIndexRole).toBool(), false);
+        QCOMPARE(changed.size(), 1);
+
+        // applySnapshot populates quote fields and preserves name when snapshot omits it.
+        const qint64 day1 = QDateTime(QDate(2026, 12, 22), QTime(15, 0), QTimeZone("America/New_York")).toSecsSinceEpoch();
+        const qint64 day2 = QDateTime(QDate(2026, 12, 23), QTime(10, 0), QTimeZone("America/New_York")).toSecsSinceEpoch();
+        store.applyInfo({"AAPL.US", "苹果", "NASD", "USD", "USMain", false});
+        QuoteSnapshot snap;
+        snap.symbol = "AAPL.US";
+        snap.lastPrice = 200.0;
+        snap.prevClose = 190.0;
+        snap.timestamp = day1;
+        snap.hasValidQuote = true;
+        store.applySnapshot(snap);
+        QCOMPARE(store.value("AAPL.US", QuoteStore::NameRole).toString(), QString("苹果"));
+        QCOMPARE(store.value("AAPL.US", QuoteStore::LastPriceRole).toDouble(), 200.0);
+        QCOMPARE(store.value("AAPL.US", QuoteStore::HasChangeRole).toBool(), true);
+        QCOMPARE(store.value("AAPL.US", QuoteStore::ChangeRole).toDouble(), 10.0);
+
+        // Extended push sets session label; late extended push is ignored; regular push on new day clears prevClose.
+        QuoteSnapshot ext;
+        ext.symbol = "AAPL.US";
+        ext.session = ext.extendedSession = TradeSession::PostMarket;
+        ext.hasExtendedQuote = true;
+        ext.extendedPrice = 204.0;
+        ext.extendedTimestamp = day1 + 3600;
+        store.applyPush(ext);
+        QCOMPARE(store.value("AAPL.US", QuoteStore::HasExtendedRole).toBool(), true);
+        QCOMPARE(store.value("AAPL.US", QuoteStore::SessionRole).toInt(), int(TradeSession::PostMarket));
+        QCOMPARE(store.value("AAPL.US", QuoteStore::SessionLabelRole).toString(), QString("After hours"));
+        QCOMPARE(store.value("AAPL.US", QuoteStore::ExtendedPriceRole).toDouble(), 204.0);
+
+        // Older same-day snapshot only fills prevClose without clobbering newer extended quote.
+        QuoteSnapshot olderSnap = snap;
+        olderSnap.timestamp = day1 - 60;
+        olderSnap.prevClose = 195.0;
+        store.applySnapshot(olderSnap);
+        QCOMPARE(store.value("AAPL.US", QuoteStore::PrevCloseRole).toDouble(), 195.0);
+        QCOMPARE(store.value("AAPL.US", QuoteStore::HasExtendedRole).toBool(), true);
+
+        // New-day regular push clears prevClose and extended quote; stale extended push stays ignored.
+        QuoteSnapshot regPush;
+        regPush.symbol = "AAPL.US";
+        regPush.session = TradeSession::Regular;
+        regPush.lastPrice = 205.0;
+        regPush.timestamp = day2;
+        store.applyPush(regPush);
+        QCOMPARE(store.value("AAPL.US", QuoteStore::PrevCloseRole).toDouble(), 0.0);
+        QCOMPARE(store.value("AAPL.US", QuoteStore::HasChangeRole).toBool(), false);
+        QCOMPARE(store.value("AAPL.US", QuoteStore::HasExtendedRole).toBool(), false);
+        QuoteSnapshot staleExt = ext;
+        staleExt.extendedTimestamp = day2;
+        store.applyPush(staleExt);
+        QCOMPARE(store.value("AAPL.US", QuoteStore::HasExtendedRole).toBool(), false);
+
+        // retranslate() refreshes SessionLabelRole immediately when unpaused and batches when paused.
+        changed.clear();
+        store.retranslate();
+        QCOMPARE(changed.size(), 3);
+        for (const QList<QVariant> &sig : std::as_const(changed))
+            QCOMPARE(sig[1].value<QList<int>>(), QList<int>{QuoteStore::SessionLabelRole});
+
+        // remove & prune clean entries and dirty roles.
+        store.setNotificationsPaused(true);
+        store.setSubscribed({"700.HK", "AAPL.US", "600519.SH"}, true);
+        store.retranslate();
+        QVERIFY(store.remove("600519.SH"));
+        QVERIFY(!store.remove("600519.SH"));
+        store.prune({"700.HK", "AAPL.US"});
+        QVERIFY(!store.contains("600519.SH"));
+        changed.clear();
+        store.setNotificationsPaused(false);
+        QCOMPARE(changed.size(), 2);
+
+        // Reentrant remove of a pending symbol and reentrant pause during resume.
+        QVERIFY(store.ensure("600519.SH"));
+        store.setSubscribed({"600519.SH"}, true);
+        store.setNotificationsPaused(true);
+        store.setSubscribed({"700.HK", "AAPL.US", "600519.SH"}, false);
+        QStringList seen;
+        QString removedPeer;
+        QMetaObject::Connection conn = connect(&store, &QuoteStore::symbolChanged, this, [&](const QString &sym) {
+            seen << sym;
+            if (seen.size() == 1) {
+                for (const QString &candidate : QStringList{"700.HK", "AAPL.US", "600519.SH"}) {
+                    if (candidate != sym) {
+                        removedPeer = candidate;
+                        store.remove(candidate);
+                        break;
+                    }
+                }
+                store.setNotificationsPaused(true);
+            }
+        });
+        store.setNotificationsPaused(false);
+        QCOMPARE(seen.size(), 1);
+        store.setNotificationsPaused(false);
+        disconnect(conn);
+        QCOMPARE(seen.size(), 2);
+        QVERIFY(!seen.contains(removedPeer));
+    }
+
+    void watchlistStoreAndModelGroups() {
+        // v1 array loads transparently without rewriting disk.
+        {
+            QTemporaryDir dir;
+            const QByteArray v1 = "[\"700.HK\", \"AAPL.US\", \"700.HK\"]";
+            QVERIFY(write(dir.filePath("symbols.json"), v1));
+            WatchlistStore store;
+            store.load(dir.path());
+            QCOMPARE(store.groupCount(), 1);
+            QCOMPARE(store.activeGroupId(), QString("default"));
+            QCOMPARE(store.activeSymbols(), (QStringList{"700.HK", "AAPL.US"}));
+            QVERIFY(store.storageError().isEmpty());
+            QCOMPARE(read(dir.filePath("symbols.json")), v1);
+        }
+
+        // Broken symbols.json is set aside and defaults are loaded.
+        {
+            QTemporaryDir dir;
+            QVERIFY(write(dir.filePath("symbols.json"), "{\"version\":2,\"groups\":[]}"));
+            WatchlistStore store;
+            store.load(dir.path());
+            QVERIFY(!store.storageError().isEmpty());
+            QCOMPARE(store.activeSymbols(), (QStringList{"700.HK", "AAPL.US", "600519.SH"}));
+            QCOMPARE(QDir(dir.path()).entryList({"symbols.json.broken-*"}).size(), 1);
+        }
+
+        // Over-500 unique symbols across groups truncates and disables saving; shared symbols don't double-count.
+        {
+            QTemporaryDir dir;
+            QJsonArray g1, g2;
+            for (int i = 0; i < 300; ++i)
+                g1 << QString("600%1.SH").arg(i, 3, 10, QChar('0'));
+            for (int i = 0; i < 50; ++i) // Shared with g1: must not count twice.
+                g2 << QString("600%1.SH").arg(i, 3, 10, QChar('0'));
+            for (int i = 300; i < 502; ++i)
+                g2 << QString("600%1.SH").arg(i, 3, 10, QChar('0'));
+            const QByteArray raw = QJsonDocument(QJsonObject{
+                {"version", 2},
+                {"activeGroupId", "g2"},
+                {"groups", QJsonArray{
+                    QJsonObject{{"id", "g1"}, {"name", "One"}, {"symbols", g1}},
+                    QJsonObject{{"id", "g2"}, {"name", "Two"}, {"symbols", g2}},
+                }},
+            }).toJson();
+            QVERIFY(write(dir.filePath("symbols.json"), raw));
+            WatchlistStore store;
+            store.load(dir.path());
+            QCOMPARE(store.uniqueSymbolCount(), kMaxWatchlistSize);
+            QCOMPARE(store.symbolsInGroup("g1").size(), 300);
+            QCOMPARE(store.symbolsInGroup("g2").size(), 250); // 50 shared + 200 unique = 500 total unique.
+            QVERIFY(store.storageError().contains("500"));
+            QVERIFY(!store.save());
+            QCOMPARE(read(dir.filePath("symbols.json")), raw);
+        }
+
+        // Shared symbol can be added to a second group even when at 500/500 unique quota.
+        {
+            WatchlistStore store;
+            QStringList batch;
+            for (int i = 0; i < kMaxWatchlistSize; ++i)
+                batch << QString("600%1.SH").arg(i, 3, 10, QChar('0'));
+            QCOMPARE(store.addSymbols(batch), kMaxWatchlistSize);
+            QCOMPARE(store.uniqueSymbolCount(), kMaxWatchlistSize);
+            QCOMPARE(store.remainingCapacity(), 0);
+            const QString second = store.createGroup("Second", false);
+            QVERIFY(!store.addSymbol("700.HK", second));
+            QVERIFY(store.addSymbol("600000.SH", second));
+            QCOMPARE(store.uniqueSymbolCount(), kMaxWatchlistSize);
+            QCOMPARE(store.groupsForSymbol("600000.SH"), (QStringList{"default", second}));
+        }
+
+        // Full group CRUD, symbol ops, persistence, and WatchlistModel (active vs pinned).
+        QTemporaryDir dir;
+        QString gTech, gHk;
+        {
+            WatchlistStore store;
+            QuoteStore quotes;
+            store.load(dir.path());
+            for (const QString &sym : store.allSymbols())
+                quotes.ensure(sym);
+
+            WatchlistModel activeModel(&store, &quotes);
+            WatchlistModel pinnedModel(&store, &quotes);
+
+            // Cannot delete the sole remaining group.
+            QVERIFY(!store.deleteGroup("default"));
+            QVERIFY(store.createGroup("   ").isEmpty());
+
+            gTech = store.createGroup("Tech", true);
+            QVERIFY(!gTech.isEmpty());
+            QCOMPARE(store.activeGroupId(), gTech);
+            QCOMPARE(activeModel.rowCount(), 0);
+
+            gHk = store.createGroup("HK", false);
+            QCOMPARE(store.groupCount(), 3);
+            QCOMPARE(store.activeGroupId(), gTech);
+
+            // Pin second model to gTech; switching active group leaves pinnedModel untouched.
+            pinnedModel.setGroupId(gTech);
+            QCOMPARE(store.addSymbols({"AAPL.US", "NVDA.US", "700.HK", "300750.SZ"}, gTech), 4);
+            QCOMPARE(activeModel.symbols(), (QStringList{"AAPL.US", "NVDA.US", "700.HK", "300750.SZ"}));
+            QCOMPARE(pinnedModel.symbols(), activeModel.symbols());
+
+            // Move to top, up, down, arbitrary drop, and all at once.
+            QVERIFY(store.moveSymbol("300750.SZ", 0, gTech));
+            QCOMPARE(pinnedModel.symbols(), (QStringList{"300750.SZ", "AAPL.US", "NVDA.US", "700.HK"}));
+            QVERIFY(store.moveSymbol("NVDA.US", 1, gTech));
+            QCOMPARE(pinnedModel.symbols(), (QStringList{"300750.SZ", "NVDA.US", "AAPL.US", "700.HK"}));
+            QVERIFY(store.moveSymbol("NVDA.US", 2, gTech));
+            QCOMPARE(pinnedModel.symbols(), (QStringList{"300750.SZ", "AAPL.US", "NVDA.US", "700.HK"}));
+            QVERIFY(!store.setGroupSymbols({{gTech, {"AAPL.US", "AAPL.US"}}}));
+            QVERIFY(!store.setGroupSymbols({{gTech, {"AAPL.US"}}, {"gone", {}}}));
+            QCOMPARE(pinnedModel.rowCount(), 4);
+            QVERIFY(store.setGroupSymbols({{gTech, {"700.HK", "NVDA.US", "AAPL.US", "300750.SZ"}}}));
+            QCOMPARE(pinnedModel.symbols(), (QStringList{"700.HK", "NVDA.US", "AAPL.US", "300750.SZ"}));
+
+            // setSymbolGroups assigns across multiple groups and removes from omitted ones.
+            QVERIFY(store.setSymbolGroups("NVDA.US", {gTech, gHk}));
+            QCOMPARE(store.groupsForSymbol("NVDA.US"), (QStringList{gTech, gHk}));
+            QVERIFY(store.removeSymbol("NVDA.US", gTech));
+            QVERIFY(store.contains("NVDA.US")); // Still in gHk.
+
+            // Rename, moveGroup, selectGroupOffset, active vs pinned model.
+            QVERIFY(!store.renameGroup(gHk, ""));
+            QVERIFY(store.renameGroup(gHk, "Hong Kong"));
+            QVERIFY(store.moveGroup(gHk, 0));
+            QCOMPARE(store.groups()[0].toMap()["id"].toString(), gHk);
+            QVERIFY(store.selectGroupOffset(-1));
+            QCOMPARE(store.activeGroupId(), QString("default"));
+            QCOMPARE(activeModel.symbols(), (QStringList{"700.HK", "AAPL.US", "600519.SH"}));
+            QCOMPARE(pinnedModel.symbols(), (QStringList{"700.HK", "AAPL.US", "300750.SZ"}));
+            QVERIFY(store.selectGroupOffset(-1));
+            QCOMPARE(store.activeGroupId(), gHk);
+            QVERIFY(!store.selectGroupOffset(-1)); // Already at start.
+            QCOMPARE(activeModel.symbols(), QStringList{"NVDA.US"});
+
+            // Delete active group switches to adjacent group; deleting pinned group clears pinnedModel.
+            QVERIFY(store.setActiveGroup(gTech));
+            QVERIFY(store.deleteGroup(gTech));
+            QCOMPARE(store.activeGroupId(), QString("default"));
+            QCOMPARE(pinnedModel.rowCount(), 0);
+            QCOMPARE(store.groupCount(), 2);
+            QVERIFY(!store.contains("300750.SZ"));
+            QVERIFY(store.contains("NVDA.US"));
+        }
+
+        // Restart restores v2 groups, names, activeGroupId, and symbol order.
+        WatchlistStore restored;
+        restored.load(dir.path());
+        QCOMPARE(restored.groupCount(), 2);
+        QCOMPARE(restored.activeGroupId(), QString("default"));
+        QCOMPARE(restored.groups()[0].toMap()["id"].toString(), gHk);
+        QCOMPARE(restored.groups()[0].toMap()["name"].toString(), QString("Hong Kong"));
+        QCOMPARE(restored.symbolsInGroup(gHk), QStringList{"NVDA.US"});
+        QCOMPARE(restored.activeSymbols(), (QStringList{"700.HK", "AAPL.US", "600519.SH"}));
+    }
+
+    void temporarySymbolLifecycleAndDrawings() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setDebounceInterval(10);
+        backend.setChartPeriod(int(ChartPeriod::Day));
+        backend.start();
+        QTRY_VERIFY(backend.selectedHasQuote() && backend.selectedSubscribed());
+
+        // Open a non-watchlisted symbol: receives info, snapshot, push, candles, intraday, without entering watchlist.
+        backend.openSymbolInput("300750");
+        QTRY_COMPARE(backend.selectedSymbol(), QString("300750.SZ"));
+        QVERIFY(!backend.watchlists()->contains("300750.SZ"));
+        QVERIFY(!backend.selectedInActiveGroup());
+        QVERIFY(!backend.selectedInWatchlist());
+        QVERIFY(backend.isTracked("300750.SZ"));
+        QCOMPARE(backend.selectedName(), QString("宁德时代"));
+        QTRY_VERIFY(backend.selectedHasQuote() && backend.selectedSubscribed());
+        QCOMPARE(backend.selectedPrice(), 378.5);
+        QTRY_COMPARE(backend.currentCandles().size(), 120);
+
+        // Live push updates the temporary symbol's quote.
+        QuoteSnapshot push = source.snapshot("300750.SZ");
+        push.lastPrice = 381.25;
+        ++push.timestamp;
+        source.emitPush(push);
+        QCOMPARE(backend.selectedPrice(), 381.25);
+
+        // Intraday loads for the temporary symbol as well.
+        backend.setChartPeriod(int(ChartPeriod::Intraday));
+        QTRY_COMPARE(backend.currentIntraday().size(), 180);
+
+        // Drawings on a temporary symbol survive after leaving it.
+        backend.setChartPeriod(int(ChartPeriod::Day));
+        backend.addHorizontalLine(380.0);
+        QCOMPARE(backend.currentDrawings().size(), 1);
+
+        // Switching to another temporary symbol unsubscribes and cleans up the old one.
+        backend.openSymbolInput("NVDA");
+        QTRY_COMPARE(backend.selectedSymbol(), QString("NVDA.US"));
+        QVERIFY(!backend.watchlists()->contains("NVDA.US"));
+        QVERIFY(!source.subscribed.contains("300750.SZ"));
+        QVERIFY(!backend.isTracked("300750.SZ"));
+        QTRY_VERIFY(backend.selectedSubscribed());
+
+        // Switching back to a watchlisted symbol cleans up NVDA.US too.
+        backend.selectSymbol("700.HK");
+        QVERIFY(!source.subscribed.contains("NVDA.US"));
+        QVERIFY(!backend.isTracked("NVDA.US"));
+
+        // Re-opening 300750.SZ fetches fresh candles/intraday (caches were purged), while drawings stayed.
+        source.candleRequests.clear();
+        source.intradayRequests.clear();
+        backend.openSymbolInput("300750");
+        QTRY_COMPARE(backend.selectedSymbol(), QString("300750.SZ"));
+        QTRY_VERIFY(source.candleRequests.contains("candles:300750.SZ:4:0:1000"));
+        QCOMPARE(backend.currentDrawings().size(), 1);
+        QCOMPARE(backend.currentDrawings()[0].toMap()["price1"].toDouble(), 380.0);
+        backend.setChartPeriod(int(ChartPeriod::Intraday));
+        QTRY_VERIFY(source.intradayRequests.contains("300750.SZ"));
+        QTRY_COMPARE(backend.currentIntraday().size(), 180);
+    }
+
+    void nonActiveGroupSymbolsStayLiveAndCounted() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setDebounceInterval(10);
+
+        const QString second = backend.watchlists()->createGroup("Other", false);
+        QVERIFY(backend.watchlists()->addSymbol("300750.SZ", second));
+        QCOMPARE(backend.watchlists()->activeGroupId(), QString("default"));
+        QCOMPARE(backend.watchlist()->indexOf("300750.SZ"), -1);
+        QVERIFY(backend.watchlists()->contains("300750.SZ"));
+        QCOMPARE(backend.watchlists()->uniqueSymbolCount(), 4);
+
+        backend.start();
+        QTRY_VERIFY(source.subscribed.contains("300750.SZ"));
+        QTRY_VERIFY(backend.security("300750.SZ", WatchlistModel::HasValidQuoteRole).toBool());
+
+        // Live pushes update a symbol that only belongs to a non-active group.
+        QuoteSnapshot push = source.snapshot("300750.SZ");
+        push.lastPrice = 399.0;
+        ++push.timestamp;
+        source.emitPush(push);
+        QCOMPARE(backend.security("300750.SZ", WatchlistModel::LastPriceRole).toDouble(), 399.0);
+
+        // Candle and intraday replies for it are not dropped.
+        const auto group = backend.createGroup();
+        group->select("300750.SZ");
+        const auto day = backend.createChart(group.get(), ChartPeriod::Day);
+        const auto intra = backend.createChart(group.get(), ChartPeriod::Intraday);
+        QTRY_COMPARE(day->candles().size(), 120);
+        QTRY_COMPARE(intra->intraday().size(), 180);
+
+        // Search marks it as listed == true && inActiveGroup == false.
+        backend.querySymbolInput("300750");
+        QTRY_VERIFY(!backend.searchCandidates().isEmpty());
+        const QVariantMap cand = backend.searchCandidates()[0].toMap();
+        QCOMPARE(cand["symbol"].toString(), QString("300750.SZ"));
+        QCOMPARE(cand["listed"].toBool(), true);
+        QCOMPARE(cand["inActiveGroup"].toBool(), false);
+
+        // 500 quota counts unique symbols across all groups.
+        QStringList filler;
+        for (int i = 0; i < kMaxWatchlistSize - 4; ++i)
+            filler << QString("600%1.SH").arg(i, 3, 10, QChar('0'));
+        QCOMPARE(backend.watchlists()->addSymbols(filler, second), kMaxWatchlistSize - 4);
+        QCOMPARE(backend.watchlists()->uniqueSymbolCount(), kMaxWatchlistSize);
+        QVERIFY(!backend.watchlists()->addSymbol("NVDA.US"));
+    }
+
+    void temporarySymbolBeyondSubscriptionLimit() {
+        QTemporaryDir dir;
+        QJsonArray symbols;
+        for (int i = 0; i < kMaxWatchlistSize; ++i)
+            symbols << QString("600%1.SH").arg(i, 3, 10, QChar('0'));
+        QVERIFY(write(dir.filePath("symbols.json"), QJsonDocument(QJsonObject{
+            {"version", 2},
+            {"activeGroupId", "default"},
+            {"groups", QJsonArray{QJsonObject{{"id", "default"}, {"name", ""}, {"symbols", symbols}}}},
+        }).toJson()));
+
+        FakeQuoteSource source;
+        Backend backend(&source, dir.path());
+        backend.setDebounceInterval(10);
+        backend.setRetryDelays({20});
+        backend.setChartPeriod(int(ChartPeriod::Day));
+        backend.start();
+        QTRY_COMPARE(source.subscribed.size(), kMaxWatchlistSize);
+        QVERIFY(backend.errorMessage().isEmpty());
+
+        // Open a 501st temporary symbol: the 500 watchlist symbols keep priority, no retry error loop,
+        // and the 501st still fetches snapshot, candles, and intraday.
+        backend.openSymbolInput("300750");
+        QTRY_COMPARE(backend.selectedSymbol(), QString("300750.SZ"));
+        QVERIFY(!backend.watchlists()->contains("300750.SZ"));
+        QTRY_VERIFY(backend.selectedHasQuote());
+        QCOMPARE(backend.selectedName(), QString("宁德时代"));
+        QTRY_COMPARE(backend.currentCandles().size(), 120);
+        backend.setChartPeriod(int(ChartPeriod::Intraday));
+        QTRY_COMPARE(backend.currentIntraday().size(), 180);
+
+        QTest::qWait(80);
+        QCOMPARE(source.subscribed.size(), kMaxWatchlistSize);
+        QVERIFY(!source.subscribed.contains("300750.SZ"));
+        QVERIFY(!backend.selectedSubscribed());
+        QVERIFY(backend.errorMessage().isEmpty());
+
+        // Removing one watchlist symbol frees a subscription slot for the viewed temporary symbol.
+        backend.removeSymbol("600000.SH");
+        QTRY_VERIFY(backend.selectedSubscribed());
+        QCOMPARE(source.subscribed.size(), kMaxWatchlistSize);
+        QVERIFY(source.subscribed.contains("300750.SZ"));
+        QVERIFY(backend.errorMessage().isEmpty());
+    }
+
+    void removalNavigationAndStarSemantics() {
+        Backend backend; // 700.HK, AAPL.US, 600519.SH.
+        const auto other = backend.createGroup();
+        other->select("AAPL.US");
+
+        // Star toggle removes from active group without moving the chart.
+        backend.selectSymbol("AAPL.US");
+        QVERIFY(backend.selectedInActiveGroup());
+        backend.toggleSelectedInActiveGroup();
+        QCOMPARE(backend.selectedSymbol(), QString("AAPL.US"));
+        QVERIFY(!backend.selectedInActiveGroup());
+        QVERIFY(!backend.selectedInWatchlist());
+        QCOMPARE(backend.watchlist()->symbols(), (QStringList{"700.HK", "600519.SH"}));
+
+        // When selected is outside the active group: move/remove are no-ops, Next -> 0, Previous -> last.
+        backend.moveSelected(-1);
+        backend.moveSelected(1);
+        QCOMPARE(backend.watchlist()->symbols(), (QStringList{"700.HK", "600519.SH"}));
+        backend.removeSelectedFromActiveGroup();
+        QCOMPARE(backend.watchlist()->symbols(), (QStringList{"700.HK", "600519.SH"}));
+        QCOMPARE(backend.selectedSymbol(), QString("AAPL.US"));
+
+        backend.selectNext();
+        QCOMPARE(backend.selectedSymbol(), QString("700.HK"));
+
+        backend.selectSymbol("AAPL.US"); // Still tracked via `other`.
+        backend.selectPrevious();
+        QCOMPARE(backend.selectedSymbol(), QString("600519.SH"));
+
+        // Star toggle re-adds a viewed symbol into the active group.
+        backend.selectSymbol("AAPL.US");
+        backend.toggleSelectedInActiveGroup();
+        QVERIFY(backend.selectedInActiveGroup());
+        QCOMPARE(backend.watchlist()->symbols(), (QStringList{"700.HK", "600519.SH", "AAPL.US"}));
+
+        // removeSelectedFromActiveGroup moves only defaultGroup; emptying stays on last symbol.
+        backend.removeSelectedFromActiveGroup();
+        QCOMPARE(backend.selectedSymbol(), QString("600519.SH"));
+        QCOMPARE(other->symbol(), QString("AAPL.US"));
+        backend.removeSelectedFromActiveGroup();
+        QCOMPARE(backend.selectedSymbol(), QString("700.HK"));
+        backend.removeSelectedFromActiveGroup();
+        QCOMPARE(backend.watchlist()->rowCount(), 0);
+        QCOMPARE(backend.selectedSymbol(), QString("700.HK"));
+        QVERIFY(!backend.selectedInActiveGroup());
+        QCOMPARE(other->symbol(), QString("AAPL.US"));
+    }
+
+    void sortActiveGroupAndUndo() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.watchlists()->addSymbol("NVDA.US");
+        backend.watchlists()->addSymbol("9998.HK"); // No quote -> HasChangeRole is false.
+        backend.start();
+        QTRY_VERIFY(backend.security("NVDA.US", WatchlistModel::HasChangeRole).toBool()
+                    && backend.security("700.HK", WatchlistModel::HasChangeRole).toBool()
+                    && backend.security("AAPL.US", WatchlistModel::HasChangeRole).toBool()
+                    && backend.security("600519.SH", WatchlistModel::HasChangeRole).toBool());
+        QVERIFY(!backend.security("9998.HK", WatchlistModel::HasChangeRole).toBool());
+
+        const QStringList original = backend.watchlist()->symbols();
+        QCOMPARE(original, (QStringList{"700.HK", "AAPL.US", "600519.SH", "NVDA.US", "9998.HK"}));
+        QVERIFY(!backend.canUndoGroupEdit());
+
+        // Sort by symbol ascending & undo.
+        backend.sortActiveGroup("symbol", true);
+        QCOMPARE(backend.watchlist()->symbols(), (QStringList{"600519.SH", "700.HK", "9998.HK", "AAPL.US", "NVDA.US"}));
+        QVERIFY(backend.canUndoGroupEdit());
+        backend.undoGroupEdit();
+        QCOMPARE(backend.watchlist()->symbols(), original);
+        QVERIFY(!backend.canUndoGroupEdit());
+
+        // Sort by symbol descending.
+        backend.sortActiveGroup("symbol", false);
+        QCOMPARE(backend.watchlist()->symbols(), (QStringList{"NVDA.US", "AAPL.US", "9998.HK", "700.HK", "600519.SH"}));
+
+        // Sort by changePercent descending & ascending: no-change symbol always stays last.
+        // Changes: NVDA +3.01%, 700 +1.41%, AAPL +1.05%, 600519 -0.12%, 9998 (no quote).
+        backend.sortActiveGroup("changePercent", false);
+        const QStringList desc = {"NVDA.US", "700.HK", "AAPL.US", "600519.SH", "9998.HK"};
+        QCOMPARE(backend.watchlist()->symbols(), desc);
+        backend.sortActiveGroup("changePercent", true);
+        QCOMPARE(backend.watchlist()->symbols(), (QStringList{"600519.SH", "AAPL.US", "700.HK", "NVDA.US", "9998.HK"}));
+        QVERIFY(backend.canUndoGroupEdit());
+        backend.undoGroupEdit();
+        QCOMPARE(backend.watchlist()->symbols(), desc);
+        QVERIFY(!backend.canUndoGroupEdit());
+
+        // Manual move, add, and remove each invalidate canUndoGroupEdit.
+        backend.sortActiveGroup("symbol", true);
+        QVERIFY(backend.canUndoGroupEdit());
+        backend.watchlists()->moveSymbol("700.HK", 0);
+        QVERIFY(!backend.canUndoGroupEdit());
+
+        backend.sortActiveGroup("symbol", true);
+        QVERIFY(backend.canUndoGroupEdit());
+        backend.watchlists()->addSymbol("300750.SZ");
+        QVERIFY(!backend.canUndoGroupEdit());
+
+        backend.sortActiveGroup("symbol", false);
+        QVERIFY(backend.canUndoGroupEdit());
+        backend.watchlists()->removeSymbol("300750.SZ");
+        QVERIFY(!backend.canUndoGroupEdit());
+    }
+
+    void symbolResolverExternalAndImportParsing() {
+        // External broker/Yahoo/TradingView prefixes & suffixes.
+        QCOMPARE(SymbolResolver::resolve("SH600519").symbols, QStringList{"600519.SH"});
+        QCOMPARE(SymbolResolver::resolve("SH.600519").symbols, QStringList{"600519.SH"});
+        QCOMPARE(SymbolResolver::resolve("SZ300750").symbols, QStringList{"300750.SZ"});
+        QCOMPARE(SymbolResolver::resolve("HK00700").symbols, QStringList{"700.HK"});
+        QCOMPARE(SymbolResolver::resolve("US.AAPL").symbols, QStringList{"AAPL.US"});
+        QCOMPARE(SymbolResolver::resolve("NASDAQ:AAPL").symbols, QStringList{"AAPL.US"});
+        QCOMPARE(SymbolResolver::resolve("NYSE:BRK.B").symbols, QStringList{"BRK.B.US"});
+        QCOMPARE(SymbolResolver::resolve("600519.SS").symbols, QStringList{"600519.SH"});
+        const auto bj = SymbolResolver::resolve("BJ832566");
+        QVERIFY(bj.beijing && bj.symbols.isEmpty());
+        // Plain US tickers SH and HK are not misread as exchange prefixes.
+        QCOMPARE(SymbolResolver::resolve("SH").symbols, QStringList{"SH.US"});
+        QCOMPARE(SymbolResolver::resolve("HK").symbols, QStringList{"HK.US"});
+
+        const auto flattened = [](const SymbolResolver::ImportParseResult &parsed) {
+            QStringList out;
+            for (const auto &c : parsed.candidates)
+                out << c.symbols.join('|');
+            return out;
+        };
+
+        // Plain code list with mixed separators, wrappers, duplicates, and unsupported BJ.
+        const auto plain = SymbolResolver::parseImportText("SH600519, (00700)、NASDAQ:AAPL\nBJ832566\n600519.SH; 000001");
+        QCOMPARE(flattened(plain), (QStringList{"600519.SH", "700.HK", "AAPL.US", "000001.SH|000001.SZ"}));
+        QCOMPARE(plain.unsupported, QStringList{"BJ832566"});
+
+        // JSON v1 array, v2 object, and object array.
+        const auto v1 = SymbolResolver::parseImportText("[\"700.HK\", \"SH600519\", \"BJ832566\"]");
+        QCOMPARE(flattened(v1), (QStringList{"700.HK", "600519.SH"}));
+        QCOMPARE(v1.unsupported, QStringList{"BJ832566"});
+
+        const auto v2 = SymbolResolver::parseImportText(
+            "{\"version\":2,\"groups\":[{\"id\":\"g1\",\"symbols\":[\"AAPL.US\"]},{\"id\":\"g2\",\"symbols\":[\"SZ300750\",\"AAPL.US\"]}]}");
+        QCOMPARE(flattened(v2), (QStringList{"AAPL.US", "300750.SZ"}));
+
+        const auto objArr = SymbolResolver::parseImportText(
+            "[{\"code\":\"sh600519\"},{\"symbol\":\"NVDA.US\"},{\"ticker\":\"HK00700\"}]");
+        QCOMPARE(flattened(objArr), (QStringList{"600519.SH", "NVDA.US", "700.HK"}));
+
+        // Table paste ignores headers, prices (1700 / 612.50), volumes (600000 / 14820300), Chinese names, percentages.
+        const auto table = SymbolResolver::parseImportText(
+            "Code\tName\tPrice\tVolume\tChange\n"
+            "600519\t贵州茅台\t1700\t600000\t+1.50%\n"
+            "腾讯控股\t00700\t612.50\t14820300\t-0.12%\n");
+        QCOMPARE(flattened(table), (QStringList{"600519.SH", "700.HK"}));
+        QVERIFY(table.unsupported.isEmpty());
+        QVERIFY(table.skippedTokens > 0);
+    }
+
+    void batchImportOnlineVerification() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+
+        // Offline: refuses immediately with a hint.
+        backend.previewImportText("300750, NVDA");
+        QVERIFY(!backend.importLoading());
+        QVERIFY(backend.importPreview().isEmpty());
+        QCOMPARE(backend.importReadyCount(), 0);
+        QVERIFY(backend.importSummary().contains("Connect"));
+
+        backend.start();
+        QTRY_VERIFY(backend.selectedHasQuote() && backend.selectedSubscribed());
+
+        // Online: verifies via fetchStaticInfo; marks duplicate/notFound/unsupported/ambiguous accurately.
+        backend.previewImportText("700.HK, 300750, ZZZZ, 000001, NVDA, BJ832566");
+        QVERIFY(backend.importLoading());
+        QTRY_VERIFY(!backend.importLoading());
+        const QVariantList rows = backend.importPreview();
+        QCOMPARE(rows.size(), 6);
+        QCOMPARE(rows[0].toMap()["status"].toString(), QString("duplicate"));
+        QCOMPARE(rows[1].toMap()["symbol"].toString(), QString("300750.SZ"));
+        QCOMPARE(rows[1].toMap()["status"].toString(), QString("ready"));
+        QCOMPARE(rows[2].toMap()["status"].toString(), QString("notFound"));
+        QCOMPARE(rows[3].toMap()["symbol"].toString(), QString("000001.SZ"));
+        QCOMPARE(rows[3].toMap()["status"].toString(), QString("ready"));
+        QCOMPARE(rows[3].toMap()["ambiguous"].toBool(), true);
+        QCOMPARE(rows[3].toMap()["alternatives"].toList().size(), 2);
+        QCOMPARE(rows[4].toMap()["symbol"].toString(), QString("NVDA.US"));
+        QCOMPARE(rows[4].toMap()["status"].toString(), QString("ready"));
+        QCOMPARE(rows[5].toMap()["status"].toString(), QString("unsupported"));
+        QCOMPARE(backend.importReadyCount(), 3);
+
+        // Switch ambiguous 000001 from .SZ to .SH.
+        backend.chooseImportAlternative(3, "000001.SH");
+        QCOMPARE(backend.importPreview()[3].toMap()["symbol"].toString(), QString("000001.SH"));
+        QCOMPARE(backend.importPreview()[3].toMap()["isIndex"].toBool(), true);
+
+        // Commit into active group: bad codes never enter watchlist or subscriptions.
+        QCOMPARE(backend.commitImport(), 3);
+        QVERIFY(backend.watchlist()->indexOf("300750.SZ") >= 0);
+        QVERIFY(backend.watchlist()->indexOf("000001.SH") >= 0);
+        QVERIFY(backend.watchlist()->indexOf("NVDA.US") >= 0);
+        QVERIFY(!backend.watchlists()->contains("ZZZZ.US"));
+        QTRY_VERIFY(source.subscribed.contains("300750.SZ") && source.subscribed.contains("000001.SH") && source.subscribed.contains("NVDA.US"));
+        QVERIFY(!source.subscribed.contains("ZZZZ.US"));
+        QVERIFY(backend.importPreview().isEmpty());
+
+        // Commit into a newly created group (existing symbols from other groups are ready, not duplicate).
+        backend.previewImportText("700.HK, 9988.HK, 600900.SH", {}, true);
+        QTRY_VERIFY(!backend.importLoading());
+        QCOMPARE(backend.importReadyCount(), 3);
+        QCOMPARE(backend.commitImport({}, "Fresh"), 3);
+        QCOMPARE(backend.watchlists()->activeGroupName(), QString("Fresh"));
+        QCOMPARE(backend.watchlist()->symbols(), (QStringList{"700.HK", "9988.HK", "600900.SH"}));
+
+        // Over-limit marking: existing unique symbol doesn't consume remaining quota, excess marks overLimit.
+        QTemporaryDir dir;
+        QJsonArray nearlyFull;
+        for (int i = 0; i < kMaxWatchlistSize - 1; ++i)
+            nearlyFull << QString("600%1.SH").arg(i, 3, 10, QChar('0'));
+        QVERIFY(write(dir.filePath("symbols.json"), QJsonDocument(QJsonObject{
+            {"version", 2},
+            {"activeGroupId", "g1"},
+            {"groups", QJsonArray{
+                QJsonObject{{"id", "g1"}, {"name", "Full"}, {"symbols", nearlyFull}},
+                QJsonObject{{"id", "g2"}, {"name", "Target"}, {"symbols", QJsonArray{}}},
+            }},
+        }).toJson()));
+        FakeQuoteSource limitSource;
+        Backend limited(&limitSource, dir.path());
+        limited.start();
+        QTRY_COMPARE(limited.connectionState(), int(ConnectionState::Connected));
+        // 600519.SH is already among 600000..600498? No, 519 >= 499! Use 600900 vs existing: put 700.HK in g1?
+        // Easier: add 700.HK is NOT in nearlyFull, replace 600000.SH with 600519.SH so FakeQuoteSource recognizes it!
+        limited.watchlists()->removeSymbol("600000.SH", "g1");
+        QVERIFY(limited.watchlists()->addSymbol("600519.SH", "g1"));
+        QCOMPARE(limited.watchlists()->uniqueSymbolCount(), kMaxWatchlistSize - 1);
+
+        limited.previewImportText("600519.SH, 700.HK, AAPL.US", "g2", false);
+        QTRY_VERIFY(!limited.importLoading());
+        const QVariantList limitRows = limited.importPreview();
+        QCOMPARE(limitRows.size(), 3);
+        QCOMPARE(limitRows[0].toMap()["status"].toString(), QString("ready"));     // Already in store -> free.
+        QCOMPARE(limitRows[1].toMap()["status"].toString(), QString("ready"));     // Takes 500th slot.
+        QCOMPARE(limitRows[2].toMap()["status"].toString(), QString("overLimit")); // 501st -> blocked.
+        QCOMPARE(limited.importReadyCount(), 2);
+        QCOMPARE(limited.commitImport("g2"), 2);
+        QCOMPARE(limited.watchlists()->uniqueSymbolCount(), kMaxWatchlistSize);
+        QCOMPARE(limited.watchlists()->symbolsInGroup("g2"), (QStringList{"600519.SH", "700.HK"}));
+    }
+
+    void windowWatchlistGroupsSearchAndImport() {
+        Shown shown;
+        QVERIFY(shown.show());
+        Backend &backend = shown.backend;
+        QQuickWindow *window = shown.window;
+        const auto clickItem = [&](QQuickItem *target) {
+            QVERIFY(target);
+            QTest::qWait(50);
+            const QPoint pt = target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint();
+            QTest::mouseClick(window, Qt::LeftButton, {}, pt, QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+        };
+        const auto closed = [&](QObject *popup) {
+            return QTest::qWaitFor([&] { return !popup->property("visible").toBool() && !window->property("busy").toBool(); });
+        };
+
+        // 1) Search: plain Return views without adding; inline star toggles in place; Ctrl+Return adds & opens.
+        QObject *search = shown.popup("search");
+        auto *searchField = window->findChild<QQuickItem *>("searchField");
+        const QStringList initialList = backend.watchlist()->symbols();
+
+        shown.key(Qt::Key_Slash);
+        QTRY_VERIFY(search->property("opened").toBool());
+        QVERIFY(window->property("busy").toBool());
+        searchField->setProperty("text", "300750");
+        QTRY_COMPARE(backend.searchCandidates().size(), 1);
+        shown.key(Qt::Key_Return);
+        QCOMPARE(backend.selectedSymbol(), QString("300750.SZ"));
+        QCOMPARE(backend.watchlist()->symbols(), initialList);
+        QVERIFY(!backend.watchlists()->contains("300750.SZ"));
+        QVERIFY(closed(search));
+
+        shown.key(Qt::Key_Slash);
+        QTRY_VERIFY(search->property("opened").toBool());
+        searchField->setProperty("text", "300750");
+        QTRY_COMPARE(backend.searchCandidates().size(), 1);
+        auto *searchContent = search->property("contentItem").value<QQuickItem *>();
+        QQuickItem *searchStar = nullptr;
+        QTRY_VERIFY((searchStar = item(searchContent, "searchStar-0")) != nullptr);
+        clickItem(searchStar);
+        QVERIFY(backend.watchlists()->containsInGroup("300750.SZ"));
+        QVERIFY(search->property("visible").toBool()); // Stays open on inline star click.
+        clickItem(searchStar);
+        QVERIFY(!backend.watchlists()->containsInGroup("300750.SZ"));
+        QVERIFY(search->property("visible").toBool());
+        shown.key(Qt::Key_Escape);
+        QVERIFY(closed(search));
+
+        shown.key(Qt::Key_Slash);
+        QTRY_VERIFY(search->property("opened").toBool());
+        searchField->setProperty("text", "NVDA");
+        QTRY_COMPARE(backend.searchCandidates().size(), 1);
+        shown.key(Qt::Key_Return, Qt::ControlModifier);
+        QTRY_COMPARE(backend.selectedSymbol(), QString("NVDA.US"));
+        QVERIFY(backend.selectedInActiveGroup());
+        QVERIFY(closed(search));
+
+        // 2) Titlebar star click, Alt+S, and Alt+Backspace.
+        clickItem(shown.part("watchlistStar"));
+        QVERIFY(!backend.selectedInActiveGroup());
+        QCOMPARE(backend.selectedSymbol(), QString("NVDA.US"));
+        shown.key(Qt::Key_S, Qt::AltModifier);
+        QVERIFY(backend.selectedInActiveGroup());
+        QCOMPARE(backend.selectedSymbol(), QString("NVDA.US"));
+        shown.key(Qt::Key_Backspace, Qt::AltModifier);
+        QVERIFY(!backend.watchlists()->contains("NVDA.US"));
+        QCOMPARE(backend.selectedSymbol(), QString("600519.SH"));
+
+        // 3) Group management popup: busy state, create, rename, reorder, delete (empty + non-empty confirm).
+        QObject *groupPopup = shown.popup("watchlistGroups");
+        QVERIFY(groupPopup);
+        QMetaObject::invokeMethod(groupPopup, "open");
+        QTRY_VERIFY(groupPopup->property("opened").toBool());
+        QVERIFY(window->property("busy").toBool());
+        auto *groupContent = groupPopup->property("contentItem").value<QQuickItem *>();
+
+        auto *newGroupInput = item(groupContent, "newGroupInput");
+        QVERIFY(newGroupInput);
+        clickItem(newGroupInput);
+        newGroupInput->setProperty("text", "Tech");
+        shown.key(Qt::Key_Return);
+        QCOMPARE(backend.watchlists()->groupCount(), 2);
+        QCOMPARE(backend.watchlists()->activeGroupName(), QString("Tech"));
+
+        clickItem(newGroupInput);
+        newGroupInput->setProperty("text", "HK");
+        clickItem(item(groupContent, "createGroupButton"));
+        QCOMPARE(backend.watchlists()->groupCount(), 3);
+        QCOMPARE(backend.watchlists()->activeGroupName(), QString("HK"));
+
+        // Rename group 2 ("HK" -> "China").
+        clickItem(item(groupContent, "renameGroupButton-2"));
+        auto *row2 = item(groupContent, "groupRow-2");
+        QVERIFY(row2);
+        auto *renameInput = item(row2, "renameGroupInput");
+        QTRY_VERIFY(renameInput && renameInput->isVisible() && renameInput->hasActiveFocus());
+        renameInput->setProperty("text", "China");
+        shown.key(Qt::Key_Return);
+        QCOMPARE(backend.watchlists()->activeGroupName(), QString("China"));
+
+        // Reorder group 2 up to index 1.
+        clickItem(item(groupContent, "moveGroupUpButton-2"));
+        QCOMPARE(backend.watchlists()->groups()[1].toMap()["name"].toString(), QString("China"));
+
+        // Delete empty group at index 1 ("China") immediately.
+        clickItem(item(groupContent, "deleteGroupButton-1"));
+        QCOMPARE(backend.watchlists()->groupCount(), 2);
+
+        // Delete non-empty group ("Tech" at index 1) requires confirmation.
+        const QString techId = backend.watchlists()->groups()[1].toMap()["id"].toString();
+        QVERIFY(backend.watchlists()->addSymbol("700.HK", techId));
+        clickItem(item(groupContent, "deleteGroupButton-1"));
+        auto *confirmDel = item(groupContent, "confirmDeleteGroupButton-1");
+        QTRY_VERIFY(confirmDel && confirmDel->isVisible());
+        clickItem(confirmDel);
+        QCOMPARE(backend.watchlists()->groupCount(), 1);
+
+        // Create "Extra" so we can test Alt+Left / Alt+Right and Import popup.
+        clickItem(newGroupInput);
+        newGroupInput->setProperty("text", "Extra");
+        shown.key(Qt::Key_Return);
+        QCOMPARE(backend.watchlists()->groupCount(), 2);
+        shown.key(Qt::Key_Escape);
+        QVERIFY(closed(groupPopup));
+
+        // 4) Alt+Left / Alt+Right switches groups.
+        QCOMPARE(backend.watchlists()->activeGroupName(), QString("Extra"));
+        shown.key(Qt::Key_Left, Qt::AltModifier);
+        QCOMPARE(backend.watchlists()->activeGroupId(), QString("default"));
+        shown.key(Qt::Key_Right, Qt::AltModifier);
+        QCOMPARE(backend.watchlists()->activeGroupName(), QString("Extra"));
+
+        // 5) Import popup: busy state, paste preview, confirm import.
+        QObject *importPopup = shown.popup("watchlistImport");
+        QVERIFY(importPopup);
+        const QString extraId = backend.watchlists()->activeGroupId();
+        QMetaObject::invokeMethod(importPopup, "openForGroup", Q_ARG(QVariant, extraId));
+        QTRY_VERIFY(importPopup->property("opened").toBool());
+        QVERIFY(window->property("busy").toBool());
+        auto *importContent = importPopup->property("contentItem").value<QQuickItem *>();
+        auto *importEdit = item(importContent, "importTextEdit");
+        QVERIFY(importEdit);
+        importEdit->setProperty("text", "300750, 9988.HK, ZZZZ");
+        QTRY_VERIFY(!backend.importLoading() && backend.importReadyCount() == 2);
+        auto *confirmImport = item(importContent, "confirmImportButton");
+        QTRY_VERIFY(confirmImport && confirmImport->isEnabled());
+        clickItem(confirmImport);
+        QVERIFY(closed(importPopup));
+        QCOMPARE(backend.watchlists()->symbolsInGroup(extraId), (QStringList{"300750.SZ", "9988.HK"}));
+
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    // H2: Pure-integer tables with headers never misread price/volume columns as symbols.
+    void importParsingIntegerTables() {
+        const auto flattened = [](const SymbolResolver::ImportParseResult &parsed) {
+            QStringList out;
+            for (const auto &c : parsed.candidates)
+                out << c.symbols.join('|');
+            return out;
+        };
+
+        // Tab-separated pure-integer table with code in column 0.
+        const auto tabTable = SymbolResolver::parseImportText(
+            "Code\tPrice\tVolume\n"
+            "600519\t700\t600000\n"
+            "AAPL\t200\t500000\n");
+        QCOMPARE(flattened(tabTable), (QStringList{"600519.SH", "AAPL.US"}));
+        QVERIFY(tabTable.unsupported.isEmpty());
+        QVERIFY(tabTable.skippedTokens > 0);
+
+        // Comma-separated pure-integer table where code column is not column 0.
+        const auto shiftedTable = SymbolResolver::parseImportText(
+            "Price,Code,Volume\n"
+            "700,600519,600000\n");
+        QCOMPARE(flattened(shiftedTable), QStringList{"600519.SH"});
+        QVERIFY(shiftedTable.unsupported.isEmpty());
+        QVERIFY(shiftedTable.skippedTokens > 0);
+
+        // Non-symbol summary row under an integer-table header never falls back to Price/Volume columns.
+        const auto summaryRow = SymbolResolver::parseImportText(
+            "Code\tPrice\tVolume\n"
+            "合计\t700\t600000\n");
+        QVERIFY(flattened(summaryRow).isEmpty());
+        QVERIFY(summaryRow.unsupported.isEmpty());
+
+        // An empty cell, a space in a name or a quoted comma never shifts a price or volume into the code's column.
+        const auto codesOf = [&](const char *text) { return flattened(SymbolResolver::parseImportText(QString::fromUtf8(text))); };
+        QCOMPARE(codesOf("Price,Code,Volume\n,600519,600000\n"), QStringList{"600519.SH"});
+        QCOMPARE(codesOf("Price\tCode\tVolume\n\t600519\t600000\n"), QStringList{"600519.SH"});
+        QCOMPARE(codesOf("Price,Code,Volume\n\"1,700\",600519,600000\n"), QStringList{"600519.SH"});
+        QCOMPARE(codesOf("Code,Price,Volume\n,700,600000\n"), QStringList());
+        QCOMPARE(codesOf("Code,Price\n,700\n"), QStringList());
+        QCOMPARE(codesOf("Code,Name,Price\n-,Apple,200\n"), QStringList());
+        QCOMPARE(codesOf("Stock Name,Stock Code,Last Price\nTencent Holdings,700,612\n"), QStringList{"700.HK"});
+        QCOMPARE(codesOf("代码,现价\n600519 贵州茅台,1408\n"), QStringList{"600519.SH"});
+        QCOMPARE(codesOf("Code Price Volume\n600519 700 600000\n"), QStringList{"600519.SH"});
+
+        // Columns nobody foresaw don't turn a table into a list, and one without codes has none.
+        QCOMPARE(codesOf("Code,Price,Volume,Rank\n600519,700,600000,1\n"), QStringList{"600519.SH"});
+        QCOMPARE(codesOf("Rank,Code\n1,600519\n"), QStringList{"600519.SH"});
+        QCOMPARE(codesOf("Code Price Volume Rank\n600519 700 600000 1\n"), QStringList{"600519.SH"});
+        QCOMPARE(codesOf("序号,基金代码,数量\n1,510300,700\n"), QStringList{"510300.SH"});
+        QCOMPARE(codesOf("Price,Volume\n700,600000\n"), QStringList());
+        QCOMPARE(codesOf("Price,Volume,Rank\n700,600000,1\n"), QStringList());
+        QCOMPARE(codesOf("市场代码,证券代码,证券名称,现价\n1,600519,贵州茅台,1408\n1,600000,浦发银行,12\n"), (QStringList{"600519.SH", "600000.SH"}));
+        QCOMPARE(codesOf("Market Code,Stock Code,Price\n1,600519,700\n"), QStringList{"600519.SH"});
+        QCOMPARE(codesOf("Stock,Code,Price\nTencent,700,612\n"), QStringList{"700.HK"});
+        QCOMPARE(codesOf("Stock,Price\nAAPL,200\n"), QStringList{"AAPL.US"});
+        QCOMPARE(codesOf("AAPL,COST,LOW\n"), (QStringList{"AAPL.US", "COST.US", "LOW.US"}));
+        QCOMPARE(codesOf("AAPL, NVDA\n700, 600519\n"), (QStringList{"AAPL.US", "NVDA.US", "700.HK", "600519.SH"}));
+
+        // Control: headerless comma-separated code list still resolves every item.
+        const auto plainList = SymbolResolver::parseImportText("700.HK, AAPL, 600519");
+        QCOMPARE(flattened(plainList), (QStringList{"700.HK", "AAPL.US", "600519.SH"}));
+        QVERIFY(plainList.unsupported.isEmpty());
+    }
+
+    // M1: Static-info verification failure reports verification failure instead of marking symbols notFound.
+    void batchImportStaticInfoFailure() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.start();
+        QTRY_VERIFY(backend.selectedHasQuote() && backend.selectedSubscribed() && !backend.currentCandles().isEmpty());
+        QTest::qWait(30);
+
+        QSignalSpy failedSpy(&source, &QuoteSource::requestFailed);
+        source.setFailNextFetch(true);
+        backend.previewImportText("300750, NVDA");
+        QVERIFY(backend.importLoading());
+        QTRY_VERIFY(!backend.importLoading());
+
+        QCOMPARE(failedSpy.size(), 1);
+        QVERIFY(failedSpy.first()[0].toString().startsWith("staticInfo:"));
+        QVERIFY(backend.importPreview().isEmpty());
+        QCOMPARE(backend.importReadyCount(), 0);
+        QCOMPARE(backend.importSummary(), QString("Import verification failed, try again"));
+        QVERIFY(backend.errorMessage().isEmpty());
+        QCOMPARE(backend.commitImport(), 0);
+
+        // A subsequent retry succeeds normally.
+        backend.previewImportText("300750, NVDA");
+        QTRY_VERIFY(!backend.importLoading());
+        QCOMPARE(backend.importReadyCount(), 2);
+    }
+
+    // A symbol wanted again before its failed unsubscription is retried is live, and said to be.
+    void lingeringSymbolIsLiveWhenWantedAgain() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setDebounceInterval(10);
+        backend.setRetryDelays({300});
+        backend.start();
+        backend.openSymbolInput("300750");
+        QTRY_COMPARE(backend.selectedSymbol(), QString("300750.SZ"));
+        QTRY_VERIFY(backend.selectedSubscribed());
+
+        QSignalSpy failed(&source, &QuoteSource::requestFailed);
+        source.setFailNextUnsubscribe(true);
+        backend.selectSymbol("700.HK");
+        QTRY_COMPARE(failed.size(), 1);
+        backend.openSymbolInput("300750");
+        QTRY_COMPARE(backend.selectedSymbol(), QString("300750.SZ"));
+        QTRY_VERIFY(backend.selectedSubscribed());
+        QTest::qWait(400); // The retry must leave it alone.
+        QVERIFY(backend.selectedSubscribed());
+        QVERIFY(source.subscribed.contains("300750.SZ"));
+    }
+
+    void failingUnsubscriptionBacksOff() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.setDebounceInterval(10);
+        backend.setRetryDelays({10, 10, 10, 60000});
+        backend.start();
+        backend.openSymbolInput("300750");
+        QTRY_COMPARE(backend.selectedSymbol(), QString("300750.SZ"));
+        QTRY_VERIFY(backend.selectedSubscribed());
+
+        QSignalSpy failed(&source, &QuoteSource::requestFailed);
+        connect(&source, &QuoteSource::requestFailed, &source, [&] { source.setFailNextUnsubscribe(true); });
+        source.setFailNextUnsubscribe(true);
+        backend.selectSymbol("700.HK");
+        QTRY_COMPARE(failed.size(), 4);
+        QTest::qWait(200);
+        QCOMPARE(failed.size(), 4);
+    }
+
+    // M2: Unsubscribe failure at the 500-symbol cap retries and converges cleanly.
+    void unsubscribeFailureRecoversAtSubscriptionLimit() {
+        QTemporaryDir dir;
+        QJsonArray initial;
+        for (int i = 0; i < kMaxWatchlistSize - 1; ++i)
+            initial << QString("600%1.SH").arg(i, 3, 10, QChar('0'));
+        QVERIFY(write(dir.filePath("symbols.json"), QJsonDocument(QJsonObject{
+            {"version", 2},
+            {"activeGroupId", "default"},
+            {"groups", QJsonArray{QJsonObject{{"id", "default"}, {"name", ""}, {"symbols", initial}}}},
+        }).toJson()));
+
+        FakeQuoteSource source;
+        Backend backend(&source, dir.path());
+        backend.setDebounceInterval(10);
+        backend.setRetryDelays({15});
+        backend.start();
+        QTRY_COMPARE(source.subscribed.size(), kMaxWatchlistSize - 1);
+
+        // Open a temporary symbol to occupy the 500th subscription slot.
+        backend.openSymbolInput("300750");
+        QTRY_COMPARE(backend.selectedSymbol(), QString("300750.SZ"));
+        QTRY_VERIFY(backend.selectedSubscribed());
+        QCOMPARE(source.subscribed.size(), kMaxWatchlistSize);
+        QVERIFY(source.subscribed.contains("300750.SZ"));
+        QVERIFY(backend.errorMessage().isEmpty());
+
+        // Case 1: Unsubscribe fails once when the 500th watchlist symbol is added.
+        QSignalSpy failedSpy(&source, &QuoteSource::requestFailed);
+        source.setFailNextUnsubscribe(true);
+        QVERIFY(backend.watchlists()->addSymbol("NVDA.US"));
+        QTRY_VERIFY(!failedSpy.isEmpty());
+        QCOMPARE(failedSpy.first()[0].toString(), QString("unsubscribe:300750.SZ"));
+
+        QTRY_VERIFY(source.subscribed.size() == kMaxWatchlistSize
+                    && !source.subscribed.contains("300750.SZ")
+                    && source.subscribed.contains("NVDA.US"));
+        const QStringList allWatchlist = backend.watchlists()->allSymbols();
+        QCOMPARE(allWatchlist.size(), kMaxWatchlistSize);
+        QCOMPARE(QSet<QString>(source.subscribed.cbegin(), source.subscribed.cend()),
+                 QSet<QString>(allWatchlist.cbegin(), allWatchlist.cend()));
+        QVERIFY(backend.errorMessage().isEmpty());
+
+        // Case 2: Unsubscribe fails AND the concurrent subscribe fails because the 500 cap is still full;
+        // once the retry frees the temporary slot, subscription succeeds and errorMessage clears.
+        QVERIFY(backend.watchlists()->removeSymbol("NVDA.US"));
+        QTRY_VERIFY(source.subscribed.size() == kMaxWatchlistSize && source.subscribed.contains("300750.SZ"));
+
+        failedSpy.clear();
+        source.setFailNextUnsubscribe(true);
+        source.refused = {"NVDA.US"};
+        QMetaObject::Connection releaseRefusal = connect(&source, &QuoteSource::requestFailed, this, [&](const QString &ctx) {
+            if (ctx == "subscribe:NVDA.US")
+                source.refused.clear();
+        });
+        QVERIFY(backend.watchlists()->addSymbol("NVDA.US"));
+        QTRY_VERIFY(failedSpy.size() >= 2);
+        QTRY_VERIFY(source.subscribed.size() == kMaxWatchlistSize
+                    && !source.subscribed.contains("300750.SZ")
+                    && source.subscribed.contains("NVDA.US")
+                    && backend.errorMessage().isEmpty());
+        disconnect(releaseRefusal);
+        QCOMPARE(QSet<QString>(source.subscribed.cbegin(), source.subscribed.cend()),
+                 QSet<QString>(allWatchlist.cbegin(), allWatchlist.cend()));
+    }
+
+    // M4 (unit): Deleted target group invalidates preview, group IDs are never reused, and stale commit is rejected.
+    void importInvalidatesWhenTargetGroupDeletedAndIdsDoNotReuse() {
+        FakeQuoteSource source;
+        Backend backend(&source);
+        backend.start();
+        QTRY_VERIFY(backend.selectedHasQuote() && backend.selectedSubscribed());
+
+        const QString g1 = backend.watchlists()->createGroup("G1", false);
+        QVERIFY(!g1.isEmpty());
+        backend.previewImportText("300750, NVDA", g1, false);
+        QTRY_VERIFY(!backend.importLoading() && backend.importReadyCount() == 2);
+
+        // Delete G1 and immediately create G2: ID must not be reused and preview must invalidate.
+        QVERIFY(backend.watchlists()->deleteGroup(g1));
+        QCOMPARE(backend.importReadyCount(), 0);
+        QVERIFY(backend.importPreview().isEmpty());
+        QVERIFY(backend.importSummary().contains("The selected group no longer exists"));
+
+        const QString g2 = backend.watchlists()->createGroup("G2", false);
+        QVERIFY(!g2.isEmpty());
+        QVERIFY(g2 != g1);
+
+        const QStringList defaultBefore = backend.watchlists()->symbolsInGroup("default");
+        QCOMPARE(backend.commitImport(g1, ""), 0);
+        QCOMPARE(backend.commitImport(g2, ""), 0);
+        QCOMPARE(backend.watchlists()->symbolsInGroup("default"), defaultBefore);
+        QVERIFY(backend.watchlists()->symbolsInGroup(g2).isEmpty());
+
+        // Also verify an in-flight (loading) preview invalidates when its target group is deleted.
+        const QString g3 = backend.watchlists()->createGroup("G3", false);
+        QVERIFY(g3 != g1 && g3 != g2);
+        source.setHoldStaticInfo(true);
+        backend.previewImportText("300750", g3, false);
+        QVERIFY(backend.importLoading());
+        QVERIFY(backend.watchlists()->deleteGroup(g3));
+        QVERIFY(!backend.importLoading());
+        QCOMPARE(backend.importReadyCount(), 0);
+        QVERIFY(backend.importSummary().contains("The selected group no longer exists"));
+        source.releaseStaticInfo(0);
+        QTest::qWait(20);
+        QCOMPARE(backend.importReadyCount(), 0);
+        QVERIFY(backend.importPreview().isEmpty());
+        source.setHoldStaticInfo(false);
+    }
+
+    // M5: Watchlist full-limit error clears automatically as soon as unique capacity is freed.
+    void watchlistLimitErrorClearsWhenCapacityFreed() {
+        Backend backend; // 3 defaults: 700.HK, AAPL.US, 600519.SH.
+        QStringList filler;
+        for (int i = 0; i < kMaxWatchlistSize - 3; ++i)
+            filler << QString("600%1.SH").arg(i, 3, 10, QChar('0'));
+        QCOMPARE(backend.watchlists()->addSymbols(filler), kMaxWatchlistSize - 3);
+        QCOMPARE(backend.watchlists()->uniqueSymbolCount(), kMaxWatchlistSize);
+        QVERIFY(backend.errorMessage().isEmpty());
+
+        const QString other = backend.watchlists()->createGroup("Other", false);
+        QVERIFY(backend.watchlists()->addSymbol("700.HK", other)); // Shared symbol: still 500 unique.
+
+        backend.toggleSymbolInActiveGroup("NEW999.US");
+        QVERIFY(!backend.errorMessage().isEmpty());
+        QVERIFY(backend.errorMessage().contains("500"));
+
+        // Removing a shared symbol from only one group does not free unique capacity yet.
+        backend.removeSymbol("700.HK", "default");
+        QCOMPARE(backend.watchlists()->uniqueSymbolCount(), kMaxWatchlistSize);
+        QVERIFY(backend.errorMessage().contains("500"));
+
+        // Removing the last copy drops unique count below 500 and clears the error banner immediately.
+        backend.removeSymbol("700.HK", other);
+        QCOMPARE(backend.watchlists()->uniqueSymbolCount(), kMaxWatchlistSize - 1);
+        QCOMPARE(backend.errorMessage(), QString());
+    }
+
+    // H1: Right-click deleting a non-empty group requires confirmation and leaves disk untouched until confirmed;
+    // empty groups still delete directly.
+    void windowGroupContextMenuDeleteConfirmation() {
+        Shown shown(true);
+        QVERIFY(shown.show());
+        Backend &backend = shown.backend;
+        QQuickWindow *window = shown.window;
+        const QString symbolsPath = shown.dataDir.filePath("symbols.json");
+
+        const QString techId = backend.watchlists()->createGroup("Tech", false);
+        QVERIFY(!techId.isEmpty());
+        QVERIFY(backend.watchlists()->addSymbol("300750.SZ", techId));
+        QCOMPARE(backend.watchlists()->groupCount(), 2);
+
+        const QByteArray diskBefore = read(symbolsPath);
+        QVERIFY(!diskBefore.isEmpty());
+        QVERIFY(diskBefore.contains(techId.toUtf8()));
+        QVERIFY(diskBefore.contains("300750.SZ"));
+
+        QQuickItem *tab1 = nullptr;
+        QTRY_VERIFY((tab1 = shown.part("groupTab-1")) != nullptr && tab1->width() > 0);
+        QTest::qWait(50);
+        QTest::mouseClick(window, Qt::RightButton, {},
+                          tab1->mapToScene(QPointF(tab1->width() / 2, tab1->height() / 2)).toPoint(),
+                          QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+
+        QObject *groupMenu = shown.popup("watchlistGroupMenu");
+        QTRY_VERIFY(groupMenu && groupMenu->property("opened").toBool());
+        auto *deleteItem = window->findChild<QQuickItem *>("groupDeleteMenuItem");
+        QVERIFY(deleteItem);
+        QTest::mouseClick(window, Qt::LeftButton, {},
+                          deleteItem->mapToScene(QPointF(deleteItem->width() / 2, deleteItem->height() / 2)).toPoint(), 500);
+
+        // Before confirmation: group remains in model and on disk, popup is open in confirmation state.
+        QObject *groupPopup = shown.popup("watchlistGroups");
+        QTRY_VERIFY(groupPopup && groupPopup->property("opened").toBool());
+        QCOMPARE(groupPopup->property("confirmingDeleteId").toString(), techId);
+        QVERIFY(backend.watchlists()->hasGroup(techId));
+        QCOMPARE(backend.watchlists()->groupCount(), 2);
+        QCOMPARE(read(symbolsPath), diskBefore);
+
+        // Confirm deletion inside the popup.
+        auto *groupContent = groupPopup->property("contentItem").value<QQuickItem *>();
+        QQuickItem *confirmBtn = nullptr;
+        QTRY_VERIFY((confirmBtn = item(groupContent, "confirmDeleteGroupButton-1")) != nullptr && confirmBtn->isVisible());
+        QTest::qWait(50);
+        QTest::mouseClick(window, Qt::LeftButton, {},
+                          confirmBtn->mapToScene(QPointF(confirmBtn->width() / 2, confirmBtn->height() / 2)).toPoint(),
+                          QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+        QTRY_VERIFY(!backend.watchlists()->hasGroup(techId));
+        QCOMPARE(backend.watchlists()->groupCount(), 1);
+        QVERIFY(!read(symbolsPath).contains(techId.toUtf8()));
+
+        shown.key(Qt::Key_Escape);
+        QTRY_VERIFY(!groupPopup->property("visible").toBool());
+
+        // Empty group via the same right-click menu item deletes directly without confirmation popup.
+        const QString emptyId = backend.watchlists()->createGroup("Empty", false);
+        QCOMPARE(backend.watchlists()->groupCount(), 2);
+        tab1 = nullptr;
+        QTRY_VERIFY((tab1 = shown.part("groupTab-1")) != nullptr && tab1->width() > 0);
+        QTest::qWait(50);
+        QTest::mouseClick(window, Qt::RightButton, {},
+                          tab1->mapToScene(QPointF(tab1->width() / 2, tab1->height() / 2)).toPoint(),
+                          QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+        QTRY_VERIFY(groupMenu->property("opened").toBool());
+        QTest::mouseClick(window, Qt::LeftButton, {},
+                          deleteItem->mapToScene(QPointF(deleteItem->width() / 2, deleteItem->height() / 2)).toPoint(), 500);
+        QTRY_VERIFY(!backend.watchlists()->hasGroup(emptyId));
+        QCOMPARE(backend.watchlists()->groupCount(), 1);
+        QVERIFY(!groupPopup->property("visible").toBool());
+
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    // H3 + M4 (window) + M6: Import debounce blocks stale commits, deleted/failed commit does not silently close,
+    // and import button foreground tracks theme.accentForeground in system-follow mode.
+    void windowImportDebounceTargetInvalidationAndContrast() {
+        Shown shown;
+        QVERIFY(shown.show());
+        Backend &backend = shown.backend;
+        QQuickWindow *window = shown.window;
+        const auto clickItem = [&](QQuickItem *target) {
+            QVERIFY(target);
+            QTest::qWait(50);
+            const QPoint pt = target->mapToScene(QPointF(target->width() / 2, target->height() / 2)).toPoint();
+            QTest::mouseClick(window, Qt::LeftButton, {}, pt, QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+        };
+
+        QObject *importPopup = shown.popup("watchlistImport");
+        QVERIFY(importPopup);
+
+        // M6: System-follow mode matches theme.accentForeground; opposite appearance falls back to paper.
+        QCOMPARE(backend.appearanceMode(), 0);
+        QCOMPARE(importPopup->property("accentForeground").value<QColor>(), shown.theme.accentForeground());
+        backend.toggleAppearance(shown.theme.light());
+        QCOMPARE(importPopup->property("accentForeground").value<QColor>(), window->property("paper").value<QColor>());
+        backend.resetAppearanceToAuto();
+        QCOMPARE(importPopup->property("accentForeground").value<QColor>(), shown.theme.accentForeground());
+
+        // H3: Editing during debounce immediately clears stale preview and blocks accidental commit of AAPL.
+        const QString targetId = backend.watchlists()->createGroup("ImportDebounce", true);
+        QMetaObject::invokeMethod(importPopup, "openForGroup", Q_ARG(QVariant, targetId));
+        QTRY_VERIFY(importPopup->property("opened").toBool());
+        auto *importContent = importPopup->property("contentItem").value<QQuickItem *>();
+        auto *importEdit = item(importContent, "importTextEdit");
+        auto *confirmImport = item(importContent, "confirmImportButton");
+        QVERIFY(importEdit && confirmImport);
+
+        importEdit->setProperty("text", "AAPL");
+        QTRY_VERIFY(!backend.importLoading() && backend.importReadyCount() == 1 && confirmImport->isEnabled());
+
+        // Immediately replace with "NVDA" without waiting for the 250ms debounce timer.
+        importEdit->setProperty("text", "NVDA");
+        QVERIFY(!confirmImport->isEnabled());
+        QCOMPARE(backend.importReadyCount(), 0);
+        QCOMPARE(backend.commitImport(targetId, ""), 0);
+        QVERIFY(!backend.watchlists()->containsInGroup("AAPL.US", targetId));
+
+        // Clear text: old preview remains cleared and commitImport returns 0 without importing AAPL.
+        importEdit->setProperty("text", "");
+        QVERIFY(!confirmImport->isEnabled());
+        QCOMPARE(backend.importReadyCount(), 0);
+        QCOMPARE(backend.commitImport(targetId, ""), 0);
+        QVERIFY(!backend.watchlists()->containsInGroup("AAPL.US", targetId));
+
+        // Enter "NVDA" again, wait for debounce + verification, then submit NVDA.US only.
+        importEdit->setProperty("text", "NVDA");
+        QVERIFY(!confirmImport->isEnabled());
+        QCOMPARE(backend.importReadyCount(), 0);
+        QTRY_VERIFY(!backend.importLoading() && backend.importReadyCount() == 1 && confirmImport->isEnabled());
+        clickItem(confirmImport);
+        QTRY_VERIFY(!importPopup->property("visible").toBool());
+        QCOMPARE(backend.watchlists()->symbolsInGroup(targetId), QStringList{"NVDA.US"});
+
+        // M4 (window): Deleting target group invalidates preview and ID is not reused;
+        // when commitImport returns 0, the popup does not silently close.
+        const QString g1 = backend.watchlists()->createGroup("TempG1", false);
+        QMetaObject::invokeMethod(importPopup, "openForGroup", Q_ARG(QVariant, g1));
+        QTRY_VERIFY(importPopup->property("opened").toBool());
+        importEdit->setProperty("text", "300750");
+        QTRY_VERIFY(!backend.importLoading() && backend.importReadyCount() == 1 && confirmImport->isEnabled());
+
+        QVERIFY(backend.watchlists()->deleteGroup(g1));
+        const QString g2 = backend.watchlists()->createGroup("TempG2", false);
+        QVERIFY(g2 != g1);
+        QCOMPARE(backend.importReadyCount(), 0);
+        QVERIFY(backend.importSummary().contains("The selected group no longer exists"));
+        QVERIFY(!confirmImport->isEnabled());
+        QVERIFY(importPopup->property("visible").toBool());
+        QCOMPARE(backend.commitImport(g1, ""), 0);
+        QVERIFY(backend.watchlists()->symbolsInGroup(g2).isEmpty());
+
+        // Reopen for g2, preview 300750, then add 300750.SZ to g2 so clicking Import makes commitImport return 0.
+        QMetaObject::invokeMethod(importPopup, "close");
+        QTRY_VERIFY(!importPopup->property("visible").toBool());
+        QMetaObject::invokeMethod(importPopup, "openForGroup", Q_ARG(QVariant, g2));
+        QTRY_VERIFY(importPopup->property("opened").toBool());
+        importEdit->setProperty("text", "300750");
+        QTRY_VERIFY(!backend.importLoading() && backend.importReadyCount() == 1 && confirmImport->isEnabled());
+        QVERIFY(backend.watchlists()->addSymbol("300750.SZ", g2));
+        QVERIFY(confirmImport->isEnabled());
+        clickItem(confirmImport);
+        QTest::qWait(80);
+        // Must not silently close when commitImport returns 0. While fading out it is still visible, but not opened.
+        QVERIFY(importPopup->property("opened").toBool());
+
+        shown.key(Qt::Key_Escape);
+        QTRY_VERIFY(!importPopup->property("visible").toBool());
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    // M3: After scrolling the watchlist, drag dropIndicator tracks the visible target boundary and drops accurately.
+    void windowScrolledDragDropIndicatorAndTarget() {
+        Shown shown;
+        QVERIFY(shown.show());
+        Backend &backend = shown.backend;
+        QQuickWindow *window = shown.window;
+
+        QStringList extra;
+        for (int i = 1; i <= 22; ++i)
+            extra << QString("600%1.SH").arg(i, 3, 10, QChar('0'));
+        QCOMPARE(backend.watchlists()->addSymbols(extra), 22);
+        QCOMPARE(backend.watchlist()->rowCount(), 25);
+
+        QQuickItem *sidebar = shown.part("sidebar");
+        QQuickItem *list = shown.part("watchlist");
+        QQuickItem *dropIndicator = shown.part("dropIndicator");
+        QVERIFY(sidebar && list && dropIndicator);
+
+        QTRY_VERIFY(list->property("contentHeight").toDouble() > list->height() + 200.0);
+        list->setProperty("contentY", 180.0);
+        QTest::qWait(80);
+        const double scrolledY = list->property("contentY").toDouble();
+        QVERIFY2(scrolledY >= 150.0, qPrintable(QString("Expected scrolled list, contentY=%1").arg(scrolledY)));
+
+        const auto rowAt = [&](int idx) {
+            QQuickItem *row = nullptr;
+            QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, row), Q_ARG(int, idx));
+            return row;
+        };
+
+        const double listTopScene = list->mapToScene(QPointF(0, 0)).y();
+        const double listBottomScene = listTopScene + list->height();
+        int fromIdx = -1;
+        for (int i = 0; i < backend.watchlist()->rowCount(); ++i) {
+            QQuickItem *row = rowAt(i);
+            if (!row)
+                continue;
+            const double top = row->mapToScene(QPointF(0, 0)).y();
+            const double bottom = top + row->height();
+            if (top >= listTopScene + 8.0 && bottom <= listBottomScene - 8.0) {
+                fromIdx = i;
+                break;
+            }
+        }
+        QVERIFY(fromIdx >= 2);
+        const int targetIdx = fromIdx + 3;
+        QQuickItem *fromRow = rowAt(fromIdx);
+        QQuickItem *targetRow = rowAt(targetIdx);
+        QVERIFY(fromRow && targetRow);
+        QVERIFY(targetRow->mapToScene(QPointF(0, 0)).y() + targetRow->height() <= listBottomScene - 4.0);
+
+        const QStringList beforeSymbols = backend.watchlist()->symbols();
+        const QString draggedSymbol = beforeSymbols.at(fromIdx);
+        const QString targetSymbol = beforeSymbols.at(targetIdx);
+
+        const QPoint fromPt = fromRow->mapToScene(QPointF(fromRow->width() / 2, fromRow->height() / 2)).toPoint();
+        const QPoint toPt = targetRow->mapToScene(QPointF(targetRow->width() / 2, targetRow->height() * 0.2)).toPoint();
+        const double expectedIndicatorY = targetRow->mapToScene(QPointF(0, 0)).y() - 1.0;
+
+        QTest::mousePress(window, Qt::LeftButton, {}, fromPt, 500);
+        // Move in small initial steps so WatchlistRow claims the drag before ListView flicks.
+        for (int dy : {3, 7, 12})
+            QTest::mouseEvent(QTest::MouseMove, window, Qt::LeftButton, {}, fromPt + QPoint(0, dy));
+        const QPoint afterStart = fromPt + QPoint(0, 12);
+        for (int step = 1; step <= 20; ++step) {
+            const QPoint p = afterStart + (toPt - afterStart) * step / 20;
+            QTest::mouseEvent(QTest::MouseMove, window, Qt::LeftButton, {}, p);
+        }
+
+        QTRY_VERIFY(dropIndicator->isVisible());
+        QCOMPARE(sidebar->property("dropIndex").toInt(), targetIdx);
+        const double actualIndicatorY = dropIndicator->mapToScene(QPointF(0, 0)).y();
+        QVERIFY2(std::abs(actualIndicatorY - expectedIndicatorY) <= 6.0,
+                 qPrintable(QString("dropIndicator sceneY=%1 expected=%2 contentY=%3")
+                                .arg(actualIndicatorY)
+                                .arg(expectedIndicatorY)
+                                .arg(list->property("contentY").toDouble())));
+
+        QTest::mouseRelease(window, Qt::LeftButton, {}, toPt);
+        QTRY_VERIFY(!dropIndicator->isVisible());
+
+        const QStringList afterSymbols = backend.watchlist()->symbols();
+        QCOMPARE(afterSymbols.indexOf(draggedSymbol), targetIdx - 1);
+        QCOMPARE(afterSymbols.indexOf(targetSymbol), targetIdx);
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void severalSymbolsAtOnce() {
+        QTemporaryDir dir;
+        FakeQuoteSource source;
+        Backend backend(&source, dir.path());
+        WatchlistStore &store = *backend.watchlists();
+        const QString home = store.activeGroupId();
+        const QString other = store.createGroup("Other", false);
+        store.addSymbols({"NVDA.US", "300750.SZ"});
+        store.addSymbol("NVDA.US", other);
+        const QStringList all{"700.HK", "AAPL.US", "600519.SH", "NVDA.US", "300750.SZ"};
+        QCOMPARE(store.activeSymbols(), all);
+        backend.start();
+        QTRY_COMPARE(source.subscribed.size(), 5);
+
+        // Moved in the list's order, whatever order they were picked in, and once.
+        QCOMPARE(backend.moveToGroup({"300750.SZ", "NVDA.US", "AAPL.US", "9999.HK"}, other), 3);
+        QCOMPARE(store.activeSymbols(), (QStringList{"700.HK", "600519.SH"}));
+        QCOMPARE(store.symbolsInGroup(other), (QStringList{"NVDA.US", "AAPL.US", "300750.SZ"}));
+        QCOMPARE(backend.watchlist()->symbols(), store.activeSymbols());
+        backend.undoGroupEdit();
+        QCOMPARE(store.activeSymbols(), all);
+        QCOMPARE(store.symbolsInGroup(other), QStringList{"NVDA.US"});
+        QVERIFY(!backend.canUndoGroupEdit());
+
+        QCOMPARE(backend.copyToGroup({"NVDA.US", "700.HK"}, other), 1);
+        QCOMPARE(store.symbolsInGroup(other), (QStringList{"NVDA.US", "700.HK"}));
+        QCOMPARE(store.activeSymbols(), all);
+        QVERIFY(backend.canUndoGroupEdit()); // From where it was copied.
+        backend.undoGroupEdit();
+        QCOMPARE(store.symbolsInGroup(other), QStringList{"NVDA.US"});
+        QCOMPARE(backend.copyToGroup({"NVDA.US"}, other), 0);
+        QCOMPARE(backend.moveToGroup({"NVDA.US"}, home), 0);
+        QCOMPARE(backend.moveToGroup({"NVDA.US"}, "gone"), 0);
+        QVERIFY(!backend.canUndoGroupEdit());
+
+        QCOMPARE(backend.moveToTop({"300750.SZ", "600519.SH"}), 2);
+        QCOMPARE(store.activeSymbols(), (QStringList{"600519.SH", "300750.SZ", "700.HK", "AAPL.US", "NVDA.US"}));
+        backend.undoGroupEdit();
+        QCOMPARE(store.activeSymbols(), all);
+
+        // The chart stays on what was removed; the rest is let go of, and comes back live.
+        QCOMPARE(backend.removeFromActiveGroup({"700.HK", "AAPL.US", "NVDA.US"}), 3);
+        QCOMPARE(backend.selectedSymbol(), QString("700.HK"));
+        QVERIFY(!backend.selectedInWatchlist());
+        QTRY_VERIFY(!source.subscribed.contains("AAPL.US"));
+        QVERIFY(source.subscribed.contains("NVDA.US")); // Also in the other group.
+        QCOMPARE(Backend(nullptr, dir.path()).watchlist()->symbols(), (QStringList{"600519.SH", "300750.SZ"}));
+        backend.undoGroupEdit();
+        QCOMPARE(store.activeSymbols(), all);
+        QTRY_VERIFY(backend.security("AAPL.US", WatchlistModel::SubscribedRole).toBool()
+                    && backend.security("AAPL.US", WatchlistModel::HasValidQuoteRole).toBool());
+
+        // Not for a group that is out of sight, nor after any other change.
+        backend.removeFromActiveGroup({"AAPL.US"});
+        store.setActiveGroup(other);
+        QVERIFY(!backend.canUndoGroupEdit());
+        store.setActiveGroup(home);
+        QVERIFY(backend.canUndoGroupEdit());
+        store.addSymbol("9988.HK", other);
+        QVERIFY(!backend.canUndoGroupEdit());
+        backend.moveToGroup({"600519.SH"}, other);
+        QVERIFY(backend.canUndoGroupEdit());
+        QVERIFY(store.deleteGroup(other));
+        QVERIFY(!backend.canUndoGroupEdit());
+    }
+
+    void menusShowTheirTextsInFull() {
+        Shown shown;
+        QVERIFY(shown.show());
+        shown.backend.watchlists()->createGroup("Semiconductors", false);
+        shown.backend.sortActiveGroup("symbol", false); // For the entry that takes it back.
+        const std::function<QStringList(QQuickItem *)> cutOff = [&](QQuickItem *from) {
+            QStringList texts;
+            if (from->property("truncated").toBool())
+                texts << from->property("text").toString();
+            for (QQuickItem *child : from->childItems())
+                texts << cutOff(child);
+            return texts;
+        };
+        for (const char *name : {"watchlistRowMenu", "watchlistGroupMenu", "watchlistActionsMenu", "selectionTargetMenu", "starGroupMenu", "chartMenu", "adjustMenu"}) {
+            QObject *menu = shown.popup(name);
+            QVERIFY2(menu, name);
+            QMetaObject::invokeMethod(menu, "open");
+            QTRY_VERIFY(menu->property("opened").toBool());
+            auto *content = menu->property("contentItem").value<QQuickItem *>();
+            QVERIFY2(content->height() > 0, name);
+            QVERIFY2(cutOff(content).isEmpty(), qPrintable(QString(name) + ": " + cutOff(content).join(", ")));
+            QMetaObject::invokeMethod(menu, "close");
+            QTRY_VERIFY(!menu->property("visible").toBool());
+        }
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
+    }
+
+    void windowEditsSeveralRows() {
+        Shown shown;
+        QVERIFY(shown.show());
+        Backend &backend = shown.backend;
+        WatchlistStore &store = *backend.watchlists();
+        QStringList extra;
+        for (int i = 1; i <= 27; ++i)
+            extra << QString("600%1.SH").arg(i, 3, 10, QChar('0'));
+        QCOMPARE(store.addSymbols(extra), 27);
+        const QStringList all = store.activeSymbols();
+        QQuickItem *pane = shown.part("sidebar"), *list = shown.part("watchlist");
+        const auto checked = [&] { return pane->property("checkedSymbols").toStringList(); };
+        const auto clickRow = [&](int index, Qt::KeyboardModifiers modifiers = {}, Qt::MouseButton button = Qt::LeftButton) {
+            QTest::qWait(50);
+            QQuickItem *row = nullptr;
+            QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, row), Q_ARG(int, index));
+            QVERIFY(row);
+            QTest::mouseClick(shown.window, button, modifiers, row->mapToScene(QPointF(row->width() / 2, row->height() / 2)).toPoint(),
+                              QGuiApplication::styleHints()->mouseDoubleClickInterval() + 1);
+        };
+        const auto clickMenu = [&](const char *name, const char *menu = "selectionTargetMenu") {
+            auto *entry = shown.window->findChild<QQuickItem *>(name);
+            QVERIFY(entry);
+            QTRY_VERIFY(shown.popup(menu)->property("opened").toBool());
+            QTest::mouseClick(shown.window, Qt::LeftButton, {}, entry->mapToScene(QPointF(entry->width() / 2, entry->height() / 2)).toPoint(), 500);
+        };
+
+        // Ctrl+click begins, a click then checks, Shift+click goes on from it. None moves the chart.
+        QVERIFY(!shown.visible("selectionBar"));
+        clickRow(1, Qt::ControlModifier);
+        QVERIFY(shown.visible("selectionBar"));
+        clickRow(3);
+        clickRow(5, Qt::ShiftModifier);
+        QCOMPARE(checked(), (QStringList{all[1], all[3], all[4], all[5]}));
+        QCOMPARE(backend.selectedSymbol(), all[0]);
+        clickRow(4);
+        QCOMPARE(checked(), (QStringList{all[1], all[3], all[5]}));
+        clickRow(3, {}, Qt::RightButton);
+        QVERIFY(!shown.popup("watchlistRowMenu")->property("visible").toBool());
+
+        // Both keys that remove take the checked ones, not the chart's.
+        shown.key(Qt::Key_Backspace, Qt::AltModifier);
+        QCOMPARE(store.activeSymbols().size(), all.size() - 3);
+        QVERIFY(store.activeSymbols().contains(all[0]));
+        QCOMPARE(shown.text("selectionStatus"), QString("3 removed"));
+        shown.press("selectionUndo");
+        QCOMPARE(store.activeSymbols(), all);
+
+        // Whatever is taken out in another way isn't checked any more.
+        clickRow(0);
+        shown.key(Qt::Key_S, Qt::AltModifier);
+        QCOMPARE(checked(), QStringList());
+        shown.key(Qt::Key_S, Qt::AltModifier); // At the end again.
+        const QStringList now = store.activeSymbols();
+
+        // The list stays where it was scrolled to.
+        list->setProperty("contentY", 400.0);
+        const int middle = 12;
+        clickRow(middle);
+        shown.key(Qt::Key_Delete);
+        QCOMPARE(store.activeSymbols().size(), now.size() - 1);
+        QTest::qWait(50);
+        QCOMPARE(list->property("contentY").toDouble(), 400.0);
+        shown.press("selectionUndo");
+        QTest::qWait(50);
+        QCOMPARE(list->property("contentY").toDouble(), 400.0);
+
+        // A new group's name goes in its field, not in the search.
+        clickRow(middle);
+        shown.press("selectionMove");
+        clickMenu("targetNewGroupItem");
+        QTRY_VERIFY(shown.part("selectionGroupName")->hasActiveFocus());
+        QTest::qWait(300); // Past the menu's way out.
+        shown.type("Tech");
+        QVERIFY(!shown.popup("search")->property("visible").toBool());
+        shown.key(Qt::Key_Return);
+        QCOMPARE(store.groupCount(), 2);
+        const QString tech = store.groups().at(1).toMap()["id"].toString();
+        QCOMPARE(store.groups().at(1).toMap()["name"].toString(), QString("Tech"));
+        QCOMPARE(store.symbolsInGroup(tech), QStringList{now[middle]});
+        QVERIFY(!store.activeSymbols().contains(now[middle]));
+
+        // Copied, it stays in both.
+        const QString next = store.activeSymbols().at(middle);
+        clickRow(middle);
+        shown.press("selectionCopy");
+        clickMenu("targetGroup-0");
+        QTRY_COMPARE(store.symbolsInGroup(tech), (QStringList{now[middle], next}));
+        QVERIFY(store.activeSymbols().contains(next));
+        QCOMPARE(shown.text("selectionStatus"), QString("1 copied"));
+        QTRY_VERIFY(!shown.popup("selectionTargetMenu")->property("visible").toBool());
+
+        // Undo is offered only beside what it would take back.
+        QVERIFY(shown.visible("selectionUndo"));
+        clickRow(middle);
+        shown.press("selectionCopy");
+        clickMenu("targetGroup-0");
+        QTRY_COMPARE(shown.text("selectionStatus"), QString("Already in that group"));
+        QVERIFY(backend.canUndoGroupEdit());
+        QVERIFY(!shown.visible("selectionUndo"));
+        QTRY_VERIFY(!shown.popup("selectionTargetMenu")->property("visible").toBool());
+        clickRow(middle);
+        shown.key(Qt::Key_Delete);
+        QVERIFY(shown.visible("selectionUndo"));
+        backend.sortActiveGroup("symbol", false);
+        QCOMPARE(shown.text("selectionStatus"), QString("0 selected"));
+        QVERIFY(!shown.visible("selectionUndo"));
+        backend.undoGroupEdit();
+        backend.watchlists()->addSymbol(next);
+
+        // The other menus with groups close as well.
+        QTest::qWait(50);
+        auto *star = shown.part("watchlistStar");
+        QTest::mouseClick(shown.window, Qt::RightButton, {}, star->mapToScene(QPointF(star->width() / 2, star->height() / 2)).toPoint(), 500);
+        clickMenu("starGroup-1", "starGroupMenu");
+        QTRY_VERIFY(store.containsInGroup(backend.selectedSymbol(), tech));
+        QTRY_VERIFY(!shown.popup("starGroupMenu")->property("visible").toBool());
+
+        shown.key(Qt::Key_A, Qt::ControlModifier);
+        QCOMPARE(checked().size(), store.activeSymbols().size());
+
+        // A selected drawing has Esc and Delete before the list does.
+        backend.addHorizontalLine(600);
+        shown.part("chartPane")->setProperty("selectedDrawing", backend.currentDrawings().last().toMap()["index"]);
+        shown.key(Qt::Key_Delete);
+        QVERIFY(backend.currentDrawings().isEmpty());
+        QCOMPARE(checked().size(), store.activeSymbols().size());
+        shown.key(Qt::Key_Escape);
+        QVERIFY(!shown.visible("selectionBar"));
+        QCOMPARE(checked(), QStringList());
+
+        // Another group ends it too.
+        clickRow(9, Qt::ControlModifier);
+        store.renameGroup(store.activeGroupId(), "Mine");
+        QVERIFY(shown.visible("selectionBar"));
+        shown.key(Qt::Key_Right, Qt::AltModifier);
+        QVERIFY(!shown.visible("selectionBar"));
+        QVERIFY2(shown.warnings.isEmpty(), qPrintable(shown.warnings.join('\n')));
     }
 };
 

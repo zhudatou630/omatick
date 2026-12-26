@@ -28,6 +28,7 @@ ApplicationWindow {
     // opposite one they give way to colors that read there.
     readonly property color ink: isLight === theme.light ? theme.foreground : isLight ? "#2F2F2F" : "#E5E5E5"
     readonly property color accentInk: isLight === theme.light ? theme.accent : ink
+    readonly property color accentButtonInk: isLight === theme.light ? theme.accentForeground : paper
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft // qmllint disable missing-property
     // Fading the foreground, unlike a theme's muted color, is sure to read on
     // both light and dark backgrounds.
@@ -80,7 +81,7 @@ ApplicationWindow {
 
     function move(offset) {
         backend.moveSelected(offset)
-        list.positionViewAtIndex(backend.watchlist.indexOf(backend.selectedSymbol), ListView.Contain)
+        watchlistPane.positionAtSelected()
     }
 
     // Formatted again on a language switch.
@@ -103,7 +104,10 @@ ApplicationWindow {
 
     // The shortcuts are off while a popup is up, and letters and digits are for
     // the search, so none of them is a shortcut by itself.
-    readonly property bool busy: search.visible || help.visible || indicatorsPopup.visible || settingsPopup.visible || drawingPopup.visible || chartMenu.visible || adjustMenu.visible
+    readonly property bool busy: search.visible || help.visible || indicatorsPopup.visible
+        || settingsPopup.visible || drawingPopup.visible || groupPopup.visible
+        || importPopup.visible || chartMenu.visible || adjustMenu.visible
+        || starMenu.visible || watchlistPane.menuOpen
     onBusyChanged: if (!busy) content.forceActiveFocus()
     readonly property bool charting: !busy && activeChart.charting
     Shortcut { sequence: "/"; enabled: !win.busy; onActivated: search.open() }
@@ -114,7 +118,14 @@ ApplicationWindow {
     Shortcut { sequence: "Space"; enabled: !win.busy; onActivated: win.activeChart.controller.toggleIntraday() }
     Shortcut { sequence: "Alt+Up"; enabled: !win.busy; onActivated: win.move(-1) }
     Shortcut { sequence: "Alt+Down"; enabled: !win.busy; onActivated: win.move(1) }
-    Shortcut { sequence: "Alt+Backspace"; autoRepeat: false; enabled: !win.busy; onActivated: backend.removeSymbol(backend.selectedSymbol) }
+    Shortcut { sequence: "Alt+Backspace"; autoRepeat: false; enabled: !win.busy && (watchlistPane.selecting || backend.selectedInActiveGroup); onActivated: watchlistPane.selecting ? watchlistPane.removeChecked() : backend.removeSelectedFromActiveGroup() }
+    // The chart's own Esc and Delete come first: with both on, neither would work.
+    Shortcut { sequence: "Esc"; enabled: !win.busy && watchlistPane.selecting && win.drawTool === "" && !win.activeChart.hasTransient; onActivated: watchlistPane.stopSelecting() }
+    Shortcut { sequences: ["Delete", "Backspace"]; autoRepeat: false; enabled: !win.busy && watchlistPane.selecting && win.activeChart.selectedDrawing < 0; onActivated: watchlistPane.removeChecked() }
+    Shortcut { sequence: "Ctrl+A"; enabled: !win.busy && watchlistPane.selecting; onActivated: watchlistPane.checkAll() }
+    Shortcut { sequence: "Alt+S"; autoRepeat: false; enabled: !win.busy && backend.selectedSymbol !== ""; onActivated: backend.toggleSelectedInActiveGroup() }
+    Shortcut { sequence: "Alt+Left"; enabled: !win.busy && backend.watchlists.groupCount > 1; onActivated: backend.watchlists.selectGroupOffset(-1) }
+    Shortcut { sequence: "Alt+Right"; enabled: !win.busy && backend.watchlists.groupCount > 1; onActivated: backend.watchlists.selectGroupOffset(1) }
     Shortcut { sequence: "["; enabled: !win.busy; onActivated: win.sidebar = !win.sidebar }
     Shortcut { sequence: "]"; enabled: !win.busy; onActivated: backend.toggleShowDrawingTools() }
     Shortcut { sequence: "Alt+1"; enabled: !win.busy; onActivated: win.activeChart.controller.setPeriod(0) }
@@ -174,97 +185,37 @@ ApplicationWindow {
             spacing: 0
 
             // The watchlist.
-            Item {
+            WatchlistPane {
+                id: watchlistPane
                 objectName: "sidebar"
                 visible: win.sidebar
                 Layout.preferredWidth: 244
                 Layout.fillHeight: true
-
-                Rectangle {
-                    id: searchButton
-                    objectName: "searchButton"
-                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
-                    height: theme.textSize + 20
-                    radius: Math.min(4, theme.radius)
-                    color: Qt.alpha(win.ink, searchHover.hovered ? 0.1 : 0.05)
-                    Accessible.role: Accessible.Button
-                    Accessible.name: searchCaption.text
-                    Accessible.onPressAction: search.open()
-
-                    HoverHandler { id: searchHover }
-                    TapHandler { onTapped: search.open() }
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: 10
-                        anchors.rightMargin: 10
-                        Label {
-                            id: searchCaption
-                            Layout.fillWidth: true
-                            text: qsTr("Search or add")
-                            color: win.faint
-                            elide: Text.ElideRight
-                            horizontalAlignment: Text.AlignLeft
-                        }
-                        Label { text: "/"; color: win.faint }
+                paper: win.paper
+                ink: win.ink
+                faint: win.faint
+                line: win.line
+                highlight: win.highlight
+                accentInk: win.accentInk
+                rightToLeft: win.rightToLeft
+                connected: win.connected
+                selectedSymbol: backend.selectedSymbol
+                tagFn: win.tag
+                numberFn: win.number
+                percentFn: win.percent
+                changeColorFn: win.changeColor
+                onSelectingChanged: {
+                    if (selecting) {
+                        win.cancelDrawing()
+                        win.activeChart.measured = null
                     }
                 }
-
-                ListView {
-                    id: list
-                    objectName: "watchlist"
-                    anchors { left: parent.left; right: parent.right; top: searchButton.bottom; bottom: parent.bottom }
-                    anchors { leftMargin: 12; rightMargin: 12; topMargin: 8; bottomMargin: 8 }
-                    clip: true
-                    spacing: 2
-                    model: backend.watchlist
-                    ScrollIndicator.vertical: ScrollIndicator {}
-
-                    delegate: WatchlistRow {
-                        required property string symbol
-                        required property string name
-                        required property double lastPrice
-                        required property double changePercent
-                        required property bool hasValidQuote
-                        required property bool hasExtended
-                        required property double extendedChangePercent
-                        required property string sessionLabel
-                        required property int priceDecimals
-                        required property bool hasChange
-                        required property bool subscribed
-
-                        width: ListView.view.width
-                        tag: win.tag(symbol)
-                        code: Format.code(symbol)
-                        title: name === symbol ? Format.code(symbol) : name
-                        price: hasValidQuote ? win.number(lastPrice, priceDecimals) : "—"
-                        percent: hasChange ? win.percent(changePercent) : hasValidQuote ? "—" : ""
-                        extended: win.connected && hasValidQuote && !subscribed ? qsTr("Not live") : hasExtended ? sessionLabel + " " + win.percent(extendedChangePercent) : ""
-                        changeColor: win.changeColor(changePercent)
-                        faint: win.faint
-                        highlight: win.highlight
-                        selected: symbol === backend.selectedSymbol
-                        onPicked: backend.selectSymbol(symbol)
-                    }
-
-                    Connections {
-                        target: backend
-                        function onSelectedSymbolChanged() {
-                            const row = backend.watchlist.indexOf(backend.selectedSymbol)
-                            if (row >= 0)
-                                list.positionViewAtIndex(row, ListView.Contain)
-                        }
-                    }
-                }
-
-                Label {
-                    anchors.centerIn: parent
-                    width: parent.width - 32
-                    visible: list.count === 0
-                    text: qsTr("Press / to add a symbol")
-                    color: win.faint
-                    wrapMode: Text.Wrap
-                    horizontalAlignment: Text.AlignHCenter
-                }
+                onSearchRequested: search.open()
+                onSymbolPicked: symbol => backend.selectSymbol(symbol)
+                onManageGroupsRequested: groupPopup.open()
+                onRenameGroupRequested: groupId => groupPopup.openForRename(groupId)
+                onDeleteGroupRequested: groupId => groupPopup.openForDelete(groupId)
+                onImportRequested: groupId => importPopup.openForGroup(groupId)
             }
 
             Rectangle {
@@ -310,6 +261,40 @@ ApplicationWindow {
                         text: backend.selectedSymbol
                         color: win.faint
                         font.pixelSize: theme.textSize + 1
+                    }
+                    Label {
+                        id: watchlistStar
+                        objectName: "watchlistStar"
+                        visible: backend.selectedSymbol !== ""
+                        Layout.alignment: Qt.AlignBaseline
+                        text: backend.selectedInWatchlist ? "★" : "☆"
+                        color: backend.selectedInActiveGroup ? win.accentInk : win.faint
+                        font.pixelSize: theme.textSize + 2
+                        Accessible.role: Accessible.Button
+                        readonly property string action: (backend.selectedInActiveGroup ? qsTr("Remove from %1") : qsTr("Add to %1")).arg(backend.watchlists.activeGroupName)
+                        Accessible.name: action
+                        Accessible.checked: backend.selectedInActiveGroup
+                        Accessible.onPressAction: backend.toggleSelectedInActiveGroup()
+
+                        HoverHandler { id: starHover }
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -4
+                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                            onClicked: mouse => {
+                                if (mouse.button === Qt.RightButton)
+                                    starMenu.popup(watchlistStar, Qt.point(0, watchlistStar.height + 4))
+                                else
+                                    backend.toggleSelectedInActiveGroup()
+                            }
+                        }
+                        Tip {
+                            visible: starHover.hovered && !starMenu.visible
+                            text: watchlistStar.action + "  Alt+S"
+                            paper: win.paper
+                            line: win.line
+                            ink: win.ink
+                        }
                     }
                     Label {
                         Layout.alignment: Qt.AlignBaseline
@@ -515,65 +500,14 @@ ApplicationWindow {
         }
     }
 
-    component Choices: Menu {
-        topPadding: 4
-        bottomPadding: 4
-        background: Rectangle {
-            color: win.paper
-            border.color: win.line
-            radius: Math.min(8, theme.radius)
-        }
-    }
-    // The sign says what is chosen, and a click sets that: a checkable item
-    // would lose its own at the second click.
-    component Entry: MenuItem {
-        id: entry
-        property bool choice: false // One of several, which leaves room for the sign.
-        property bool chosen: false
-        property string keys: ""
-        implicitHeight: theme.textSize + 18
-        topPadding: 0
-        bottomPadding: 0
-        leftPadding: 10
-        rightPadding: 12
-        indicator: null
-        arrow: null
-        Accessible.checked: chosen
-        contentItem: RowLayout {
-            spacing: 6
-            opacity: entry.enabled ? 1 : 0.4
-            Label {
-                Layout.preferredWidth: theme.textSize
-                visible: entry.choice
-                text: entry.chosen ? "✓" : ""
-                color: win.accentInk
-            }
-            Label {
-                Layout.fillWidth: true
-                text: entry.text
-                color: win.ink
-                elide: Text.ElideRight
-                horizontalAlignment: Text.AlignLeft
-            }
-            Label {
-                text: entry.keys
-                color: win.faint
-                font.pixelSize: theme.textSize - 2
-            }
-        }
-        background: Rectangle { color: entry.highlighted && entry.enabled ? win.highlight : "transparent" }
-    }
-    component Line: MenuSeparator {
-        topPadding: 4
-        bottomPadding: 4
-        contentItem: Rectangle { implicitHeight: 1; color: win.line }
-    }
+    component Choices: ChoiceMenu { paper: win.paper; line: win.line }
+    component Entry: ChoiceEntry { ink: win.ink; faint: win.faint; accentInk: win.accentInk; highlight: win.highlight; rightToLeft: win.rightToLeft }
+    component Line: ChoiceLine { line: win.line }
 
     // The prices as they were, or as if there had been no splits and dividends.
     Choices {
         id: adjustMenu
         objectName: "adjustMenu"
-        width: theme.textSize * 14
         Entry {
             objectName: "adjustForwardItem"
             text: qsTr("Forward adjusted")
@@ -595,7 +529,6 @@ ApplicationWindow {
     Choices {
         id: chartMenu
         objectName: "chartMenu"
-        width: theme.textSize * 17
         Entry {
             objectName: "resetViewMenuItem"
             enabled: win.activeChart.charting
@@ -631,6 +564,32 @@ ApplicationWindow {
         }
     }
 
+    Choices {
+        id: starMenu
+        objectName: "starGroupMenu"
+        Instantiator {
+            model: backend.watchlists.groups
+            delegate: Entry {
+                required property int index
+                required property var modelData
+                text: modelData.name
+                choice: true
+                chosen: backend.selectedGroups.includes(modelData.id)
+                objectName: "starGroup-" + index
+                // Later, as this replaces the entries, and the menu wouldn't close without the one pressed.
+                onTriggered: Qt.callLater(backend.toggleSymbolInGroup, backend.selectedSymbol, modelData.id)
+            }
+            onObjectAdded: (index, object) => starMenu.insertItem(index, object as MenuItem)
+            onObjectRemoved: (index, object) => starMenu.removeItem(object as MenuItem)
+        }
+        Line {}
+        Entry {
+            objectName: "starManageGroupsItem"
+            text: qsTr("Manage groups…")
+            onTriggered: groupPopup.open()
+        }
+    }
+
     SearchPopup {
         id: search
         objectName: "search"
@@ -639,9 +598,35 @@ ApplicationWindow {
         highlight: win.highlight
         paper: win.paper
         ink: win.ink
+        accentInk: win.accentInk
         tags: win.tag
         periods: win.periods
         onPeriodPicked: period => win.activeChart.controller.setPeriod(period)
+    }
+
+    WatchlistGroupPopup {
+        id: groupPopup
+        objectName: "watchlistGroups"
+        rightToLeft: win.rightToLeft
+        faint: win.faint
+        highlight: win.highlight
+        paper: win.paper
+        ink: win.ink
+        accentInk: win.accentInk
+    }
+
+    WatchlistImportPopup {
+        id: importPopup
+        objectName: "watchlistImport"
+        rightToLeft: win.rightToLeft
+        faint: win.faint
+        highlight: win.highlight
+        line: win.line
+        paper: win.paper
+        ink: win.ink
+        accentInk: win.accentInk
+        accentForeground: win.accentButtonInk
+        tags: win.tag
     }
 
     IndicatorPopup {
@@ -751,13 +736,16 @@ ApplicationWindow {
 
                 Repeater {
                     model: [
-                        { keys: "/  Ctrl+K", action: qsTr("Search or add a symbol, or just type it") },
+                        { keys: "/  Ctrl+K", action: qsTr("Search a symbol, or just type it (Ctrl+Enter to add)") },
                         { keys: "0  5  15  60", action: qsTr("Typed: intraday, 5m, 15m, 60m; also 1d, 1w and 1M") },
                         { keys: "Alt+1 – 7", action: qsTr("Intraday, 5m, 15m, 60m, day, week, month") },
                         { keys: "Space", action: qsTr("Switch between intraday and candles") },
                         { keys: "↑  ↓", action: qsTr("Previous or next symbol") },
                         { keys: "Alt+↑  Alt+↓", action: qsTr("Move the symbol up or down") },
                         { keys: "Alt+Backspace", action: qsTr("Remove the symbol from the list") },
+                        { keys: "Alt+S", action: qsTr("Add or remove the symbol in the current group") },
+                        { keys: "Alt+←  Alt+→", action: qsTr("Switch watchlist group") },
+                        { keys: qsTr("Ctrl+click"), action: qsTr("Select several in the watchlist") },
                         { keys: "[", action: qsTr("Show or hide the watchlist") },
                         { keys: "]", action: qsTr("Show or hide the drawing tools") },
                         { keys: "Alt+H", action: qsTr("Draw a horizontal line") },

@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// Finds a security by code, name or pinyin initials, and adds it to the watchlist.
+// Finds a security by code, name or pinyin initials, and opens it (or Ctrl+Enter to add).
 Popup {
     id: popup
     required property bool rightToLeft
@@ -11,6 +11,7 @@ Popup {
     required property color highlight
     required property color paper
     required property color ink
+    required property color accentInk
     required property var tags
     required property var periods // Their names, by omatick::ChartPeriod.
     signal periodPicked(int period)
@@ -45,16 +46,19 @@ Popup {
         close()
     }
 
-    function accept() {
+    function accept(addToWatchlist) {
         if (commanding) {
             pickPeriod()
             return
         }
         const found = backend.searchCandidates
-        if (found.length > 0 && (moved || backend.searchHint === ""))
-            backend.addAndSelectSymbol(found[Math.max(0, results.currentIndex)].symbol)
+        const input = found.length > 0 && (moved || backend.searchHint === "")
+                    ? found[Math.max(0, results.currentIndex)].symbol
+                    : field.text
+        if (addToWatchlist)
+            backend.addAndSelectSymbol(input)
         else
-            backend.addAndSelectSymbol(field.text)
+            backend.openSymbolInput(input)
     }
 
     parent: Overlay.overlay
@@ -90,7 +94,7 @@ Popup {
 
     Connections {
         target: backend
-        function onSymbolAdded() { popup.close() }
+        function onSymbolOpened() { popup.close() }
         function onSearchChanged() {
             const row = popup.moved && popup.pickedSymbol !== ""
                       ? backend.searchCandidates.findIndex(c => c.symbol === popup.pickedSymbol) : -1
@@ -127,7 +131,15 @@ Popup {
                 if (popup.visible)
                     backend.querySymbolInput(text)
             }
-            onAccepted: popup.accept()
+            onAccepted: popup.accept(false)
+            Keys.onReturnPressed: event => {
+                popup.accept(Boolean(event.modifiers & Qt.ControlModifier))
+                event.accepted = true
+            }
+            Keys.onEnterPressed: event => {
+                popup.accept(Boolean(event.modifiers & Qt.ControlModifier))
+                event.accepted = true
+            }
             Keys.onUpPressed: {
                 if (popup.period >= 0 && results.currentIndex <= 0) {
                     popup.passed = false
@@ -210,16 +222,21 @@ Popup {
             delegate: Rectangle {
                 id: result
                 required property int index
-                readonly property var found: backend.searchCandidates[index] ?? ({ symbol: "", name: "", isIndex: false, listed: false })
+                readonly property var found: backend.searchCandidates[index] ?? ({ symbol: "", name: "", board: "", isIndex: false, listed: false, inActiveGroup: false })
                 width: ListView.view.width
                 height: theme.textSize + 24
                 radius: Math.min(4, theme.radius)
                 color: ListView.isCurrentItem && !popup.commanding ? popup.highlight : "transparent"
 
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: backend.openSymbolInput(result.found.symbol)
+                }
+
                 RowLayout {
                     anchors.fill: parent
                     anchors.leftMargin: 10
-                    anchors.rightMargin: 10
+                    anchors.rightMargin: 6
                     spacing: 10
 
                     Label {
@@ -244,15 +261,42 @@ Popup {
                         horizontalAlignment: Text.AlignLeft
                     }
                     Label {
-                        text: [result.found.isIndex ? qsTr("Index") : "",
-                               result.found.listed ? qsTr("In the list") : ""].filter(t => t !== "").join(" · ")
+                        visible: Boolean(result.found.isIndex)
+                        text: qsTr("Index")
                         color: popup.faint
                         font.pixelSize: theme.textSize - 1
                     }
-                }
-                MouseArea {
-                    anchors.fill: parent
-                    onClicked: backend.addAndSelectSymbol(result.found.symbol)
+                    Item {
+                        id: starBtn
+                        objectName: "searchStar-" + result.index
+                        Layout.preferredWidth: theme.textSize + 14
+                        Layout.fillHeight: true
+                        Accessible.role: Accessible.Button
+                        Accessible.name: (result.found.inActiveGroup ? qsTr("Remove from %1") : qsTr("Add to %1")).arg(backend.watchlists.activeGroupName)
+                        Accessible.checked: Boolean(result.found.inActiveGroup)
+                        Accessible.onPressAction: backend.toggleSymbolInActiveGroup(
+                            result.found.symbol, result.found.name, result.found.board ?? "", Boolean(result.found.isIndex))
+
+                        Label {
+                            anchors.centerIn: parent
+                            text: result.found.inActiveGroup || result.found.listed ? "★" : "☆"
+                            color: result.found.inActiveGroup ? popup.accentInk : popup.faint
+                            font.pixelSize: theme.textSize + 2
+                        }
+                        HoverHandler { id: starHover }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: backend.toggleSymbolInActiveGroup(
+                                result.found.symbol, result.found.name, result.found.board ?? "", Boolean(result.found.isIndex))
+                        }
+                        Tip {
+                            visible: starHover.hovered && !result.found.inActiveGroup && Boolean(result.found.listed)
+                            text: qsTr("In another group")
+                            paper: popup.paper
+                            line: popup.highlight
+                            ink: popup.ink
+                        }
+                    }
                 }
             }
         }

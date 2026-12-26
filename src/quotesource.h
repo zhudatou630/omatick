@@ -15,7 +15,7 @@
 //   fields; its regular price, OHLC and volume are unset. A push never has a
 //   previous close.
 // - requestFailed names the request: "quotes", "staticInfo",
-//   "subscribe:<symbols, comma separated>", "intraday:<symbol>", or what
+//   "subscribe:<symbols, comma separated>", "unsubscribe:<the same>", "intraday:<symbol>", or what
 //   candlesContext() and historyContext() make. "staticInfo" ends in
 //   ":<request>", the number given to fetchStaticInfo, which its reply carries
 //   too.
@@ -56,6 +56,7 @@ signals:
     void quotePackagesReceived(const QStringList &packages);
     // Only from here on are these symbols pushed.
     void quotesSubscribed(const QStringList &symbols);
+    void quotesUnsubscribed(const QStringList &symbols);
     void quotesReceived(const QVector<omatick::QuoteSnapshot> &quotes);
     void quotePushed(const omatick::QuoteSnapshot &quote);
     void staticInfoReceived(const QVector<omatick::StaticSecurityInfo> &infos, quint64 request);

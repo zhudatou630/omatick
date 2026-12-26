@@ -13,8 +13,8 @@
 
 class Backend;
 
-// The symbol that some charts show together. It is always on the watchlist, or
-// empty: when its symbol is removed, the backend moves the group to the next one.
+// The symbol that some charts show together. It is always a tracked symbol
+// (watchlisted or temporarily opened), or empty.
 class SymbolGroup : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString symbol READ symbol NOTIFY symbolChanged)
@@ -24,7 +24,7 @@ public:
     ~SymbolGroup() override;
 
     QString symbol() const { return m_symbol; }
-    // Ignores a symbol that isn't listed.
+    // Ignores a symbol that isn't tracked.
     Q_INVOKABLE void select(const QString &symbol);
 
 signals:

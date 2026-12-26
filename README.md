@@ -30,12 +30,15 @@ Written in **C++20 + Qt 6 / Qt Quick** with a custom pixel-aligned chart engine 
 
 | Shortcut | Action |
 | :--- | :--- |
-| Type a letter or digit, `/` or `Ctrl+K` | Search full market (code, name, or pinyin initials) / add security; `0`, `5`, `15`, `60`, `1d`, `1w`, `1M` + `Enter` switch timeframe |
+| Type a letter or digit, `/` or `Ctrl+K` | Search full market (code, name, or pinyin initials): `Enter` only opens a security, `Ctrl+Enter` also adds it to the current group; `0`, `5`, `15`, `60`, `1d`, `1w`, `1M` + `Enter` switch timeframe |
 | `Alt+1` – `Alt+7` | Switch timeframe (`Intraday`, `5m`, `15m`, `60m`, `Day`, `Week`, `Month`) |
 | `Space` | Toggle between `Intraday` and the last candle timeframe |
 | `↑` / `↓` | Switch watchlist security |
 | `Alt+↑` / `Alt+↓` | Reorder current watchlist security |
-| `Alt+Backspace` | Remove current watchlist security |
+| `Alt+S` | Add the security to the current group, or remove it |
+| `Alt+←` / `Alt+→` | Previous or next watchlist group |
+| `Alt+Backspace` | Remove the security from the current group and go to the next |
+| `Ctrl`+click / `Shift`+click in the watchlist | Select several to move, copy or remove; then `Ctrl+A` selects all, `Delete` removes them, `Esc` ends it |
 | `[` | Toggle left watchlist sidebar |
 | Scroll / drag | Zoom at the pointer / pan history |
 | Drag or scroll / double-click the price axis | Scale prices by hand (the chart then pans vertically too) / back to automatic |

@@ -1,6 +1,5 @@
 #include "backend.h"
 
-#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -10,6 +9,7 @@
 #include <algorithm>
 #include <limits>
 #include <tuple>
+#include <utility>
 
 #include "candleseries.h"
 #include "drawings.h"
@@ -49,7 +49,7 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
     : QObject(parent), m_source(source), m_dataDirectory(dataDirectory),
       m_indicators(dataDirectory.isEmpty() ? QString() : dataDirectory + "/indicators.json", indicatorsDirectory) {
     m_clock.start();
-    for (QTimer *timer : {&m_refreshCloses, &m_resubscribe, &m_chartRefresh, &m_compare, &m_idle, &m_probeTimeout, &m_lookUp})
+    for (QTimer *timer : {&m_refreshCloses, &m_resubscribe, &m_unsubscribeAgain, &m_chartRefresh, &m_compare, &m_idle, &m_probeTimeout, &m_lookUp})
         timer->setSingleShot(true);
     setDebounceInterval(300);
     setProbeIntervals(30000, 5000);
@@ -60,13 +60,14 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
     connect(&m_probeTimeout, &QTimer::timeout, this, [this] { setState(ConnectionState::Degraded); });
     connect(&m_lookUp, &QTimer::timeout, this, &Backend::lookUp);
     connect(&m_resubscribe, &QTimer::timeout, this, &Backend::subscribeMissing);
+    connect(&m_unsubscribeAgain, &QTimer::timeout, this, &Backend::unsubscribeLingering);
     connect(&m_refreshCloses, &QTimer::timeout, this, [this] {
         if (online() && !m_staleClose.isEmpty())
             m_source->fetchQuotes(m_staleClose.values());
     });
-    connect(&m_watchlist, &WatchlistModel::dataChanged, this, [this](const QModelIndex &first, const QModelIndex &last) {
+    connect(&m_quotes, &QuoteStore::symbolChanged, this, [this](const QString &symbol) {
         for (const auto &chart : alive(m_charts))
-            if (const int row = chart ? m_watchlist.indexOf(chart->symbol()) : -1; row >= first.row() && row <= last.row())
+            if (chart && chart->symbol() == symbol)
                 emit chart->securityChanged();
     });
     connect(&m_primaryChart, &ChartController::symbolChanged, this, &Backend::selectedSymbolChanged);
@@ -83,6 +84,11 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
             emit quotePackagesChanged();
         });
         connect(m_source, &QuoteSource::quotesSubscribed, this, &Backend::onSubscribed);
+        connect(m_source, &QuoteSource::quotesUnsubscribed, this, [this](const QStringList &symbols) {
+            m_lingering.subtract({symbols.begin(), symbols.end()});
+            if (m_lingering.isEmpty())
+                m_unsubscribeTries = 0;
+        });
         connect(m_source, &QuoteSource::quotesReceived, this, &Backend::onQuotes);
         connect(m_source, &QuoteSource::quotePushed, this, &Backend::onPush);
         connect(m_source, &QuoteSource::staticInfoReceived, this, &Backend::onStaticInfo);
@@ -124,11 +130,50 @@ Backend::Backend(QuoteSource *source, const QString &dataDirectory, const QStrin
         }
         m_primaryChart.m_adjust = preferences["adjustType"] == "none" ? AdjustType::None : AdjustType::Forward;
     }
-    loadWatchlist(legacyWatchlist.isEmpty() ? m_dataDirectory + "/watchlist.json" : legacyWatchlist);
+    m_watchlistStore.load(m_dataDirectory, legacyWatchlist.isEmpty() ? m_dataDirectory + "/watchlist.json" : legacyWatchlist);
+    if (!m_watchlistStore.storageError().isEmpty())
+        setStorageError("watchlist", m_watchlistStore.storageError());
+    connect(&m_watchlistStore, &WatchlistStore::storageErrorChanged, this, &Backend::setStorageError);
+    connect(&m_watchlistStore, &WatchlistStore::trackedSymbolsChanged, this, [this] {
+        if (m_watchlistStore.remainingCapacity() > 0)
+            clearError("watchlistLimit");
+        reconcileTrackedSymbols();
+        emit selectedMembershipChanged();
+    });
+    connect(&m_watchlistStore, &WatchlistStore::groupsChanged, this, [this] {
+        const QStringList undoable = m_groupUndo.keys();
+        if (!std::all_of(undoable.begin(), undoable.end(), [this](const QString &id) { return m_watchlistStore.hasGroup(id); }))
+            forgetGroupUndo();
+        if (!m_importNewGroup && !m_importTargetGroupId.isEmpty()
+            && (!m_importPreview.isEmpty() || m_importLoading)
+            && !m_watchlistStore.hasGroup(m_importTargetGroupId)) {
+            ++m_nextRequest;
+            m_importRequest = 0;
+            m_importLoading = false;
+            m_importRows.clear();
+            m_importPreview.clear();
+            m_importReadyCount = 0;
+            m_importSummary = tr("The selected group no longer exists");
+            emit importStateChanged();
+        }
+        refreshSearchMembership();
+        emit selectedMembershipChanged();
+    });
+    connect(&m_watchlistStore, &WatchlistStore::activeGroupChanged, this, [this] {
+        refreshSearchMembership();
+        emit selectedMembershipChanged();
+        emit groupUndoChanged();
+    });
+    connect(&m_watchlistStore, &WatchlistStore::groupSymbolsInserted, this, &Backend::forgetGroupUndo);
+    connect(&m_watchlistStore, &WatchlistStore::groupSymbolsRemoved, this, &Backend::forgetGroupUndo);
+    connect(&m_watchlistStore, &WatchlistStore::groupSymbolMoved, this, &Backend::forgetGroupUndo);
+    connect(&m_watchlistStore, &WatchlistStore::groupSymbolsReset, this, &Backend::forgetGroupUndo);
+    for (const QString &symbol : m_watchlistStore.allSymbols())
+        m_quotes.ensure(symbol);
     loadDrawings();
     setStorageError("indicators", m_indicators.storageError());
     connect(&m_indicators, &IndicatorEngine::storageErrorChanged, this, &Backend::setStorageError);
-    m_defaultGroup.m_symbol = m_watchlist.symbols().value(0);
+    m_defaultGroup.m_symbol = m_watchlistStore.activeSymbols().value(0);
 }
 
 void Backend::setProbeIntervals(int idleMs, int timeoutMs) {
@@ -212,23 +257,35 @@ void Backend::onSourceState(ConnectionState state, const QString &message) {
     m_subscribing.clear();
     m_subscribeTries = 0;
     m_resubscribe.stop();
-    m_watchlist.setSubscribed(m_watchlist.symbols(), false);
+    m_lingering.clear();
+    m_unsubscribeTries = 0;
+    m_unsubscribeAgain.stop();
+    m_quotes.setSubscribed(m_quotes.symbols(), false);
     m_pending.clear();
     m_refreshingCatalog = false;
     m_compare.stop();
     m_toCompare.clear();
     m_probeTimeout.stop();
     m_idle.stop();
+    if (m_importLoading) {
+        m_importRequest = ++m_nextRequest;
+        m_importLoading = false;
+        m_importRows.clear();
+        m_importPreview.clear();
+        m_importReadyCount = 0;
+        m_importSummary = tr("Import verification failed, try again");
+        emit importStateChanged();
+    }
     setState(state);
     if (state != ConnectionState::Connecting)
         setError(message);
     if (state != ConnectionState::Connected)
         return;
 
-    if (const QStringList symbols = m_watchlist.symbols(); !symbols.isEmpty()) {
+    if (const QStringList symbols = trackedSymbols(); !symbols.isEmpty()) {
         m_source->fetchStaticInfo(symbols);
         m_source->fetchQuotes(symbols);
-        subscribeMissing();
+        reconcileSubscriptions();
     }
     m_lastHeard = m_clock.elapsed();
     scheduleProbe();
@@ -239,17 +296,97 @@ void Backend::onSourceState(ConnectionState state, const QString &message) {
         refreshCatalog();
 }
 
+QStringList Backend::trackedSymbols() const {
+    QStringList result = m_watchlistStore.allSymbols();
+    QSet<QString> seen(result.cbegin(), result.cend());
+    for (const SymbolGroup *group : m_groups) {
+        const QString sym = group ? group->symbol() : QString();
+        if (!sym.isEmpty() && !seen.contains(sym)) {
+            seen.insert(sym);
+            result << sym;
+        }
+    }
+    return result;
+}
+
+QStringList Backend::wantedSubscriptions() const {
+    return trackedSymbols().mid(0, kMaxWatchlistSize);
+}
+
+void Backend::reconcileTrackedSymbols() {
+    const QStringList desired = trackedSymbols();
+    const QSet<QString> desiredSet(desired.cbegin(), desired.cend());
+
+    QStringList newlyAdded;
+    for (const QString &symbol : desired) {
+        if (m_quotes.ensure(symbol))
+            newlyAdded << symbol;
+    }
+    if (!newlyAdded.isEmpty() && online()) {
+        m_source->fetchStaticInfo(newlyAdded);
+        m_source->fetchQuotes(newlyAdded);
+    }
+
+    const QStringList existing = m_quotes.symbols();
+    for (const QString &symbol : existing) {
+        if (desiredSet.contains(symbol))
+            continue;
+        m_quotes.remove(symbol);
+        // Drawings stay, for when the symbol is viewed or added again.
+        m_candles.removeIf([&](const auto &series) { return series.key().startsWith("history:" + symbol + ":"); });
+        m_intraday.remove(symbol);
+        m_intradayMinute.remove(symbol);
+        m_staleClose.remove(symbol);
+        m_quoteVersions.remove(symbol);
+    }
+
+    reconcileSubscriptions();
+}
+
+void Backend::reconcileSubscriptions() {
+    const QStringList wantedList = wantedSubscriptions();
+    const QSet<QString> wanted(wantedList.cbegin(), wantedList.cend());
+
+    QStringList unwanted;
+    for (auto it = m_subscribed.begin(); it != m_subscribed.end();) {
+        if (!wanted.contains(*it)) {
+            unwanted << *it;
+            it = m_subscribed.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!unwanted.isEmpty()) {
+        if (online())
+            m_source->unsubscribeQuotes(unwanted);
+        m_quotes.setSubscribed(unwanted, false);
+    }
+
+    subscribeMissing();
+    settleSubscriptions();
+}
+
+void Backend::onGroupSymbolChanged(SymbolGroup *group, const QString &previous, const QString &current) {
+    Q_UNUSED(previous);
+    Q_UNUSED(current);
+    reconcileTrackedSymbols();
+    if (group == &m_defaultGroup)
+        emit selectedMembershipChanged();
+}
+
 void Backend::subscribe(const QStringList &symbols) {
     m_subscribing.unite({symbols.begin(), symbols.end()});
     m_source->subscribeQuotes(symbols);
 }
 
 void Backend::subscribeMissing() {
+    if (!online())
+        return;
     QStringList missing;
-    for (const QString &symbol : m_watchlist.symbols())
+    for (const QString &symbol : wantedSubscriptions())
         if (!m_subscribed.contains(symbol) && !m_subscribing.contains(symbol))
             missing << symbol;
-    if (missing.isEmpty() || !online())
+    if (missing.isEmpty())
         return;
     // One symbol the server refuses fails all those asked for with it, so
     // further tries split them, into few enough requests for the rate limit.
@@ -259,27 +396,51 @@ void Backend::subscribeMissing() {
 }
 
 void Backend::onSubscribed(const QStringList &symbols) {
+    const QStringList wantedList = wantedSubscriptions();
+    const QSet<QString> wanted(wantedList.cbegin(), wantedList.cend());
+    QStringList accepted;
     QStringList unwanted;
     for (const QString &symbol : symbols) {
         m_subscribing.remove(symbol);
-        if (m_watchlist.indexOf(symbol) >= 0)
+        if (wanted.contains(symbol)) {
             m_subscribed << symbol;
-        else
-            unwanted << symbol; // Removed from the list meanwhile.
+            accepted << symbol;
+        } else {
+            unwanted << symbol; // Removed or pushed out of quota meanwhile.
+        }
     }
-    if (!unwanted.isEmpty())
-        m_source->unsubscribeQuotes(unwanted);
-    m_watchlist.setSubscribed(symbols, true);
+    if (!unwanted.isEmpty()) {
+        if (online())
+            m_source->unsubscribeQuotes(unwanted);
+        m_quotes.setSubscribed(unwanted, false);
+    }
+    if (!accepted.isEmpty())
+        m_quotes.setSubscribed(accepted, true);
     settleSubscriptions();
 }
 
-// Once every listed symbol is pushed there is nothing left to try again.
+// Once every wanted symbol is pushed there is nothing left to try again.
 void Backend::settleSubscriptions() {
-    if (m_subscribed.size() != m_watchlist.rowCount())
+    const QStringList wantedList = wantedSubscriptions();
+    const QSet<QString> wanted(wantedList.cbegin(), wantedList.cend());
+    if (m_subscribed.size() != wanted.size())
         return;
+    for (const QString &symbol : wanted)
+        if (!m_subscribed.contains(symbol))
+            return;
     m_subscribeTries = 0;
     m_resubscribe.stop();
     clearError("subscribe");
+}
+
+// Those wanted again meanwhile have been subscribed as any other.
+void Backend::unsubscribeLingering() {
+    const QStringList wanted = wantedSubscriptions();
+    m_lingering.subtract({wanted.begin(), wanted.end()});
+    if (const QSet<QString> symbols = std::exchange(m_lingering, {}); symbols.isEmpty())
+        m_unsubscribeTries = 0;
+    else if (online())
+        m_source->unsubscribeQuotes(symbols.values());
 }
 
 // Silence is normal when the markets are closed, and also what a dead
@@ -296,7 +457,7 @@ void Backend::probe() {
         scheduleProbe(); // A push came in since the timer was set.
         return;
     }
-    const QStringList symbols = m_watchlist.symbols();
+    const QStringList symbols = trackedSymbols();
     if (!symbols.isEmpty() && !m_probeTimeout.isActive()) {
         m_probeTimeout.start();
         m_source->fetchQuotes(symbols);
@@ -324,10 +485,18 @@ void Backend::onRequestFailed(const QString &context, const QString &message) {
         }
         refreshStaleCloses();
     } else if (context.startsWith("staticInfo:")) {
-        // A lookup's failure belongs in the search, and an old one's nowhere.
+        // A lookup's or import's failure belongs in its own UI, and an old one's nowhere.
         if (const quint64 request = detail.toULongLong(); request != 0) {
-            if (request == m_query) {
+            if (request == m_importRequest) {
+                m_importLoading = false;
+                m_importRows.clear();
+                m_importPreview.clear();
+                m_importReadyCount = 0;
+                m_importSummary = tr("Import verification failed, try again");
+                emit importStateChanged();
+            } else if (request == m_searchRequest) {
                 m_adding.clear();
+                m_opening.clear();
                 showSearch({}, tr("The lookup failed, try again"));
             }
             return;
@@ -341,6 +510,12 @@ void Backend::onRequestFailed(const QString &context, const QString &message) {
         if (symbols.size() > 3)
             symbols = symbols.mid(0, 3) << "…";
         setError(tr("No live prices for %1: %2").arg(symbols.join(", "), message), "subscribe");
+        return;
+    } else if (context.startsWith("unsubscribe:")) {
+        const QStringList symbols = detail.split(',');
+        m_lingering.unite({symbols.begin(), symbols.end()});
+        if (!m_unsubscribeAgain.isActive())
+            m_unsubscribeAgain.start(retryDelay(m_unsubscribeTries++));
         return;
     } else if (context.startsWith("history:")) {
         m_pending.remove(context);
@@ -369,11 +544,11 @@ void Backend::onQuotes(const QVector<QuoteSnapshot> &quotes) {
     heardFromSource();
     clearError("quotes");
     for (const QuoteSnapshot &quote : quotes) {
-        const QuoteSnapshot before = m_watchlist.quote(quote.symbol);
-        m_watchlist.applySnapshot(quote);
+        const QuoteSnapshot before = m_quotes.quote(quote.symbol);
+        m_quotes.applySnapshot(quote);
         countQuote(before);
         // Still unknown when the snapshot was from the day before.
-        if (m_watchlist.quote(quote.symbol).prevClose > 0)
+        if (m_quotes.quote(quote.symbol).prevClose > 0)
             m_staleClose.remove(quote.symbol);
     }
     for (const ChartController *chart : std::as_const(m_charts))
@@ -384,7 +559,7 @@ void Backend::onQuotes(const QVector<QuoteSnapshot> &quotes) {
 // Counts what the row has now if its regular session moved on. Times are whole
 // seconds, so within one it is the content that tells.
 void Backend::countQuote(const QuoteSnapshot &before) {
-    const QuoteSnapshot now = m_watchlist.quote(before.symbol);
+    const QuoteSnapshot now = m_quotes.quote(before.symbol);
     const auto content = [](const QuoteSnapshot &q) {
         return std::tuple(q.lastPrice, q.openPrice, q.highPrice, q.lowPrice, q.volume, q.turnover);
     };
@@ -402,10 +577,10 @@ void Backend::refreshStaleCloses() {
 
 void Backend::onPush(const QuoteSnapshot &push) {
     heardFromSource();
-    const QuoteSnapshot before = m_watchlist.quote(push.symbol);
+    const QuoteSnapshot before = m_quotes.quote(push.symbol);
     if (before.symbol.isEmpty())
         return;
-    m_watchlist.applyPush(push);
+    m_quotes.applyPush(push);
     if (push.session != TradeSession::Regular || push.timestamp < before.timestamp)
         return;
     countQuote(before);
@@ -413,7 +588,7 @@ void Backend::onPush(const QuoteSnapshot &push) {
     // Unknown on a new day, or since the first snapshot failed. Every symbol
     // opens at once, so they are gathered into one request; one that is waiting
     // already doesn't bring the next try forward.
-    if (m_watchlist.quote(push.symbol).prevClose <= 0 && !m_staleClose.contains(push.symbol)) {
+    if (m_quotes.quote(push.symbol).prevClose <= 0 && !m_staleClose.contains(push.symbol)) {
         m_staleClose << push.symbol;
         if (!m_refreshCloses.isActive() || m_refreshCloses.remainingTime() > 200)
             m_refreshCloses.start(200);
@@ -430,94 +605,41 @@ void Backend::onPush(const QuoteSnapshot &push) {
 }
 
 void Backend::onStaticInfo(const QVector<StaticSecurityInfo> &infos, quint64 request) {
+    if (request != 0 && request == m_importRequest) {
+        handleImportStaticInfo(infos);
+        return;
+    }
     QVariantList found;
     SymbolCandidate adding;
+    SymbolCandidate opening;
     for (const StaticSecurityInfo &info : infos) {
-        m_watchlist.applyInfo(info);
+        m_quotes.applyInfo(info);
         found << QVariantMap{{"symbol", info.symbol}, {"name", info.name}, {"board", info.board}, {"isIndex", info.isIndex},
-                             {"listed", m_watchlist.indexOf(info.symbol) >= 0}};
+                             {"listed", m_watchlistStore.contains(info.symbol)},
+                             {"inActiveGroup", m_watchlistStore.containsInGroup(info.symbol)}};
         if (info.symbol == m_adding)
             adding = {info.symbol, info.name, info.board, info.isIndex};
+        if (info.symbol == m_opening)
+            opening = {info.symbol, info.name, info.board, info.isIndex};
     }
     if (request == 0)
         clearError("staticInfo:0");
-    if (request == 0 || request != m_query)
+    if (request == 0 || request != m_searchRequest)
         return;
     if (!adding.symbol.isEmpty())
         addSymbol(adding);
+    else if (!opening.symbol.isEmpty())
+        openSymbol(opening);
     else if (!found.isEmpty())
         showSearch(found, {});
     else {
         m_adding.clear();
+        m_opening.clear();
         showSearch({}, m_matches.isEmpty() ? tr("No security found for %1").arg(m_lookingUp.join(" / ")) : QString());
     }
 }
 
-// ---- Watchlist ----
-
-void Backend::loadWatchlist(const QString &legacyPath) {
-    const QStringList defaults{"700.HK", "AAPL.US", "600519.SH"};
-    const auto fill = [this](const QStringList &symbols) {
-        for (const QString &symbol : symbols) {
-            if (m_watchlist.append(symbol) || symbol.isEmpty() || m_watchlist.indexOf(symbol) >= 0)
-                continue;
-            // Saving now would drop the rest from the user's file.
-            m_dataDirectory.clear();
-            setStorageError("watchlist", tr("The saved watchlist has more than %1 symbols. Only the first are shown, and changes aren't saved until it is shorter")
-                                .arg(kMaxWatchlistSize));
-            return;
-        }
-    };
-    if (m_dataDirectory.isEmpty()) {
-        fill(defaults);
-        return;
-    }
-
-    QFile file(m_dataDirectory + "/symbols.json");
-    if (file.exists()) {
-        const bool opened = file.open(QIODevice::ReadOnly);
-        const QJsonDocument saved = QJsonDocument::fromJson(opened ? file.readAll() : QByteArray());
-        file.close();
-        if (saved.isArray()) {
-            QStringList symbols;
-            for (const QJsonValue &symbol : saved.array())
-                symbols << symbol.toString();
-            fill(symbols);
-            return;
-        }
-        if (!setAside(file))
-            m_dataDirectory.clear();
-        setStorageError("watchlist", tr("The saved watchlist can't be read"));
-        fill(defaults);
-        return;
-    }
-
-    QFile legacy(legacyPath);
-    if (legacy.open(QIODevice::ReadOnly)) {
-        QStringList symbols;
-        for (const QJsonValue &entry : QJsonDocument::fromJson(legacy.readAll()).array())
-            symbols << SymbolResolver::convertLegacyWatchlistCode(entry["code"].toString());
-        fill(symbols);
-        if (m_watchlist.rowCount() > 0) {
-            saveWatchlist();
-            return;
-        }
-    }
-    fill(defaults);
-}
-
-void Backend::saveWatchlist() {
-    if (m_dataDirectory.isEmpty())
-        return;
-    QDir().mkpath(m_dataDirectory);
-    QSaveFile file(m_dataDirectory + "/symbols.json");
-    file.setDirectWriteFallback(false);
-    if (!file.open(QIODevice::WriteOnly)
-        || file.write(QJsonDocument(QJsonArray::fromStringList(m_watchlist.symbols())).toJson()) < 0 || !file.commit())
-        setStorageError("watchlist", tr("The watchlist can't be saved: %1").arg(file.errorString()));
-    else
-        setStorageError("watchlist", {});
-}
+// ---- Preferences ----
 
 void Backend::toggleAppearance(bool systemIsLight) {
     const bool light = m_appearance == 0 ? systemIsLight : m_appearance == 1;
@@ -793,63 +915,527 @@ void Backend::changeDrawings(const QString &symbol, const QVector<DrawingChange>
             emit chart->drawingsChanged();
 }
 
-// ---- Selection ----
+// ---- Selection & Watchlist Actions ----
+
+void Backend::selectSymbol(const QString &symbol) {
+    if (symbol == m_defaultGroup.symbol())
+        return;
+    const bool newlyAdded = !symbol.isEmpty() && m_quotes.ensure(symbol);
+    m_defaultGroup.select(symbol);
+    reconcileTrackedSymbols();
+    if (newlyAdded && online()) {
+        m_source->fetchStaticInfo({symbol});
+        m_source->fetchQuotes({symbol});
+    }
+}
 
 void Backend::moveSelected(int offset) {
-    if (m_watchlist.move(selectedSymbol(), offset))
-        saveWatchlist();
+    const QString sym = selectedSymbol();
+    const QStringList symbols = m_watchlistStore.activeSymbols();
+    const int idx = symbols.indexOf(sym);
+    if (idx < 0)
+        return;
+    m_watchlistStore.moveSymbol(sym, idx + offset);
 }
 
 void Backend::selectOffset(int offset) {
-    const int rows = m_watchlist.rowCount();
-    if (rows > 0)
-        selectSymbol(m_watchlist.symbols().at(std::clamp(m_watchlist.indexOf(selectedSymbol()) + offset, 0, rows - 1)));
+    const QStringList symbols = m_watchlistStore.activeSymbols();
+    if (symbols.isEmpty() || offset == 0)
+        return;
+    const int idx = symbols.indexOf(selectedSymbol());
+    if (idx >= 0)
+        selectSymbol(symbols.at(std::clamp(idx + offset, 0, int(symbols.size()) - 1)));
+    else
+        selectSymbol(offset > 0 ? symbols.first() : symbols.last());
 }
 
-void Backend::removeSymbol(const QString &symbol) {
-    const int row = m_watchlist.indexOf(symbol);
+void Backend::removeSymbol(const QString &symbol, const QString &groupId) {
+    if (m_watchlistStore.removeSymbol(symbol, groupId))
+        refreshSearchMembership();
+}
+
+void Backend::removeSelectedFromActiveGroup() {
+    const QString sym = selectedSymbol();
+    const QStringList symbols = m_watchlistStore.activeSymbols();
+    const int row = symbols.indexOf(sym);
     if (row < 0)
         return;
-    m_watchlist.remove(symbol);
-    saveWatchlist();
-    // Its drawings stay, for when it is added again.
-    m_candles.removeIf([&](const auto &series) { return series.key().startsWith("history:" + symbol + ":"); });
-    m_intraday.remove(symbol);
-    m_intradayMinute.remove(symbol);
-    m_staleClose.remove(symbol);
-    if (m_subscribed.remove(symbol) && online())
-        m_source->unsubscribeQuotes({symbol});
-    settleSubscriptions();
-    const QStringList left = m_watchlist.symbols();
-    const QString next = left.value(std::min<qsizetype>(row, left.size() - 1));
-    for (const auto &group : alive(m_groups))
-        if (group && group->symbol() == symbol)
-            group->select(next);
+    if (!m_watchlistStore.removeSymbol(sym))
+        return;
+    refreshSearchMembership();
+    const QStringList remaining = m_watchlistStore.activeSymbols();
+    if (!remaining.isEmpty())
+        selectSymbol(remaining.at(std::min(row, int(remaining.size()) - 1)));
 }
 
-void Backend::addSymbol(const SymbolCandidate &found) {
-    ++m_query; // Whatever is still being looked up is no longer wanted.
+void Backend::toggleSymbolInActiveGroup(const QString &symbol, const QString &name, const QString &board, bool isIndex) {
+    if (symbol.isEmpty())
+        return;
+    if (m_watchlistStore.containsInGroup(symbol)) {
+        m_watchlistStore.removeSymbol(symbol);
+        refreshSearchMembership();
+        return;
+    }
+    if (!m_watchlistStore.addSymbol(symbol)) {
+        if (!m_watchlistStore.contains(symbol) && m_watchlistStore.uniqueSymbolCount() >= kMaxWatchlistSize) {
+            const QString msg = tr("The list is full: Longbridge allows %1 symbols. Remove one first").arg(kMaxWatchlistSize);
+            if (m_searchOpen)
+                setSearch(m_candidates, msg);
+            else
+                setError(msg, "watchlistLimit");
+        }
+        return;
+    }
+    if (!name.isEmpty() && m_quotes.quote(symbol).name.isEmpty())
+        m_quotes.applyInfo({symbol, name, {}, {}, board, isIndex});
+    refreshSearchMembership();
+}
+
+void Backend::toggleSelectedInActiveGroup() {
+    if (!selectedSymbol().isEmpty())
+        toggleSymbolInActiveGroup(selectedSymbol());
+}
+
+void Backend::toggleSymbolInGroup(const QString &symbol, const QString &groupId) {
+    if (symbol.isEmpty())
+        return;
+    if (m_watchlistStore.containsInGroup(symbol, groupId)) {
+        m_watchlistStore.removeSymbol(symbol, groupId);
+        refreshSearchMembership();
+        return;
+    }
+    if (!m_watchlistStore.addSymbol(symbol, groupId)) {
+        if (!m_watchlistStore.contains(symbol) && m_watchlistStore.uniqueSymbolCount() >= kMaxWatchlistSize) {
+            setError(tr("The list is full: Longbridge allows %1 symbols. Remove one first").arg(kMaxWatchlistSize),
+                     "watchlistLimit");
+        }
+        return;
+    }
+    refreshSearchMembership();
+}
+
+void Backend::openSymbol(const SymbolCandidate &found) {
+    m_searchRequest = ++m_nextRequest;
     m_matches.clear();
     m_lookingUp.clear();
     m_adding.clear();
-    if (m_watchlist.indexOf(found.symbol) < 0 && m_watchlist.rowCount() >= kMaxWatchlistSize) {
+    m_opening.clear();
+    m_lookUp.stop();
+    setSearch({}, {});
+
+    const bool newlyAdded = m_quotes.ensure(found.symbol);
+    if (!found.name.isEmpty() && (newlyAdded || m_quotes.quote(found.symbol).name.isEmpty() || !found.board.isEmpty()))
+        m_quotes.applyInfo({found.symbol, found.name, {}, {}, found.board, found.isIndex});
+    m_defaultGroup.select(found.symbol);
+    reconcileTrackedSymbols();
+    if (newlyAdded && online()) {
+        m_source->fetchQuotes({found.symbol});
+        if (found.board.isEmpty())
+            m_source->fetchStaticInfo({found.symbol});
+    }
+    emit symbolOpened(found.symbol);
+}
+
+void Backend::addSymbol(const SymbolCandidate &found) {
+    m_searchRequest = ++m_nextRequest; // Whatever is still being looked up is no longer wanted.
+    m_matches.clear();
+    m_lookingUp.clear();
+    m_adding.clear();
+    m_opening.clear();
+    m_lookUp.stop();
+    if (!m_watchlistStore.contains(found.symbol) && m_watchlistStore.uniqueSymbolCount() >= kMaxWatchlistSize) {
         setSearch({}, tr("The list is full: Longbridge allows %1 symbols. Remove one first").arg(kMaxWatchlistSize));
         return;
     }
     setSearch({}, {});
-    if (m_watchlist.append(found.symbol)) {
-        m_watchlist.applyInfo({found.symbol, found.name, {}, {}, found.board, found.isIndex});
-        saveWatchlist();
-        if (online()) {
-            m_source->fetchQuotes({found.symbol});
-            if (found.board.isEmpty()) // From the catalog, which has only names.
-                m_source->fetchStaticInfo({found.symbol});
-            if (!m_subscribing.contains(found.symbol))
-                subscribe({found.symbol});
+    const bool wasInQuotes = m_quotes.contains(found.symbol);
+    m_watchlistStore.addSymbol(found.symbol);
+    const bool ensuredByStore = !wasInQuotes && m_quotes.contains(found.symbol);
+    const bool ensuredNow = m_quotes.ensure(found.symbol);
+    if (!found.name.isEmpty() && (ensuredByStore || ensuredNow || m_quotes.quote(found.symbol).name.isEmpty() || !found.board.isEmpty()))
+        m_quotes.applyInfo({found.symbol, found.name, {}, {}, found.board, found.isIndex});
+    m_defaultGroup.select(found.symbol);
+    reconcileTrackedSymbols();
+    if (ensuredNow && online()) {
+        m_source->fetchQuotes({found.symbol});
+        if (found.board.isEmpty())
+            m_source->fetchStaticInfo({found.symbol});
+    }
+    emit symbolAdded(found.symbol);
+    emit symbolOpened(found.symbol);
+}
+
+// ---- Several symbols at once ----
+
+bool Backend::editGroups(const QHash<QString, QStringList> &next) {
+    QHash<QString, QStringList> before;
+    for (auto it = next.cbegin(); it != next.cend(); ++it)
+        before[it.key()] = m_watchlistStore.symbolsInGroup(it.key());
+    m_editingGroups = true;
+    const bool changed = m_watchlistStore.setGroupSymbols(next);
+    m_editingGroups = false;
+    if (changed) {
+        m_groupUndo = before;
+        emit groupUndoChanged();
+    }
+    return changed;
+}
+
+void Backend::forgetGroupUndo() {
+    if (m_editingGroups || m_groupUndo.isEmpty())
+        return;
+    m_groupUndo.clear();
+    emit groupUndoChanged();
+}
+
+void Backend::undoGroupEdit() {
+    if (!canUndoGroupEdit())
+        return;
+    const QHash<QString, QStringList> before = std::exchange(m_groupUndo, {});
+    m_watchlistStore.setGroupSymbols(before);
+    emit groupUndoChanged();
+}
+
+std::pair<QStringList, QStringList> Backend::splitActiveGroup(const QStringList &symbols) const {
+    const QSet<QString> wanted(symbols.begin(), symbols.end());
+    std::pair<QStringList, QStringList> split;
+    for (const QString &symbol : m_watchlistStore.activeSymbols())
+        (wanted.contains(symbol) ? split.first : split.second) << symbol;
+    return split;
+}
+
+int Backend::removeFromActiveGroup(const QStringList &symbols) {
+    const auto [these, others] = splitActiveGroup(symbols);
+    return editGroups({{m_watchlistStore.activeGroupId(), others}}) ? int(these.size()) : 0;
+}
+
+int Backend::moveToTop(const QStringList &symbols) {
+    const auto [these, others] = splitActiveGroup(symbols);
+    return editGroups({{m_watchlistStore.activeGroupId(), these + others}}) ? int(these.size()) : 0;
+}
+
+int Backend::moveToGroup(const QStringList &symbols, const QString &groupId) {
+    const QString from = m_watchlistStore.activeGroupId();
+    if (groupId == from)
+        return 0;
+    const auto [these, others] = splitActiveGroup(symbols);
+    QStringList target = m_watchlistStore.symbolsInGroup(groupId) + these;
+    target.removeDuplicates(); // Keeps those that were there where they are.
+    return editGroups({{from, others}, {groupId, target}}) ? int(these.size()) : 0;
+}
+
+int Backend::copyToGroup(const QStringList &symbols, const QString &groupId) {
+    const QString from = m_watchlistStore.activeGroupId();
+    if (groupId == from)
+        return 0;
+    const QStringList before = m_watchlistStore.symbolsInGroup(groupId);
+    QStringList target = before + splitActiveGroup(symbols).first;
+    target.removeDuplicates();
+    // The active group stays as it is, but is where this is taken back.
+    return editGroups({{from, m_watchlistStore.activeSymbols()}, {groupId, target}}) ? int(target.size() - before.size()) : 0;
+}
+
+void Backend::sortActiveGroup(const QString &criterion, bool ascending) {
+    const QString groupId = m_watchlistStore.activeGroupId();
+    const QStringList before = m_watchlistStore.activeSymbols();
+    if (before.size() < 2)
+        return;
+
+    QStringList sorted = before;
+    if (criterion == "symbol") {
+        const auto codeOf = [](const QString &sym) {
+            const qsizetype dot = sym.lastIndexOf('.');
+            return dot > 0 ? sym.left(dot) : sym;
+        };
+        std::stable_sort(sorted.begin(), sorted.end(), [&](const QString &a, const QString &b) {
+            const int cmp = codeOf(a).compare(codeOf(b), Qt::CaseInsensitive);
+            if (cmp != 0)
+                return ascending ? cmp < 0 : cmp > 0;
+            const int fullCmp = a.compare(b, Qt::CaseInsensitive);
+            return ascending ? fullCmp < 0 : fullCmp > 0;
+        });
+    } else if (criterion == "changePercent") {
+        std::stable_sort(sorted.begin(), sorted.end(), [&](const QString &a, const QString &b) {
+            const bool ha = m_quotes.value(a, QuoteStore::HasChangeRole).toBool();
+            const bool hb = m_quotes.value(b, QuoteStore::HasChangeRole).toBool();
+            if (ha != hb)
+                return ha;
+            if (!ha)
+                return false;
+            const double ca = m_quotes.value(a, QuoteStore::ChangePercentRole).toDouble();
+            const double cb = m_quotes.value(b, QuoteStore::ChangePercentRole).toDouble();
+            if (ca == cb)
+                return false;
+            return ascending ? ca < cb : ca > cb;
+        });
+    } else {
+        return;
+    }
+
+    editGroups({{groupId, sorted}});
+}
+
+// ---- Batch Import ----
+
+void Backend::previewImportText(const QString &text, const QString &targetGroupId, bool newGroup) {
+    if (text.trimmed().isEmpty()) {
+        clearImportPreview();
+        return;
+    }
+    m_importRequest = ++m_nextRequest;
+    m_importTargetGroupId = newGroup
+        ? QString()
+        : (targetGroupId.isEmpty() ? m_watchlistStore.activeGroupId() : targetGroupId);
+    m_importNewGroup = newGroup;
+    m_importRows.clear();
+    m_importPreview.clear();
+    m_importReadyCount = 0;
+
+    if (!online()) {
+        m_importParsed = {};
+        m_importLoading = false;
+        m_importSummary = tr("Connect to verify symbols before importing");
+        emit importStateChanged();
+        return;
+    }
+
+    m_importParsed = SymbolResolver::parseImportText(text);
+    QStringList uniqueCandidates;
+    QSet<QString> seen;
+    for (const SymbolResolver::ImportCandidate &cand : std::as_const(m_importParsed.candidates)) {
+        for (const QString &sym : cand.symbols) {
+            if (!seen.contains(sym)) {
+                seen.insert(sym);
+                uniqueCandidates << sym;
+            }
         }
     }
-    selectSymbol(found.symbol);
-    emit symbolAdded(found.symbol);
+
+    if (uniqueCandidates.isEmpty()) {
+        m_importLoading = false;
+        for (const QString &raw : std::as_const(m_importParsed.unsupported)) {
+            ImportRow row;
+            row.raw = raw;
+            row.unsupported = true;
+            m_importRows.push_back(std::move(row));
+        }
+        rebuildImportPreview();
+        emit importStateChanged();
+        return;
+    }
+
+    m_importLoading = true;
+    m_importSummary = tr("Verifying symbols…");
+    emit importStateChanged();
+    m_source->fetchStaticInfo(uniqueCandidates, m_importRequest);
+}
+
+void Backend::handleImportStaticInfo(const QVector<StaticSecurityInfo> &infos) {
+    m_importLoading = false;
+    QHash<QString, StaticSecurityInfo> infoBySymbol;
+    infoBySymbol.reserve(infos.size());
+    for (const StaticSecurityInfo &info : infos)
+        infoBySymbol.insert(info.symbol, info);
+
+    m_importRows.clear();
+    for (const SymbolResolver::ImportCandidate &cand : std::as_const(m_importParsed.candidates)) {
+        ImportRow row;
+        row.raw = cand.raw;
+        if (cand.symbols.size() == 1) {
+            if (const auto it = infoBySymbol.constFind(cand.symbols.first()); it != infoBySymbol.cend()) {
+                row.alternatives << *it;
+                row.selectedIndex = 0;
+            }
+        } else {
+            QVector<StaticSecurityInfo> hits;
+            for (const QString &sym : cand.symbols) {
+                if (const auto it = infoBySymbol.constFind(sym); it != infoBySymbol.cend())
+                    hits << *it;
+            }
+            if (hits.size() == 1) {
+                row.alternatives = std::move(hits);
+                row.selectedIndex = 0;
+            } else if (hits.size() >= 2) {
+                std::stable_sort(hits.begin(), hits.end(), [](const StaticSecurityInfo &a, const StaticSecurityInfo &b) {
+                    const bool aSz = a.symbol.endsWith(QStringLiteral(".SZ"));
+                    const bool bSz = b.symbol.endsWith(QStringLiteral(".SZ"));
+                    return aSz && !bSz;
+                });
+                row.alternatives = std::move(hits);
+                row.ambiguous = true;
+                row.selectedIndex = 0;
+            }
+        }
+        m_importRows.push_back(std::move(row));
+    }
+    for (const QString &raw : std::as_const(m_importParsed.unsupported)) {
+        ImportRow row;
+        row.raw = raw;
+        row.unsupported = true;
+        m_importRows.push_back(std::move(row));
+    }
+
+    rebuildImportPreview();
+    emit importStateChanged();
+}
+
+void Backend::rebuildImportPreview() {
+    m_importPreview.clear();
+    m_importReadyCount = 0;
+
+    const QString effectiveTarget = m_importNewGroup
+        ? QString()
+        : (m_importTargetGroupId.isEmpty() ? m_watchlistStore.activeGroupId() : m_importTargetGroupId);
+    QSet<QString> targetExisting;
+    if (!m_importNewGroup) {
+        const QStringList existingList = m_watchlistStore.symbolsInGroup(effectiveTarget);
+        targetExisting = QSet<QString>(existingList.cbegin(), existingList.cend());
+    }
+
+    const int capacity = m_watchlistStore.remainingCapacity();
+    int newUniqueUsed = 0;
+    QSet<QString> seenInBatch;
+    bool hasDuplicate = false;
+
+    for (const ImportRow &row : std::as_const(m_importRows)) {
+        QString status;
+        StaticSecurityInfo chosen;
+        if (row.unsupported) {
+            status = QStringLiteral("unsupported");
+        } else if (row.selectedIndex < 0 || row.selectedIndex >= row.alternatives.size()) {
+            status = QStringLiteral("notFound");
+        } else {
+            chosen = row.alternatives[row.selectedIndex];
+            if (targetExisting.contains(chosen.symbol) || seenInBatch.contains(chosen.symbol)) {
+                status = QStringLiteral("duplicate");
+                hasDuplicate = true;
+            } else {
+                const bool alreadyInStore = m_watchlistStore.contains(chosen.symbol);
+                if (!alreadyInStore && newUniqueUsed >= capacity) {
+                    status = QStringLiteral("overLimit");
+                } else {
+                    status = QStringLiteral("ready");
+                    seenInBatch.insert(chosen.symbol);
+                    if (!alreadyInStore)
+                        ++newUniqueUsed;
+                    ++m_importReadyCount;
+                }
+            }
+        }
+
+        QVariantList alts;
+        if (row.ambiguous) {
+            alts.reserve(row.alternatives.size());
+            for (const StaticSecurityInfo &alt : row.alternatives) {
+                alts << QVariantMap{{"symbol", alt.symbol}, {"name", alt.name},
+                                    {"board", alt.board}, {"isIndex", alt.isIndex}};
+            }
+        }
+
+        m_importPreview << QVariantMap{
+            {"raw", row.raw},
+            {"symbol", chosen.symbol},
+            {"name", chosen.name},
+            {"board", chosen.board},
+            {"isIndex", chosen.isIndex},
+            {"status", status},
+            {"ambiguous", row.ambiguous},
+            {"alternatives", alts},
+        };
+    }
+
+    if (m_importReadyCount > 0)
+        m_importSummary = tr("%n symbols ready to import", "", m_importReadyCount);
+    else if (hasDuplicate)
+        m_importSummary = tr("All matched symbols are already in this group");
+    else
+        m_importSummary = tr("No valid symbols found");
+}
+
+void Backend::chooseImportAlternative(int rowIndex, const QString &symbol) {
+    if (rowIndex < 0 || rowIndex >= m_importRows.size())
+        return;
+    ImportRow &row = m_importRows[rowIndex];
+    for (int i = 0; i < row.alternatives.size(); ++i) {
+        if (row.alternatives[i].symbol == symbol) {
+            if (row.selectedIndex == i)
+                return;
+            row.selectedIndex = i;
+            rebuildImportPreview();
+            emit importStateChanged();
+            return;
+        }
+    }
+}
+
+int Backend::commitImport(const QString &targetGroupId, const QString &newGroupName) {
+    const bool wantsNew = !newGroupName.trimmed().isEmpty();
+    if (m_importLoading || m_importReadyCount <= 0)
+        return 0;
+    if (wantsNew != m_importNewGroup)
+        return 0;
+
+    QString effectiveGroupId;
+    if (!wantsNew) {
+        effectiveGroupId = targetGroupId.isEmpty() ? m_watchlistStore.activeGroupId() : targetGroupId;
+        if (effectiveGroupId != m_importTargetGroupId || !m_watchlistStore.hasGroup(effectiveGroupId)) {
+            ++m_nextRequest;
+            m_importRequest = 0;
+            m_importLoading = false;
+            m_importRows.clear();
+            m_importPreview.clear();
+            m_importReadyCount = 0;
+            m_importSummary = tr("The selected group no longer exists");
+            emit importStateChanged();
+            return 0;
+        }
+    }
+
+    QStringList symbols;
+    QVector<StaticSecurityInfo> infos;
+    const qsizetype count = std::min(m_importRows.size(), m_importPreview.size());
+    for (qsizetype i = 0; i < count; ++i) {
+        if (m_importPreview[i].toMap().value(QStringLiteral("status")).toString() != QStringLiteral("ready"))
+            continue;
+        const ImportRow &row = m_importRows[i];
+        if (row.selectedIndex < 0 || row.selectedIndex >= row.alternatives.size())
+            continue;
+        const StaticSecurityInfo &info = row.alternatives[row.selectedIndex];
+        symbols << info.symbol;
+        infos << info;
+    }
+    if (symbols.isEmpty())
+        return 0;
+
+    if (wantsNew) {
+        effectiveGroupId = m_watchlistStore.createGroup(newGroupName, true);
+        if (effectiveGroupId.isEmpty())
+            return 0;
+    }
+
+    const int added = m_watchlistStore.addSymbols(symbols, effectiveGroupId);
+    if (added <= 0)
+        return 0;
+    for (const StaticSecurityInfo &info : std::as_const(infos))
+        m_quotes.applyInfo(info);
+    reconcileTrackedSymbols();
+    clearImportPreview();
+    return added;
+}
+
+void Backend::clearImportPreview() {
+    m_importRequest = ++m_nextRequest;
+    const bool hadState = m_importLoading || !m_importPreview.isEmpty() || m_importReadyCount != 0 || !m_importSummary.isEmpty();
+    m_importParsed = {};
+    m_importRows.clear();
+    m_importTargetGroupId.clear();
+    m_importNewGroup = false;
+    m_importLoading = false;
+    m_importPreview.clear();
+    m_importReadyCount = 0;
+    m_importSummary.clear();
+    if (hadState)
+        emit importStateChanged();
 }
 
 // ---- Search ----
@@ -870,6 +1456,32 @@ void Backend::showSearch(const QVariantList &found, const QString &hint) {
             }))
             all << match;
     setSearch(all, hint);
+}
+
+void Backend::refreshSearchMembership() {
+    const auto updateList = [this](QVariantList &list) {
+        bool changed = false;
+        for (QVariant &item : list) {
+            QVariantMap map = item.toMap();
+            const QString sym = map.value(QStringLiteral("symbol")).toString();
+            if (sym.isEmpty())
+                continue;
+            const bool listed = m_watchlistStore.contains(sym);
+            const bool inActive = m_watchlistStore.containsInGroup(sym);
+            if (map.value(QStringLiteral("listed")).toBool() != listed
+                || map.value(QStringLiteral("inActiveGroup")).toBool() != inActive) {
+                map[QStringLiteral("listed")] = listed;
+                map[QStringLiteral("inActiveGroup")] = inActive;
+                item = map;
+                changed = true;
+            }
+        }
+        return changed;
+    };
+    const bool matchesChanged = updateList(m_matches);
+    const bool candidatesChanged = updateList(m_candidates);
+    if (matchesChanged || candidatesChanged)
+        emit searchChanged();
 }
 
 void Backend::openSearch() {
@@ -901,26 +1513,29 @@ void Backend::onCatalogReady(bool ok) {
         return;
     if (ok)
         m_catalog.loadFromFile(m_catalogPath);
-    // A symbol that is being added already needs no other answer.
-    if (!m_lastSearchQuery.isEmpty() && m_adding.isEmpty())
+    // A symbol that is being added or opened already needs no other answer.
+    if (!m_lastSearchQuery.isEmpty() && m_adding.isEmpty() && m_opening.isEmpty())
         querySymbolInput(m_lastSearchQuery);
 }
 
 void Backend::querySymbolInput(const QString &input) {
     const SymbolResolver::Result result = SymbolResolver::resolve(input);
-    ++m_query;
+    m_searchRequest = ++m_nextRequest;
     m_adding.clear();
+    m_opening.clear();
     m_lookingUp = result.symbols;
     m_matches.clear();
     m_lastSearchQuery = input;
     const QString text = input.trimmed();
-    const QStringList listed = m_watchlist.symbols();
+    const QStringList listed = m_watchlistStore.allSymbols();
+    const QSet<QString> listedSet(listed.cbegin(), listed.cend());
     QSet<QString> matched;
-    for (const SymbolCandidate &found : m_catalog.search(text, {listed.begin(), listed.end()}, 25)) {
+    for (const SymbolCandidate &found : m_catalog.search(text, listedSet, 25)) {
         matched << found.symbol;
         m_matches << QVariantMap{{"symbol", found.symbol}, {"name", found.name}, {"board", found.board},
-                                 {"isIndex", m_watchlist.value(found.symbol, WatchlistModel::IsIndexRole).toBool()},
-                                 {"listed", m_watchlist.indexOf(found.symbol) >= 0}};
+                                 {"isIndex", m_quotes.value(found.symbol, QuoteStore::IsIndexRole).toBool()},
+                                 {"listed", listedSet.contains(found.symbol)},
+                                 {"inActiveGroup", m_watchlistStore.containsInGroup(found.symbol)}};
     }
     // Letters are as likely initials as a ticker, so once they found something
     // that is the answer. A code that isn't there may still exist: a warrant,
@@ -929,10 +1544,13 @@ void Backend::querySymbolInput(const QString &input) {
     if (!matched.isEmpty())
         m_lookingUp.removeIf([&](const QString &symbol) { return !isCode || matched.contains(symbol); });
     for (const QString &symbol : listed) {
-        const QString name = m_watchlist.value(symbol, WatchlistModel::NameRole).toString();
-        if (!text.isEmpty() && !matched.contains(symbol) && (symbol.contains(text, Qt::CaseInsensitive) || name.contains(text, Qt::CaseInsensitive)))
+        const QString name = m_quotes.value(symbol, QuoteStore::NameRole).toString();
+        if (!text.isEmpty() && !matched.contains(symbol)
+            && (symbol.contains(text, Qt::CaseInsensitive) || name.contains(text, Qt::CaseInsensitive)))
             m_matches << QVariantMap{{"symbol", symbol}, {"name", name}, {"board", QString()},
-                                     {"isIndex", m_watchlist.value(symbol, WatchlistModel::IsIndexRole)}, {"listed", true}};
+                                     {"isIndex", m_quotes.value(symbol, QuoteStore::IsIndexRole).toBool()},
+                                     {"listed", true},
+                                     {"inActiveGroup", m_watchlistStore.containsInGroup(symbol)}};
     }
     if (m_lookingUp.isEmpty()) {
         m_lookUp.stop();
@@ -954,7 +1572,46 @@ void Backend::querySymbolInput(const QString &input) {
 
 void Backend::lookUp() {
     if (online() && !m_lookingUp.isEmpty())
-        m_source->fetchStaticInfo(m_lookingUp, m_query);
+        m_source->fetchStaticInfo(m_lookingUp, m_searchRequest);
+}
+
+void Backend::openSymbolInput(const QString &input) {
+    for (const QVariant &candidate : std::as_const(m_candidates)) {
+        const QVariantMap found = candidate.toMap();
+        if (found["symbol"] == input) {
+            openSymbol({input, found["name"].toString(), found["board"].toString(), found["isIndex"].toBool()});
+            return;
+        }
+    }
+    const QStringList symbols = SymbolResolver::resolve(input).symbols;
+    if (symbols.size() == 1) {
+        const QString symbol = symbols.first();
+        if (isTracked(symbol)) {
+            openSymbol({symbol, {}, {}, false});
+            return;
+        }
+        for (const QVariant &candidate : std::as_const(m_candidates)) {
+            const QVariantMap found = candidate.toMap();
+            if (found["symbol"] == symbol) {
+                openSymbol({symbol, found["name"].toString(), found["board"].toString(), found["isIndex"].toBool()});
+                return;
+            }
+        }
+    }
+    querySymbolInput(input);
+    if (symbols.size() == 1) {
+        const QString symbol = symbols.first();
+        for (const QVariant &candidate : std::as_const(m_candidates)) {
+            const QVariantMap found = candidate.toMap();
+            if (found["symbol"] == symbol) {
+                openSymbol({symbol, found["name"].toString(), found["board"].toString(), found["isIndex"].toBool()});
+                return;
+            }
+        }
+        m_opening = symbol;
+    }
+    m_lookUp.stop();
+    lookUp();
 }
 
 void Backend::addAndSelectSymbol(const QString &input) {
@@ -969,7 +1626,7 @@ void Backend::addAndSelectSymbol(const QString &input) {
     const QStringList symbols = SymbolResolver::resolve(input).symbols;
     if (symbols.size() == 1) {
         const QString symbol = symbols.first();
-        if (m_watchlist.indexOf(symbol) >= 0) {
+        if (isTracked(symbol)) {
             addSymbol({symbol, {}, {}, false});
             return;
         }
@@ -982,8 +1639,17 @@ void Backend::addAndSelectSymbol(const QString &input) {
         }
     }
     querySymbolInput(input);
-    if (symbols.size() == 1)
-        m_adding = symbols.first();
+    if (symbols.size() == 1) {
+        const QString symbol = symbols.first();
+        for (const QVariant &candidate : std::as_const(m_candidates)) {
+            const QVariantMap found = candidate.toMap();
+            if (found["symbol"] == symbol) {
+                addSymbol({symbol, found["name"].toString(), found["board"].toString(), found["isIndex"].toBool()});
+                return;
+            }
+        }
+        m_adding = symbol;
+    }
     m_lookUp.stop();
     lookUp();
 }
@@ -1083,7 +1749,7 @@ void Backend::onCandles(const QString &symbol, ChartPeriod period, AdjustType ad
     m_pending.remove(context);
     clearError(context);
     const quint64 requested = m_requestVersions.take(context);
-    if (m_watchlist.indexOf(symbol) < 0)
+    if (!isTracked(symbol))
         return;
     Series &series = m_candles[seriesKey(symbol, period, adjust)];
     const QVector<CandleBar> before = series.bars;
@@ -1147,7 +1813,7 @@ void Backend::updateCandleTail(const QString &symbol, ChartPeriod period, Adjust
     if (series == m_candles.end() || !m_subscribed.contains(symbol) || version <= series->quote)
         return;
     series->quote = version;
-    if (candles::applyQuote(series->bars, symbol, period, m_watchlist.quote(symbol)))
+    if (candles::applyQuote(series->bars, symbol, period, m_quotes.quote(symbol)))
         for (const auto &chart : showing(key))
             chartChanged(chart);
 }
@@ -1155,7 +1821,7 @@ void Backend::updateCandleTail(const QString &symbol, ChartPeriod period, Adjust
 void Backend::onIntraday(const QString &symbol, const QVector<IntradayPoint> &points) {
     m_pending.remove("intraday:" + symbol);
     clearError("intraday:" + symbol);
-    if (m_watchlist.indexOf(symbol) < 0)
+    if (!isTracked(symbol))
         return;
     // A reply that was overtaken by a newer one has nothing to add.
     const QVector<IntradayPoint> known = m_intraday.value(symbol);
@@ -1186,7 +1852,7 @@ void Backend::setWindowState(bool visible, bool active) {
     const bool shown = visible && !m_windowVisible;
     m_windowVisible = visible;
     m_windowActive = active;
-    m_watchlist.setNotificationsPaused(!visible);
+    m_quotes.setNotificationsPaused(!visible);
     if (!visible)
         m_chartRefresh.stop();
     else if (shown) {
@@ -1245,6 +1911,11 @@ void Backend::showChart(ChartController *chart) {
 }
 
 void Backend::retranslate() {
-    m_watchlist.retranslate();
+    m_quotes.retranslate();
+    m_watchlistStore.retranslate();
     emit connectionStateChanged();
+    if (!m_importRows.isEmpty() && !m_importLoading) {
+        rebuildImportPreview();
+        emit importStateChanged();
+    }
 }

@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QStringList>
+#include <QVector>
 
 #include "markettypes.h"
 
@@ -16,7 +17,18 @@ public:
         QString error;       // Set when the input can't be a supported symbol.
         bool beijing = false; // It is one, of an exchange Longbridge doesn't have.
     };
+    struct ImportCandidate {
+        QString raw;          // Original token
+        QStringList symbols;  // Resolved candidates (1, or 2 for ambiguous 000xxx)
+    };
+    struct ImportParseResult {
+        QVector<ImportCandidate> candidates; // Deduplicated by resolved symbols, preserving order
+        QStringList unsupported;             // Explicitly unsupported symbols (e.g. Beijing)
+        int skippedTokens = 0;               // Ignored non-symbol tokens (headers, names, prices)
+    };
+
     static Result resolve(const QString &input);
+    static ImportParseResult parseImportText(const QString &text);
 
     // The old omatick's sh600519 as 600519.SH, or empty when it isn't one.
     static QString convertLegacyWatchlistCode(const QString &legacy);

@@ -20,15 +20,21 @@ SymbolGroup::SymbolGroup(Backend *backend, QObject *parent) : QObject(parent), m
 }
 
 SymbolGroup::~SymbolGroup() {
-    if (m_backend)
+    if (m_backend) {
         m_backend->m_groups.removeOne(this);
+        if (this != &m_backend->m_defaultGroup && !m_symbol.isEmpty())
+            m_backend->onGroupSymbolChanged(this, m_symbol, {});
+    }
 }
 
 void SymbolGroup::select(const QString &symbol) {
-    if (symbol == m_symbol || !m_backend || (!symbol.isEmpty() && m_backend->watchlist()->indexOf(symbol) < 0))
+    if (symbol == m_symbol || !m_backend || (!symbol.isEmpty() && !m_backend->isTracked(symbol)))
         return;
+    const QString previous = m_symbol;
     m_symbol = symbol;
     emit symbolChanged();
+    if (m_backend)
+        m_backend->onGroupSymbolChanged(this, previous, symbol);
 }
 
 // ---- ChartController ----

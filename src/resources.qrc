@@ -10,11 +10,17 @@
         <file alias="DrawingPopup.qml">DrawingPopup.qml</file>
         <file alias="format.js">format.js</file>
         <file alias="ToolRail.qml">ToolRail.qml</file>
+        <file alias="WatchlistPane.qml">WatchlistPane.qml</file>
+        <file alias="WatchlistGroupPopup.qml">WatchlistGroupPopup.qml</file>
+        <file alias="WatchlistImportPopup.qml">WatchlistImportPopup.qml</file>
         <file alias="WatchlistRow.qml">WatchlistRow.qml</file>
         <file alias="SearchPopup.qml">SearchPopup.qml</file>
         <file alias="IndicatorPopup.qml">IndicatorPopup.qml</file>
         <file alias="SettingsPopup.qml">SettingsPopup.qml</file>
         <file alias="Check.qml">Check.qml</file>
+        <file alias="ChoiceMenu.qml">ChoiceMenu.qml</file>
+        <file alias="ChoiceEntry.qml">ChoiceEntry.qml</file>
+        <file alias="ChoiceLine.qml">ChoiceLine.qml</file>
         <file alias="Swatch.qml">Swatch.qml</file>
         <file alias="ColorPick.qml">ColorPick.qml</file>
         <file alias="indicators/ma.js">indicators/ma.js</file>
